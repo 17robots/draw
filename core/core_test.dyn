@@ -138,3 +138,36 @@ fn test_ordered_steps_and_relative_output_dcf() {
   resolved := join_path(arena, "app", "../generated/image.dcf")
   testing.expect(bytes.equal(resolved, "generated/image.dcf"), "relative ../ path normalized cleanly")
 }
+
+fn test_concise_shorthands_and_keyed_stages() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  // 1. Single-stage top-level recipe (no `stages` wrapper!)
+  single_src := "name = api\ntag = \"localhost/api:dev\"\nfrom = \"docker.io/library/python:3.12-slim\"\nworkdir = /app\ncopy = [\"requirements.txt .\", \"app.py .\"]\nrun = \"pip install -r requirements.txt\"\nexpose = 8000\ncmd = \"python app.py\"\nhealthcheck = \"curl -f http://localhost:8000/health\"\n"
+  s1 := parse_recipe_source(arena, single_src, "single.dcf")
+  testing.expect(s1.ok, s1.error)
+  testing.expect(s1.recipe.tags.len == 1 && bytes.equal(s1.recipe.tags[0], "localhost/api:dev"), "single tag shorthand")
+  testing.expect(s1.recipe.stages.len == 1 && bytes.equal(s1.recipe.stages[0].name, "main"), "single stage defaults to main")
+  testing.expect(s1.recipe.stages[0].expose.len == 1 && s1.recipe.stages[0].expose[0] == 8000, "single expose shorthand")
+  testing.expect(s1.recipe.stages[0].copy.len == 2 && bytes.equal(s1.recipe.stages[0].copy[0].src, "requirements.txt"), "copy string shorthand")
+  testing.expect(s1.recipe.stages[0].cmd.len == 2 && bytes.equal(s1.recipe.stages[0].cmd[0], "python") && bytes.equal(s1.recipe.stages[0].cmd[1], "app.py"), "cmd string split")
+  testing.expect(s1.recipe.stages[0].healthcheck.enabled && bytes.equal(s1.recipe.stages[0].healthcheck.cmd, "curl -f http://localhost:8000/health"), "healthcheck string shorthand")
+
+  // 2. Multi-stage keyed map (`stages { builder { ... } runtime { ... } }`) + `builder:/out/app /app` copy + string steps
+  multi_src := "name = go-app\ntag = \"localhost/go-app:v1\"\nstages {\n  builder {\n    from = \"docker.io/library/golang:1.23-alpine\"\n    workdir = /src\n    steps = [\n      { copy = \". .\" }\n      \"go build -o /out/app .\"\n    ]\n  }\n  runtime {\n    from = \"docker.io/library/alpine:3.20\"\n    copy = [\"builder:/out/app /usr/local/bin/app\"]\n    expose = [8080]\n    cmd = [\"/usr/local/bin/app\"]\n  }\n}\n"
+  s2 := parse_recipe_source(arena, multi_src, "multi.dcf")
+  testing.expect(s2.ok, s2.error)
+  testing.expect(s2.recipe.stages.len == 2, "keyed stages count")
+  testing.expect(bytes.equal(s2.recipe.stages[0].name, "builder") && bytes.equal(s2.recipe.stages[1].name, "runtime"), "keyed stage names preserved in order")
+  testing.expect(bytes.equal(s2.recipe.stages[1].copy[0].from, "builder") && bytes.equal(s2.recipe.stages[1].copy[0].src, "/out/app") && bytes.equal(s2.recipe.stages[1].copy[0].dst, "/usr/local/bin/app"), "stage:src dst copy shorthand")
+  cf := render_containerfile(arena, &s2.recipe, "abcdef0123456789")
+  testing.expect(has_substr(cf, "COPY --from=builder /out/app /usr/local/bin/app"), "rendered multi-stage copy")
+  testing.expect(has_substr(cf, "RUN go build -o /out/app ."), "rendered string step")
+
+  // 3. VM string provisioner shorthand
+  vm_src := "name = vm1\ntarget = qemu\nvm { base_image = \"./base.qcow2\" }\nprovisioners = [\n  \"apt-get update && apt-get install -y curl\"\n  { kind = podman }\n]\n"
+  s3 := parse_recipe_source(arena, vm_src, "vm.dcf")
+  testing.expect(s3.ok, s3.error)
+  testing.expect(s3.recipe.provisioners.len == 2 && bytes.equal(s3.recipe.provisioners[0].kind, "shell") && s3.recipe.provisioners[0].inline.len == 1, "vm string provisioner shorthand")
+}

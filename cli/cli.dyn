@@ -13,7 +13,7 @@ use core "../core"
 use dcf "../deps/dcf"
 use schemas "../schemas"
 
-pub const Version: str = "0.3.1"
+pub const Version: str = "0.4.0"
 
 pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if args.len < 2 {
@@ -231,7 +231,7 @@ fn cmd_init(arena: *mem.Arena, args: [][]const u8) i32 {
   } else if bytes.equal(tgt, "qemu") {
     body = "// Local QEMU qcow2 golden VM recipe\nname = local-vm\ntarget = qemu\ntags = [\"local-vm\"]\noutput_dcf = \"./generated/vm.dcf\"\n\nvm {\n  base_image = \"./base-ubuntu.qcow2\"\n  disk_size = 10GB\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent }\n]\n"
   } else {
-    body = "// Multi-stage OCI container image recipe\nname = my-app\ntarget = oci\ntags = [\"localhost/my-app:v1\"]\ncontext = \".\"\noutput_dcf = \"./generated/image.dcf\"\n\nstages = [\n  {\n    name = runtime\n    from = \"docker.io/library/alpine:3.20\"\n    workdir = /app\n    env {\n      APP_ENV = \"prod\"\n    }\n    run = [\"echo 'hello from draw' > /app/banner.txt\"]\n    expose = [8080]\n    cmd = [\"/bin/sh\", \"-c\", \"cat /app/banner.txt\"]\n  }\n]\n"
+    body = "// OCI container image recipe (add `stages { builder { ... } runtime { ... } }` for multi-stage builds)\nname = my-app\ntag = \"localhost/my-app:v1\"\nfrom = \"docker.io/library/alpine:3.20\"\nworkdir = /app\nenv { APP_ENV = prod }\nrun = [\"echo 'hello from draw' > /app/banner.txt\"]\nexpose = 8080\ncmd = \"cat /app/banner.txt\"\noutput_dcf = \"./generated/image.dcf\"\n"
   }
   content := strings.format(arena, "//@schema {}\n{}", schema_path, body)
   fs.write_all(out_path, content) catch {

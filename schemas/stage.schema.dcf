@@ -19,14 +19,14 @@ type StageHealthcheck = {
 }
 
 type StageStep = {
-  /// Optional COPY instruction for ordered interleaved builds.
-  copy?: CopyStep
+  /// Optional COPY instruction for ordered interleaved builds (shorthand `"src dst"` / `"stage:src dst"` or full table).
+  copy?: string min 1 | CopyStep
   /// Optional RUN instruction for ordered interleaved builds.
   run?: string min 1
 }
 
-/// Stage name (referenced by later stages via `copy[].from`).
-name: string min 1 max 128
+/// Stage name (defaults to the map key in `stages { name { ... } }` or "main" in single-stage recipes).
+name?: string min 1 max 128
 
 /// Base image reference (e.g. "docker.io/library/alpine:3.20" or "scratch").
 from: string min 1
@@ -46,17 +46,17 @@ env?: map { string }
 /// OCI image metadata labels (`LABEL`).
 labels?: map { string }
 
-/// Exposed container ports (`EXPOSE`).
-expose?: [u16 min 1]
+/// Exposed container ports (`EXPOSE`): single port (`8080`) or list (`[8080, 9090]`).
+expose?: u16 min 1 | [u16 min 1]
 
-/// Files copied into this stage (`COPY`).
-copy?: [CopyStep]
+/// Files copied into this stage (`COPY`): shorthand `"src dst"` / `"stage:src dst"` or full `CopyStep` table.
+copy?: [string min 1 | CopyStep]
 
-/// Shell commands executed in order (`RUN`).
-run?: [string min 1]
+/// Shell commands executed in order (`RUN`): single command or list.
+run?: string min 1 | [string min 1]
 
-/// Optional ordered list of interleaved `copy` and `run` steps (rendered after top-level `copy`/`run`).
-steps?: [StageStep]
+/// Optional ordered list of interleaved `copy` and `run` steps (bare string is a `RUN` command).
+steps?: [string min 1 | StageStep]
 
 /// BuildKit/Podman cache mount targets attached to `RUN` steps (e.g. ["/root/.cargo/registry"]).
 cache_mounts?: [string min 1]
@@ -64,11 +64,11 @@ cache_mounts?: [string min 1]
 /// Build-time secret IDs mounted into `RUN` steps via `--mount=type=secret,id=<id>` (never baked into layers).
 secrets?: [string min 1]
 
-/// Container entrypoint (`ENTRYPOINT`).
-entrypoint?: [string min 1]
+/// Container entrypoint (`ENTRYPOINT`): string or argv list.
+entrypoint?: string min 1 | [string min 1]
 
-/// Default command (`CMD`).
-cmd?: [string min 1]
+/// Default command (`CMD`): string or argv list.
+cmd?: string min 1 | [string min 1]
 
-/// Optional OCI HEALTHCHECK instruction.
-healthcheck?: StageHealthcheck
+/// Optional OCI HEALTHCHECK instruction: shell command string or full `StageHealthcheck` table.
+healthcheck?: string min 1 | StageHealthcheck

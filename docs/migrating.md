@@ -18,14 +18,14 @@ draw build image.dcf
 | Dockerfile / Buildx Bake | Draw |
 | --- | --- |
 | `Dockerfile` + `docker-bake.hcl` | `image.dcf` (`//@schema $draw/recipe`) + per-env `extend` |
-| `FROM img AS builder` | `stages = [{ name = builder, from = "img", ... }]` |
+| `FROM img AS builder` | Top-level `from = "img"` (single-stage) or `stages { builder { from = "img", ... } }` (multi-stage) |
 | `WORKDIR /app` | `workdir = /app` |
-| Interleaved `COPY` and `RUN` | Ordered `steps = [{ copy { ... } }, { run = "..." }]` |
-| `COPY --from=builder` | `{ copy { from = builder, src = "...", dst = "..." } }` (stage graph validated before build!) |
-| `RUN --mount=type=cache,target=...` | `cache_mounts = [{ target = "..." }]` |
-| `RUN --mount=type=secret,id=...` + `--secret` | `secrets = [{ id = "...", target = "..." }]` + `draw build --secret id=...,src=...` |
+| Interleaved `COPY` and `RUN` | Ordered `steps = [{ copy = "src dst" }, "run cmd"]` (or full `{ copy { ... } }` table) |
+| `COPY --from=builder` | `copy = ["builder:/out/app /app"]` or `{ from = builder, src = "...", dst = "...", chown = "..." }` |
+| `RUN --mount=type=cache,target=...` | `cache_mounts = ["/root/.bun/install/cache"]` |
+| `RUN --mount=type=secret,id=...` + `--secret` | `secrets = ["npmrc"]` + `draw build --secret id=npmrc,src=...` |
 | `.dockerignore` | `.drawignore` and/or `ignore = ["node_modules", ".git"]` |
-| `ARG` / `ENV` / `EXPOSE` / `CMD` | `args { ... }` / `env { ... }` / `expose = [8080]` / `cmd = [...]` |
+| `ARG` / `ENV` / `EXPOSE` / `CMD` | `args { ... }` / `env { ... }` / `expose = 8080` / `cmd = "bun run server.ts"` (or argv list) |
 | `docker build --push --iidfile` + shell parsing | `push = true` + `output_dcf` (auto-emits `IMAGE`, `IMAGE_DIGEST`, `ARTIFACT_ID` + SBOM) |
 
 ### Side-by-Side Example
@@ -47,29 +47,25 @@ CMD ["bun", "run", "server.ts"]
 ```dcf
 //@schema $draw/recipe
 name = pulse-api
-target = oci
-tags = ["localhost/pulse-api:dev"]
+tag = "localhost/pulse-api:dev"
 context = "../apps/api"
 output_dcf = "../generated/dev/api.dcf"
 ignore = ["node_modules", ".git"]
 
-stages = [
-  {
-    name = runtime
-    from = "docker.io/oven/bun:1.2-alpine"
-    workdir = /app
-    cache_mounts = [{ target = "/root/.bun/install/cache" }]
-    steps = [
-      { copy { src = "package.json", dst = "/app/" } }
-      { copy { src = "bun.lock", dst = "/app/" } }
-      { run = "bun install --frozen-lockfile" }
-      { copy { src = "server.ts", dst = "/app/" } }
-    ]
-    expose = [8080]
-    cmd = ["bun", "run", "server.ts"]
-  }
+from = "docker.io/oven/bun:1.2-alpine"
+workdir = /app
+cache_mounts = ["/root/.bun/install/cache"]
+steps = [
+  { copy = "package.json /app/" }
+  { copy = "bun.lock /app/" }
+  "bun install --frozen-lockfile"
+  { copy = "server.ts /app/" }
 ]
+expose = 8080
+cmd = "bun run server.ts"
 ```
+
+Need multi-stage builds or per-file `chown`? Expand to keyed `stages { builder { ... } runtime { ... } }` and full `{ src, dst, from, chown }` tables whenever you need them — both forms validate against the same `$draw/recipe` schema.
 
 And instead of duplicating Dockerfiles or writing `docker-bake.hcl` matrices, specialize for `prod` in 6 lines:
 
@@ -77,7 +73,7 @@ And instead of duplicating Dockerfiles or writing `docker-bake.hcl` matrices, sp
 //@schema $draw/recipe
 extend "../../api.dcf"
 name = pulse-api-prod
-tags = ["ghcr.io/acme/pulse-api:prod"]
+tag = "ghcr.io/acme/pulse-api:prod"
 context = "../../../apps/api"
 output_dcf = "../../../generated/prod/api.dcf"
 push = true

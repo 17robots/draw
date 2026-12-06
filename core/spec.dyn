@@ -259,6 +259,11 @@ fn val_u64(v: *const dcf.Value, fallback: u64) u64 {
 }
 
 fn decode_str_list(arena: *mem.Arena, v: *const dcf.Value) []str {
+  if dcf.kind(v) == .String {
+    list := array.make<str>(arena)
+    array.push(&list, v.text)
+    return list.items
+  }
   if dcf.kind(v) != .List { return [] }
   list := array.make<str>(arena)
   it := v.first
@@ -269,7 +274,57 @@ fn decode_str_list(arena: *mem.Arena, v: *const dcf.Value) []str {
   return list.items
 }
 
+fn split_cmd_string(arena: *mem.Arena, raw: str) []str {
+  list := array.make<str>(arena)
+  for ch in raw {
+    if ch == '|' || ch == '&' || ch == ';' || ch == '>' || ch == '<' || ch == '$' || ch == '`' || ch == '\n' {
+      array.push(&list, "sh")
+      array.push(&list, "-c")
+      array.push(&list, raw)
+      return list.items
+    }
+  }
+  i: usize = 0
+  for i < raw.len {
+    for i < raw.len && (raw[i] == ' ' || raw[i] == '\t') { i += 1 }
+    if i >= raw.len { break }
+    b := strings.Builder{}
+    for i < raw.len && raw[i] != ' ' && raw[i] != '\t' {
+      if raw[i] == '"' || raw[i] == '\'' {
+        q := raw[i]
+        i += 1
+        for i < raw.len && raw[i] != q {
+          if raw[i] == '\\' && q == '"' && i + 1 < raw.len {
+            i += 1
+          }
+          ch_arr: [1]u8 = [raw[i]]
+          strings.append(arena, &b, ch_arr[..])
+          i += 1
+        }
+        if i < raw.len && raw[i] == q { i += 1 }
+      } else {
+        ch_arr: [1]u8 = [raw[i]]
+        strings.append(arena, &b, ch_arr[..])
+        i += 1
+      }
+    }
+    tok := strings.bytes(&b)
+    if tok.len > 0 { array.push(&list, tok) }
+  }
+  return list.items
+}
+
+fn decode_cmd_list(arena: *mem.Arena, v: *const dcf.Value) []str {
+  if dcf.kind(v) == .String { return split_cmd_string(arena, v.text) }
+  return decode_str_list(arena, v)
+}
+
 fn decode_u16_list(arena: *mem.Arena, v: *const dcf.Value) []u16 {
+  if dcf.kind(v) == .Integer && !v.negative && v.magnitude <= 65535 {
+    list := array.make<u16>(arena)
+    array.push(&list, #cast(u16, v.magnitude))
+    return list.items
+  }
   if dcf.kind(v) != .List { return [] }
   list := array.make<u16>(arena)
   it := v.first
@@ -280,6 +335,127 @@ fn decode_u16_list(arena: *mem.Arena, v: *const dcf.Value) []u16 {
     it = it.next
   }
   return list.items
+}
+
+fn parse_copy_shorthand(raw: str) CopyStepSpec {
+  // Format: "src dst" or "stage:src dst" (falls back to dst = "." if single token).
+  a: usize = 0
+  for a < raw.len && (raw[a] == ' ' || raw[a] == '\t') { a += 1 }
+  b := raw.len
+  for b > a && (raw[b - 1] == ' ' || raw[b - 1] == '\t') { b -= 1 }
+  s := raw[a..b]
+  // Split at the last whitespace boundary so dst is the final path.
+  split := s.len
+  i := s.len
+  for i > 0 {
+    i -= 1
+    if s[i] == ' ' || s[i] == '\t' {
+      split = i
+      break
+    }
+  }
+  lhs := s
+  dst: str = "."
+  if split < s.len {
+    end_lhs := split
+    for end_lhs > 0 && (s[end_lhs - 1] == ' ' || s[end_lhs - 1] == '\t') { end_lhs -= 1 }
+    lhs = s[..end_lhs]
+    dst = s[split + 1..]
+  }
+  // Check for "stage:src" prefix (no '/' before ':' so paths aren't misread).
+  from: str = ""
+  src := lhs
+  for j in 0..lhs.len {
+    if lhs[j] == '/' { break }
+    if lhs[j] == ':' && j > 0 && j + 1 < lhs.len {
+      from = lhs[..j]
+      src = lhs[j + 1..]
+      break
+    }
+  }
+  return CopyStepSpec{ src: src, dst: dst, from: from, chown: "" }
+}
+
+fn decode_copy_item(v: *const dcf.Value) CopyStepSpec {
+  if dcf.kind(v) == .String { return parse_copy_shorthand(v.text) }
+  return CopyStepSpec{
+    src: val_str(dcf.get(v, "src"), ""),
+    dst: val_str(dcf.get(v, "dst"), ""),
+    from: val_str(dcf.get(v, "from"), ""),
+    chown: val_str(dcf.get(v, "chown"), ""),
+  }
+}
+
+fn decode_stage_node(arena: *mem.Arena, it: *const dcf.Value, default_name: str) StageSpec {
+  copies := array.make<CopyStepSpec>(arena)
+  cnode := dcf.get(it, "copy")
+  if dcf.kind(cnode) == .List {
+    ci := cnode.first
+    for ci != nil {
+      if dcf.kind(ci) == .Table || dcf.kind(ci) == .String {
+        array.push(&copies, decode_copy_item(ci))
+      }
+      ci = ci.next
+    }
+  }
+  hc := HealthcheckSpec{ enabled: false }
+  hc_node := dcf.get(it, "healthcheck")
+  if dcf.kind(hc_node) == .String && hc_node.text.len > 0 {
+    hc = HealthcheckSpec{
+      enabled: true,
+      cmd: hc_node.text,
+      interval_ns: 30000000000,
+      timeout_ns: 5000000000,
+      retries: 3,
+    }
+  } else if dcf.kind(hc_node) == .Table {
+    hc = HealthcheckSpec{
+      enabled: true,
+      cmd: val_str(dcf.get(hc_node, "cmd"), ""),
+      interval_ns: val_u64(dcf.get(hc_node, "interval"), 30000000000),
+      timeout_ns: val_u64(dcf.get(hc_node, "timeout"), 5000000000),
+      retries: val_u32(dcf.get(hc_node, "retries"), 3),
+    }
+  }
+  steps := array.make<StageStepSpec>(arena)
+  snode := dcf.get(it, "steps")
+  if dcf.kind(snode) == .List {
+    si := snode.first
+    for si != nil {
+      if dcf.kind(si) == .String && si.text.len > 0 {
+        array.push(&steps, StageStepSpec{ has_copy: false, run: si.text })
+      } else if dcf.kind(si) == .Table {
+        sc := dcf.get(si, "copy")
+        sr := val_str(dcf.get(si, "run"), "")
+        if dcf.kind(sc) == .Table || dcf.kind(sc) == .String {
+          array.push(&steps, StageStepSpec{ has_copy: true, copy: decode_copy_item(sc) })
+        } else if sr.len > 0 {
+          array.push(&steps, StageStepSpec{ has_copy: false, run: sr })
+        }
+      }
+      si = si.next
+    }
+  }
+  sname := val_str(dcf.get(it, "name"), "")
+  if sname.len == 0 { sname = default_name }
+  return StageSpec{
+    name: sname,
+    from: val_str(dcf.get(it, "from"), ""),
+    workdir: val_str(dcf.get(it, "workdir"), ""),
+    user: val_str(dcf.get(it, "user"), ""),
+    args: decode_kv_map(arena, dcf.get(it, "args")),
+    env: decode_kv_map(arena, dcf.get(it, "env")),
+    labels: decode_kv_map(arena, dcf.get(it, "labels")),
+    expose: decode_u16_list(arena, dcf.get(it, "expose")),
+    copy: copies.items,
+    run: decode_str_list(arena, dcf.get(it, "run")),
+    steps: steps.items,
+    cache_mounts: decode_str_list(arena, dcf.get(it, "cache_mounts")),
+    secrets: decode_str_list(arena, dcf.get(it, "secrets")),
+    entrypoint: decode_cmd_list(arena, dcf.get(it, "entrypoint")),
+    cmd: decode_cmd_list(arena, dcf.get(it, "cmd")),
+    healthcheck: hc,
+  }
 }
 
 fn decode_kv_map(arena: *mem.Arena, v: *const dcf.Value) []KvPair {
@@ -297,10 +473,16 @@ fn decode_kv_map(arena: *mem.Arena, v: *const dcf.Value) []KvPair {
 
 fn decode_recipe(arena: *mem.Arena, root: *const dcf.Value) LoadRecipeResult {
   canonical := dcf.format_value(arena, root)
+  all_tags := array.make<str>(arena)
+  single_tag := val_str(dcf.get(root, "tag"), "")
+  if single_tag.len > 0 { array.push(&all_tags, single_tag) }
+  for t in decode_str_list(arena, dcf.get(root, "tags")) {
+    array.push(&all_tags, t)
+  }
   rec := RecipeSpec{
     name: val_str(dcf.get(root, "name"), ""),
     target: val_str(dcf.get(root, "target"), "oci"),
-    tags: decode_str_list(arena, dcf.get(root, "tags")),
+    tags: all_tags.items,
     context: val_str(dcf.get(root, "context"), "."),
     ignore: decode_str_list(arena, dcf.get(root, "ignore")),
     platform: val_str(dcf.get(root, "platform"), ""),
@@ -312,86 +494,33 @@ fn decode_recipe(arena: *mem.Arena, root: *const dcf.Value) LoadRecipeResult {
     recipe_hash: sha256_short_hex(arena, canonical),
   }
 
-  // Decode OCI stages
+  // Decode OCI stages: ordered list, keyed map (`stages { builder { ... } runtime { ... } }`),
+  // or top-level single-stage shorthand (`from = ...`).
   st_list := array.make<StageSpec>(arena)
   st_node := dcf.get(root, "stages")
   if dcf.kind(st_node) == .List {
+    idx: usize = 0
     it := st_node.first
     for it != nil {
       if dcf.kind(it) == .Table {
-        copies := array.make<CopyStepSpec>(arena)
-        cnode := dcf.get(it, "copy")
-        if dcf.kind(cnode) == .List {
-          ci := cnode.first
-          for ci != nil {
-            if dcf.kind(ci) == .Table {
-              array.push(&copies, CopyStepSpec{
-                src: val_str(dcf.get(ci, "src"), ""),
-                dst: val_str(dcf.get(ci, "dst"), ""),
-                from: val_str(dcf.get(ci, "from"), ""),
-                chown: val_str(dcf.get(ci, "chown"), ""),
-              })
-            }
-            ci = ci.next
-          }
-        }
-        hc := HealthcheckSpec{ enabled: false }
-        hc_node := dcf.get(it, "healthcheck")
-        if dcf.kind(hc_node) == .Table {
-          hc = HealthcheckSpec{
-            enabled: true,
-            cmd: val_str(dcf.get(hc_node, "cmd"), ""),
-            interval_ns: val_u64(dcf.get(hc_node, "interval"), 30000000000),
-            timeout_ns: val_u64(dcf.get(hc_node, "timeout"), 5000000000),
-            retries: val_u32(dcf.get(hc_node, "retries"), 3),
-          }
-        }
-        steps := array.make<StageStepSpec>(arena)
-        snode := dcf.get(it, "steps")
-        if dcf.kind(snode) == .List {
-          si := snode.first
-          for si != nil {
-            if dcf.kind(si) == .Table {
-              sc := dcf.get(si, "copy")
-              sr := val_str(dcf.get(si, "run"), "")
-              if dcf.kind(sc) == .Table {
-                array.push(&steps, StageStepSpec{
-                  has_copy: true,
-                  copy: CopyStepSpec{
-                    src: val_str(dcf.get(sc, "src"), ""),
-                    dst: val_str(dcf.get(sc, "dst"), ""),
-                    from: val_str(dcf.get(sc, "from"), ""),
-                    chown: val_str(dcf.get(sc, "chown"), ""),
-                  },
-                })
-              } else if sr.len > 0 {
-                array.push(&steps, StageStepSpec{ has_copy: false, run: sr })
-              }
-            }
-            si = si.next
-          }
-        }
-        array.push(&st_list, StageSpec{
-          name: val_str(dcf.get(it, "name"), ""),
-          from: val_str(dcf.get(it, "from"), ""),
-          workdir: val_str(dcf.get(it, "workdir"), ""),
-          user: val_str(dcf.get(it, "user"), ""),
-          args: decode_kv_map(arena, dcf.get(it, "args")),
-          env: decode_kv_map(arena, dcf.get(it, "env")),
-          labels: decode_kv_map(arena, dcf.get(it, "labels")),
-          expose: decode_u16_list(arena, dcf.get(it, "expose")),
-          copy: copies.items,
-          run: decode_str_list(arena, dcf.get(it, "run")),
-          steps: steps.items,
-          cache_mounts: decode_str_list(arena, dcf.get(it, "cache_mounts")),
-          secrets: decode_str_list(arena, dcf.get(it, "secrets")),
-          entrypoint: decode_str_list(arena, dcf.get(it, "entrypoint")),
-          cmd: decode_str_list(arena, dcf.get(it, "cmd")),
-          healthcheck: hc,
-        })
+        fallback := strings.format(arena, "stage_{}", idx)
+        array.push(&st_list, decode_stage_node(arena, it, fallback))
+        idx += 1
       }
       it = it.next
     }
+  } else if dcf.kind(st_node) == .Table {
+    it := st_node.first
+    for it != nil {
+      if dcf.kind(it) == .Table && it.key.len > 0 {
+        array.push(&st_list, decode_stage_node(arena, it, it.key))
+      }
+      it = it.next
+    }
+  } else if val_str(dcf.get(root, "from"), "").len > 0 {
+    st := decode_stage_node(arena, root, "main")
+    st.name = "main"
+    array.push(&st_list, st)
   }
   rec.stages = st_list.items
 
@@ -412,13 +541,17 @@ fn decode_recipe(arena: *mem.Arena, root: *const dcf.Value) LoadRecipeResult {
     }
   }
 
-  // Decode VM provisioners
+  // Decode VM provisioners (bare string = shell provisioner, or full table).
   pr_list := array.make<ProvisionerSpec>(arena)
   pr_node := dcf.get(root, "provisioners")
   if dcf.kind(pr_node) == .List {
     it := pr_node.first
     for it != nil {
-      if dcf.kind(it) == .Table {
+      if dcf.kind(it) == .String && it.text.len > 0 {
+        lines := array.make<str>(arena)
+        array.push(&lines, it.text)
+        array.push(&pr_list, ProvisionerSpec{ kind: "shell", inline: lines.items })
+      } else if dcf.kind(it) == .Table {
         array.push(&pr_list, ProvisionerSpec{
           kind: val_str(dcf.get(it, "kind"), ""),
           name: val_str(dcf.get(it, "name"), ""),
@@ -437,7 +570,7 @@ fn decode_recipe(arena: *mem.Arena, root: *const dcf.Value) LoadRecipeResult {
   // Semantic checks
   if bytes.equal(rec.target, "oci") {
     if rec.stages.len == 0 {
-      return LoadRecipeResult{ ok: false, error: "target = oci requires at least one entry in `stages`" }
+      return LoadRecipeResult{ ok: false, error: "target = oci requires `from` or at least one entry in `stages`" }
     }
     // Verify multi-stage `copy[].from` references point to an earlier stage (or external image with ':' or '/')
     for i in 0..rec.stages.len {

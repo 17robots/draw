@@ -21,14 +21,36 @@ type VmTargetConfig = {
   output_path?: string min 1
 }
 
+type CopyStep = {
+  src: string min 1
+  dst: string min 1
+  from?: string min 1
+  chown?: string min 1
+}
+
+type StageHealthcheck = {
+  cmd: string min 1
+  interval: duration = 30s min 1s
+  timeout: duration = 5s min 1s
+  retries: u32 = 3 min 1
+}
+
+type StageStep = {
+  copy?: string min 1 | CopyStep
+  run?: string min 1
+}
+
 /// Unique recipe name.
 name: string min 1 max 128
 
 /// Build target: OCI container image or golden VM image (AWS AMI, GCP Image, QEMU qcow2).
 target: oci | aws_ami | gcp_image | qemu = oci
 
-/// Output tags/names (e.g. ["localhost/my-app:v1", "ghcr.io/org/my-app:latest"]).
-tags?: [string min 1]
+/// Single output tag shorthand (e.g. "localhost/my-app:dev").
+tag?: string min 1
+
+/// Output tags/names (single string or list, e.g. ["localhost/my-app:v1", "ghcr.io/org/my-app:latest"]).
+tags?: string min 1 | [string min 1]
 
 /// Build context directory (for OCI `COPY` and content hashing).
 context: string = "." min 1
@@ -51,11 +73,55 @@ tls_verify: bool = true
 /// Optional path to emit a valid `.dcf` artifact manifest (for `dam` or `desk` `use`).
 output_dcf?: string min 1
 
-/// Multi-stage OCI build definition (required when `target = oci`).
-stages?: [use ./stage.schema.dcf]
+/// Multi-stage OCI build definition: keyed map (`stages { builder { ... } runtime { ... } }`) or ordered list.
+stages?: [use ./stage.schema.dcf] | map { use ./stage.schema.dcf }
+
+// --- Single-stage OCI shorthand fields (use directly instead of wrapping in `stages`) ---
+
+/// Base image for a single-stage OCI recipe (e.g. "docker.io/library/python:3.12-slim").
+from?: string min 1
+
+/// Working directory for a single-stage OCI recipe (`WORKDIR`).
+workdir?: string min 1
+
+/// User/UID for a single-stage OCI recipe (`USER`).
+user?: string min 1
+
+/// Runtime environment variables for a single-stage OCI recipe (`ENV`).
+env?: map { string }
+
+/// OCI image metadata labels for a single-stage OCI recipe (`LABEL`).
+labels?: map { string }
+
+/// Exposed container ports for a single-stage OCI recipe (`EXPOSE`).
+expose?: u16 min 1 | [u16 min 1]
+
+/// Files copied into a single-stage OCI recipe (`COPY`).
+copy?: [string min 1 | CopyStep]
+
+/// Shell commands executed in a single-stage OCI recipe (`RUN`).
+run?: string min 1 | [string min 1]
+
+/// Ordered interleaved `copy`/`run` steps for a single-stage OCI recipe.
+steps?: [string min 1 | StageStep]
+
+/// BuildKit/Podman cache mount targets for a single-stage OCI recipe.
+cache_mounts?: [string min 1]
+
+/// Build-time secret IDs for a single-stage OCI recipe.
+secrets?: [string min 1]
+
+/// Container entrypoint for a single-stage OCI recipe (`ENTRYPOINT`).
+entrypoint?: string min 1 | [string min 1]
+
+/// Default command for a single-stage OCI recipe (`CMD`).
+cmd?: string min 1 | [string min 1]
+
+/// Optional OCI HEALTHCHECK for a single-stage OCI recipe.
+healthcheck?: string min 1 | StageHealthcheck
 
 /// VM builder configuration (required when `target = aws_ami | gcp_image | qemu`).
 vm?: VmTargetConfig
 
-/// Ordered VM provisioning steps (for `target = aws_ami | gcp_image | qemu`).
-provisioners?: [use ./provisioner.schema.dcf]
+/// Ordered VM provisioning steps: bare string (shell command) or full provisioner table.
+provisioners?: [string min 1 | use ./provisioner.schema.dcf]

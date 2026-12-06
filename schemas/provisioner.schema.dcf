@@ -6,8 +6,8 @@ kind: shell | file | podman | desk_agent
 /// Optional step name for logs and caching.
 name?: string min 1
 
-/// Shell lines executed on the VM (for `kind = shell`).
-inline?: [string min 1]
+/// Shell lines executed on the VM (for `kind = shell`): single command or list.
+inline?: string min 1 | [string min 1]
 
 /// Source file path (for `kind = file`).
 src?: string min 1
