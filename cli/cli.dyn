@@ -12,7 +12,7 @@ use "std/time"
 use core "../core"
 use schemas "../schemas"
 
-pub const Version: str = "0.2.1"
+pub const Version: str = "0.2.2"
 
 pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if args.len < 2 {
@@ -146,6 +146,7 @@ fn install_draw_schemas(arena: *mem.Arena) str {
   _ = fs.write_all(strings.format(arena, "{}/stage.schema.dcf", dir), schemas.StageSchemaSrc) catch {}
   _ = fs.write_all(strings.format(arena, "{}/provisioner.schema.dcf", dir), schemas.ProvisionerSchemaSrc) catch {}
   _ = fs.write_all(strings.format(arena, "{}/recipe.schema.dcf", dir), schemas.RecipeSchemaSrc) catch {}
+  if home.len > 0 { return "~/.draw/schemas/recipe.schema.dcf" }
   return strings.format(arena, "{}/recipe.schema.dcf", dir)
 }
 
