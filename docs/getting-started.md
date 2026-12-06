@@ -1,0 +1,71 @@
+# Getting Started
+
+Draw is a single-binary container and golden VM image baker driven by typed [DCF](https://17robots.github.io/dcf/) recipes. It replaces Dockerfiles and Packer HCL templates with schema-checked recipes, content-addressed caching, SBOM provenance, and typed DCF outputs for [Dam](https://17robots.github.io/dam/) and [Desk](https://17robots.github.io/desk/).
+
+## Install
+
+Install Draw via [mise](https://mise.jdx.dev/):
+
+```bash
+mise use -g github:17robots/dcf@latest github:17robots/draw@latest
+draw --version
+```
+
+On first run (and automatically after every upgrade), Draw installs its DCF schemas into `~/.draw/schemas` and registers the `$draw` prefix in `~/.config/dcf/prefixes.dcf` so `dcf check` and `dcf lsp` work immediately.
+
+## Quickstart
+
+Scaffold a starter OCI or VM recipe (`--target oci|aws_ami|gcp_image|qemu`):
+
+```bash
+draw init image.dcf --target oci
+```
+
+```dcf
+//@schema $draw/recipe
+name = my-app
+target = oci
+tags = ["localhost/my-app:v1"]
+context = "."
+output_dcf = "./generated/image.dcf"
+
+stages = [
+  {
+    name = runtime
+    from = "docker.io/library/alpine:3.20"
+    workdir = /app
+    run = ["echo 'hello from draw' > /app/banner.txt"]
+    expose = [8080]
+    cmd = ["/bin/sh", "-c", "cat /app/banner.txt"]
+  }
+]
+```
+
+Validate, preview the compiled Containerfile, build, and inspect cache state:
+
+```bash
+draw validate image.dcf
+draw render image.dcf
+draw build image.dcf
+draw inspect image.dcf
+```
+
+## Importing an Existing Dockerfile
+
+Convert multi-stage Dockerfiles straight into typed DCF recipes:
+
+```bash
+draw import Dockerfile -o image.dcf --name my-app
+draw validate image.dcf
+draw build image.dcf
+```
+
+## Watch Mode & Desk Integration
+
+Rebuild automatically whenever source files or the recipe change:
+
+```bash
+draw watch image.dcf
+```
+
+Or link the recipe directly inside a Desk workload (`draw = "../draw/api.dcf"`) so `desk dev` rebuilds and rolls your service on every save.

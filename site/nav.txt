@@ -1,0 +1,8 @@
+// Pages in reading order for the Draw documentation site.
+Guide
+  docs/getting-started.md  Getting started
+  docs/oci-images.md  OCI container images
+  docs/vm-images.md  Golden VM images
+Reference
+  docs/cli.md  CLI reference
+  docs/CONFIG.md  Configuration schema

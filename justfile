@@ -45,6 +45,12 @@ fmt:
     {{dyn}} fmt core
     {{dyn}} fmt cli
 
+# Build the static documentation site into build/site
+site:
+    mkdir -p build
+    {{dyn}} build site --release --output build/draw-site
+    ./build/draw-site . build/site
+
 # Run full verification suite (schemas, unit tests, build, and live OCI + VM smoke tests)
 verify: test build
     ./scripts/smoke.sh ./build/draw
