@@ -13,7 +13,7 @@ use core "../core"
 use dcf "../deps/dcf"
 use schemas "../schemas"
 
-pub const Version: str = "0.5.0"
+pub const Version: str = "0.5.1"
 
 pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if args.len < 2 {
@@ -189,6 +189,7 @@ fn register_dcf_prefix(arena: *mem.Arena, prefix_name: str, schema_dir: str) {
     src := fs.read_all(arena, reg, 256 * mem.KiB) catch empty_e
     if src.len > 0 {
       problem: dcf.Problem
+      _ = problem
       tree := dcf.parse_tree(arena, src, &problem) catch nil
       if tree != nil && dcf.kind(tree) == .Table {
         m := tree.first
@@ -228,15 +229,17 @@ fn ensure_draw_schemas(arena: *mem.Arena) {
   _ = install_draw_schemas(arena)
 }
 
-fn install_draw_schemas(arena: *mem.Arena) str {
-  dir := draw_schemas_dir(arena)
+fn install_draw_schemas(_arena: *mem.Arena) str {
+  scratch := mem.arena_alloc(32 * mem.KiB)
+  defer mem.arena_release(scratch)
+  dir := draw_schemas_dir(scratch)
   _ = fs.make_directory_all(dir) catch {}
-  _ = fs.write_all(strings.format(arena, "{}/stage.schema.dcf", dir), schemas.StageSchemaSrc) catch {}
-  _ = fs.write_all(strings.format(arena, "{}/provisioner.schema.dcf", dir), schemas.ProvisionerSchemaSrc) catch {}
-  _ = fs.write_all(strings.format(arena, "{}/recipe.schema.dcf", dir), schemas.RecipeSchemaSrc) catch {}
-  _ = fs.write_all(strings.format(arena, "{}/bake.schema.dcf", dir), schemas.BakeSchemaSrc) catch {}
-  _ = fs.write_all(strings.format(arena, "{}/.version", dir), Version) catch {}
-  register_dcf_prefix(arena, "draw", dir)
+  _ = fs.write_all(strings.format(scratch, "{}/stage.schema.dcf", dir), schemas.StageSchemaSrc) catch {}
+  _ = fs.write_all(strings.format(scratch, "{}/provisioner.schema.dcf", dir), schemas.ProvisionerSchemaSrc) catch {}
+  _ = fs.write_all(strings.format(scratch, "{}/recipe.schema.dcf", dir), schemas.RecipeSchemaSrc) catch {}
+  _ = fs.write_all(strings.format(scratch, "{}/bake.schema.dcf", dir), schemas.BakeSchemaSrc) catch {}
+  _ = fs.write_all(strings.format(scratch, "{}/.version", dir), Version) catch {}
+  register_dcf_prefix(scratch, "draw", dir)
   return "$draw/recipe"
 }
 

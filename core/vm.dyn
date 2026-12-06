@@ -86,7 +86,7 @@ fn url_encode_form(arena: *mem.Arena, s: str) str {
       tmp: [1]u8 = [ch]
       strings.append(arena, &b, tmp[..])
     } else {
-      esc: [3]u8 = ['%', hex_chars[#cast(usize, (ch >> 4) & 0x0f)], hex_chars[#cast(usize, ch & 0x0f)]]
+      esc: [3]u8 = ['%', hex_chars[(ch >> 4) & 0x0f], hex_chars[ch & 0x0f]]
       strings.append(arena, &b, esc[..])
     }
   }
@@ -328,7 +328,7 @@ pub fn build_vm_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *cons
         qsys,
         boot_args.items,
         process.Options{ environment: inherit_env(arena), group: true },
-        process.CaptureOptions{ timeout: #cast(i64, wait_s) * time.Second, output_limit: 256 * 1024, error_limit: 64 * 1024 },
+        process.CaptureOptions{ timeout: wait_s * time.Second, output_limit: 256 * 1024, error_limit: 64 * 1024 },
       ) catch {
         return BuildResult{ ok: false, error: "failed to boot qemu-system-x86_64 for VM baking" }
       }
@@ -378,7 +378,7 @@ pub fn build_vm_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *cons
     // Poll DescribeInstances until instance enters running/stopped state (skip wait if mock doesn't return pending)
     wait_s := recipe.vm.wait_secs
     if wait_s == 0 { wait_s = 300 }
-    inst_deadline := time.deadline_after(#cast(i64, wait_s) * time.Second)
+    inst_deadline := time.deadline_after(wait_s * time.Second)
     for !time.deadline_expired(&inst_deadline) {
       desc_body := strings.format(arena, "Action=DescribeInstances&Version=2016-11-15&InstanceId.1={}", url_encode_form(arena, inst_id))
       dr := aws_sigv4_post(arena, ep, recipe.vm.region, "ec2", desc_body, ak, sk)
@@ -401,7 +401,7 @@ pub fn build_vm_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *cons
     if ami_id.len == 0 { ami_id = strings.format(arena, "ami-{}", recipe.recipe_hash[..12]) }
 
     // Poll DescribeImages until AMI is available (immediate if mock doesn't return pending)
-    ami_deadline := time.deadline_after(#cast(i64, wait_s) * time.Second)
+    ami_deadline := time.deadline_after(wait_s * time.Second)
     for !time.deadline_expired(&ami_deadline) {
       di_body := strings.format(arena, "Action=DescribeImages&Version=2016-11-15&ImageId.1={}", url_encode_form(arena, ami_id))
       di := aws_sigv4_post(arena, ep, recipe.vm.region, "ec2", di_body, ak, sk)
@@ -467,7 +467,7 @@ pub fn build_vm_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *cons
       inst_url := strings.format(arena, "{}/{}", vm_url, vm_name)
       wait_s := recipe.vm.wait_secs
       if wait_s == 0 { wait_s = 300 }
-      g_dead := time.deadline_after(#cast(i64, wait_s) * time.Second)
+      g_dead := time.deadline_after(wait_s * time.Second)
       for !time.deadline_expired(&g_dead) {
         gr := curl_request(arena, "GET", inst_url, gcp_hdrs[..], "")
         if !gr.ok { break }

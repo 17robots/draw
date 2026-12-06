@@ -13,8 +13,8 @@ pub fn hex_encode(arena: *mem.Arena, raw: []const u8) str {
   buf := mem.push_bytes(arena, raw.len * 2)
   for i in 0..raw.len {
     b := raw[i]
-    buf[i * 2] = HexDigits[#cast(usize, (b >> 4) & 0x0F)]
-    buf[i * 2 + 1] = HexDigits[#cast(usize, b & 0x0F)]
+    buf[i * 2] = HexDigits[(b >> 4) & 0x0F]
+    buf[i * 2 + 1] = HexDigits[b & 0x0F]
   }
   return buf
 }

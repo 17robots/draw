@@ -293,22 +293,26 @@ pub fn render_containerfile(arena: *mem.Arena, recipe: *const RecipeSpec, ctx_ha
 }
 
 pub fn detect_oci_builder(arena: *mem.Arena) str {
+  scratch := mem.arena_alloc(8 * mem.KiB)
+  defer mem.arena_release(scratch)
   empty_e: []u8
-  p := process.find_executable(arena, "podman") catch empty_e
-  if p.len > 0 { return p }
-  d := process.find_executable(arena, "docker") catch empty_e
-  if d.len > 0 { return d }
-  b := process.find_executable(arena, "buildah") catch empty_e
-  if b.len > 0 { return b }
+  p := process.find_executable(scratch, "podman") catch empty_e
+  if p.len > 0 { return strings.clone(arena, p) }
+  d := process.find_executable(scratch, "docker") catch empty_e
+  if d.len > 0 { return strings.clone(arena, d) }
+  b := process.find_executable(scratch, "buildah") catch empty_e
+  if b.len > 0 { return strings.clone(arena, b) }
   return ""
 }
 
 fn inherit_env(arena: *mem.Arena) [][]const u8 {
+  scratch := mem.arena_alloc(8 * mem.KiB)
+  defer mem.arena_release(scratch)
   list := array.make<[]const u8>(arena)
   keys: [6]str = ["PATH", "HOME", "USER", "XDG_RUNTIME_DIR", "DOCKER_HOST", "CONTAINER_HOST"]
   empty_v: []u8
   for k in keys {
-    v := process.environment(arena, k) catch empty_v
+    v := process.environment(scratch, k) catch empty_v
     if v.len > 0 {
       array.push(&list, strings.format(arena, "{}={}", k, v))
     }
