@@ -12,7 +12,7 @@ use "std/time"
 use core "../core"
 use schemas "../schemas"
 
-pub const Version: str = "0.1.0"
+pub const Version: str = "0.2.0"
 
 pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if args.len < 2 {
@@ -54,7 +54,7 @@ fn print_usage() {
   console.println("  draw schemas  [install]                                          Install DCF schemas for dcf lsp")
   console.println("  draw validate <image.dcf>                                        Validate recipe & stage graph")
   console.println("  draw render   <image.dcf>                                        Print compiled Containerfile / cloud-init")
-  console.println("  draw build    <image.dcf> [--arg k=v] [--push] [--no-cache] [--emit-dcf PATH] [--dry-run]")
+  console.println("  draw build    <image.dcf> [--arg k=v] [--secret id=...,src=...] [--push] [--no-cache] [--emit-dcf PATH] [--dry-run]")
   console.println("  draw watch    <image.dcf> [--interval MS] [--push] [--emit-dcf PATH] [--once]")
   console.println("  draw inspect  <image.dcf>                                        Show hashes & cache status")
   console.println("  draw history                                                     Show past builds (.draw/history.log)")
@@ -78,7 +78,7 @@ fn find_flag(args: [][]const u8, name: str, fallback: str) str {
 }
 
 fn is_value_flag(arg: []const u8) bool {
-  return bytes.equal(arg, "--target") || bytes.equal(arg, "-o") || bytes.equal(arg, "--output") || bytes.equal(arg, "--arg") || bytes.equal(arg, "--emit-dcf") || bytes.equal(arg, "--name") || bytes.equal(arg, "--interval")
+  return bytes.equal(arg, "--target") || bytes.equal(arg, "-o") || bytes.equal(arg, "--output") || bytes.equal(arg, "--arg") || bytes.equal(arg, "--secret") || bytes.equal(arg, "--emit-dcf") || bytes.equal(arg, "--name") || bytes.equal(arg, "--interval")
 }
 
 fn first_positional(args: [][]const u8) str {
@@ -113,6 +113,20 @@ fn collect_cli_args(arena: *mem.Arena, args: [][]const u8) []core.KvPair {
       if eq > 0 && eq < raw.len {
         array.push(&list, core.KvPair{ key: raw[..eq], value: raw[eq + 1..] })
       }
+      i += 2
+      continue
+    }
+    i += 1
+  }
+  return list.items
+}
+
+fn collect_cli_secrets(arena: *mem.Arena, args: [][]const u8) []str {
+  list := array.make<str>(arena)
+  i: usize = 0
+  for i < args.len {
+    if bytes.equal(args[i], "--secret") && i + 1 < args.len {
+      array.push(&list, args[i + 1])
       i += 2
       continue
     }
@@ -225,7 +239,7 @@ fn cmd_render(arena: *mem.Arena, args: [][]const u8) i32 {
     return 1
   }
   if bytes.equal(loaded.recipe.target, "oci") {
-    ctx_h := core.hash_context_dir_excluding(arena, loaded.recipe.context, loaded.recipe.output_dcf)
+    ctx_h := core.hash_context_dir_with_ignores(arena, loaded.recipe.context, loaded.recipe.output_dcf, loaded.recipe.ignore)
     console.print("{}", core.render_containerfile(arena, &loaded.recipe, ctx_h))
   } else {
     console.print("{}", core.render_vm_provision_script(arena, &loaded.recipe))
@@ -246,6 +260,7 @@ fn cmd_build(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   opts := core.BuildOptions{
     cli_args: collect_cli_args(arena, args),
+    cli_secrets: collect_cli_secrets(arena, args),
     force_push: has_flag(args, "--push"),
     no_cache: has_flag(args, "--no-cache"),
     dry_run: has_flag(args, "--dry-run"),
@@ -285,6 +300,7 @@ fn cmd_watch(arena: *mem.Arena, args: [][]const u8) i32 {
   once := has_flag(args, "--once")
   opts := core.BuildOptions{
     cli_args: collect_cli_args(arena, args),
+    cli_secrets: collect_cli_secrets(arena, args),
     force_push: has_flag(args, "--push"),
     no_cache: false,
     dry_run: has_flag(args, "--dry-run"),
@@ -320,7 +336,7 @@ fn cmd_watch(arena: *mem.Arena, args: [][]const u8) i32 {
     r := &loaded.recipe
     emit_path := r.output_dcf
     if opts.emit_dcf_override.len > 0 { emit_path = opts.emit_dcf_override }
-    ctx_h := core.hash_context_dir_excluding(tick_arena, r.context, emit_path)
+    ctx_h := core.hash_context_dir_with_ignores(tick_arena, r.context, emit_path, r.ignore)
     changed := !bytes.equal(r.recipe_hash, last_recipe_hash) || !bytes.equal(ctx_h, last_ctx_hash)
     if changed {
       if last_recipe_hash.len > 0 {
@@ -373,7 +389,7 @@ fn cmd_inspect(arena: *mem.Arena, args: [][]const u8) i32 {
     return 1
   }
   r := &loaded.recipe
-  ctx_h := core.hash_context_dir_excluding(arena, r.context, r.output_dcf)
+  ctx_h := core.hash_context_dir_with_ignores(arena, r.context, r.output_dcf, r.ignore)
   primary_tag: str = strings.format(arena, "localhost/{}:latest", r.name)
   if r.tags.len > 0 { primary_tag = r.tags[0] }
   console.println("Recipe:       {}", r.name)

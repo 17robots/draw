@@ -12,6 +12,7 @@ use "std/time"
 
 pub struct BuildOptions {
   cli_args: []KvPair,
+  cli_secrets: []str,
   force_push: bool,
   no_cache: bool,
   dry_run: bool,
@@ -70,7 +71,18 @@ pub fn render_containerfile(arena: *mem.Arena, recipe: *const RecipeSpec, ctx_ha
       strings.append(arena, &b, strings.format(arena, " {} {}\n", c.src, c.dst))
     }
     for r in s.run {
-      strings.append(arena, &b, strings.format(arena, "RUN {}\n", r))
+      strings.append(arena, &b, "RUN")
+      for cm in s.cache_mounts {
+        if cm.len > 0 {
+          strings.append(arena, &b, strings.format(arena, " --mount=type=cache,target={}", cm))
+        }
+      }
+      for sec in s.secrets {
+        if sec.len > 0 {
+          strings.append(arena, &b, strings.format(arena, " --mount=type=secret,id={}", sec))
+        }
+      }
+      strings.append(arena, &b, strings.format(arena, " {}\n", r))
     }
     for p in s.expose {
       strings.append(arena, &b, strings.format(arena, "EXPOSE {}\n", p))
@@ -187,10 +199,25 @@ pub fn check_oci_cache(arena: *mem.Arena, cli: str, tag: str, recipe_hash: str, 
   return ""
 }
 
+fn oci_inspect_repo_digest(arena: *mem.Arena, cli: str, tag: str) str {
+  args: [6][]const u8 = [cli, "image", "inspect", "--format", "{{if .RepoDigests}}{{index .RepoDigests 0}}{{end}}", tag]
+  cap := process.capture(
+    arena,
+    cli,
+    args[..],
+    process.Options{ environment: inherit_env(arena), group: true },
+    process.CaptureOptions{ timeout: 10 * time.Second, output_limit: 4096, error_limit: 4096 },
+  ) catch {
+    return ""
+  }
+  if !cap.exit.finished || cap.exit.code != 0 { return "" }
+  return trim_ascii(cap.output)
+}
+
 pub fn build_oci_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const BuildOptions) BuildResult {
   emit_path := recipe.output_dcf
   if opts.emit_dcf_override.len > 0 { emit_path = opts.emit_dcf_override }
-  ctx_hash := hash_context_dir_excluding(arena, recipe.context, emit_path)
+  ctx_hash := hash_context_dir_with_ignores(arena, recipe.context, emit_path, recipe.ignore)
   primary_tag: str = strings.format(arena, "localhost/{}:latest", recipe.name)
   if recipe.tags.len > 0 { primary_tag = recipe.tags[0] }
 
@@ -234,6 +261,7 @@ pub fn build_oci_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *con
         }
         res.pushed = true
       }
+      res.image_digest = oci_inspect_repo_digest(arena, cli, primary_tag)
       return finalize_build(arena, recipe, opts, res)
     }
   }
@@ -270,6 +298,28 @@ pub fn build_oci_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *con
   for a in opts.cli_args {
     array.push(&args, "--build-arg")
     array.push(&args, strings.format(arena, "{}={}", a.key, a.value))
+  }
+  for s in opts.cli_secrets {
+    if s.len > 0 {
+      array.push(&args, "--secret")
+      array.push(&args, s)
+    }
+  }
+  ignores := load_ignore_patterns(arena, recipe.context, recipe.ignore)
+  if ignores.len > 0 && (bytes.ends_with(cli, "podman") || bytes.ends_with(cli, "buildah")) {
+    ig_buf := strings.Builder{}
+    strings.append(arena, &ig_buf, ".git\n.draw\n.desk\n.dam\n")
+    for p in ignores {
+      strings.append(arena, &ig_buf, p)
+      strings.append(arena, &ig_buf, "\n")
+    }
+    ig_path := strings.format(arena, ".draw/{}.ignore", recipe.name)
+    wrote_ig := true
+    fs.write_all(ig_path, strings.bytes(&ig_buf)) catch { wrote_ig = false }
+    if wrote_ig {
+      array.push(&args, "--ignorefile")
+      array.push(&args, ig_path)
+    }
   }
   array.push(&args, recipe.context)
 
@@ -312,6 +362,7 @@ pub fn build_oci_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *con
     }
     res.pushed = true
   }
+  res.image_digest = oci_inspect_repo_digest(arena, cli, primary_tag)
   return finalize_build(arena, recipe, opts, res)
 }
 

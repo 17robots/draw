@@ -78,7 +78,70 @@ fn normalize_rel_path(p: []const u8) []const u8 {
   return out
 }
 
-fn walk_context(arena: *mem.Arena, dir_path: str, prefix: str, exclude_rel: []const u8, b: *strings.Builder, depth: usize) {
+fn glob_match(pat: []const u8, text: []const u8) bool {
+  pi: usize = 0
+  ti: usize = 0
+  star_p: usize = pat.len + 1
+  star_t: usize = 0
+  for ti < text.len {
+    if pi < pat.len && pat[pi] == '*' {
+      star_p = pi
+      star_t = ti
+      pi += 1
+    } else if pi < pat.len && (pat[pi] == '?' || pat[pi] == text[ti]) {
+      pi += 1
+      ti += 1
+    } else if star_p <= pat.len {
+      pi = star_p + 1
+      star_t += 1
+      ti = star_t
+    } else {
+      return false
+    }
+  }
+  for pi < pat.len && pat[pi] == '*' { pi += 1 }
+  return pi == pat.len
+}
+
+fn matches_ignore_pattern(pat_raw: []const u8, name: []const u8, rel: []const u8) bool {
+  pat := normalize_rel_path(trim_ascii(pat_raw))
+  if pat.len == 0 || pat[0] == '#' { return false }
+  if pat[pat.len - 1] == '/' { pat = pat[..pat.len - 1] }
+  if pat.len == 0 { return false }
+  // Match either the relative path or basename (e.g. "*.log", "target", "dist/**")
+  if glob_match(pat, rel) || glob_match(pat, name) { return true }
+  // Directory prefix match: "target" matches "target/debug/app"
+  if rel.len > pat.len && bytes.starts_with(rel, pat) && rel[pat.len] == '/' { return true }
+  return false
+}
+
+pub fn load_ignore_patterns(arena: *mem.Arena, context_dir: str, extra: []const str) []str {
+  list := array.make<str>(arena)
+  ignore_file := strings.format(arena, "{}/.drawignore", context_dir)
+  if fs.exists(ignore_file) {
+    empty_b: []u8
+    raw := fs.read_all(arena, ignore_file, 256 * 1024) catch empty_b
+    pos: usize = 0
+    for pos < raw.len {
+      nl := pos
+      for nl < raw.len && raw[nl] != '\n' { nl += 1 }
+      line := trim_ascii(raw[pos..nl])
+      if line.len > 0 && line[0] != '#' {
+        array.push(&list, line)
+      }
+      pos = nl + 1
+    }
+  }
+  for p in extra {
+    trimmed := trim_ascii(p)
+    if trimmed.len > 0 && trimmed[0] != '#' {
+      array.push(&list, trimmed)
+    }
+  }
+  return list.items
+}
+
+fn walk_context(arena: *mem.Arena, dir_path: str, prefix: str, exclude_rel: []const u8, ignores: []const str, b: *strings.Builder, depth: usize) {
   if depth > 12 { return }
   entries := fs.list(arena, dir_path) catch { return }
   names := array.make<[]const u8>(arena)
@@ -92,9 +155,17 @@ fn walk_context(arena: *mem.Arena, dir_path: str, prefix: str, exclude_rel: []co
     rel := name
     if prefix.len > 0 { rel = strings.format(arena, "{}/{}", prefix, name) }
     if exclude_rel.len > 0 && bytes.equal(rel, exclude_rel) { continue }
+    ignored := false
+    for pat in ignores {
+      if matches_ignore_pattern(pat, name, rel) {
+        ignored = true
+        break
+      }
+    }
+    if ignored { continue }
     meta := fs.link_metadata(full) catch { continue }
     if fs.is_directory(meta) {
-      walk_context(arena, full, rel, exclude_rel, b, depth + 1)
+      walk_context(arena, full, rel, exclude_rel, ignores, b, depth + 1)
     } else if fs.is_file(meta) {
       data := fs.read_all(arena, full, 8 * mem.MiB) catch { continue }
       strings.append(arena, b, rel)
@@ -105,9 +176,8 @@ fn walk_context(arena: *mem.Arena, dir_path: str, prefix: str, exclude_rel: []co
   }
 }
 
-// Computes a deterministic 16-hex SHA-256 digest of all files in `context_dir`,
-// excluding `exclude_path` (e.g. `output_dcf` so writing it never invalidates the context hash).
-pub fn hash_context_dir_excluding(arena: *mem.Arena, context_dir: str, exclude_path: str) str {
+// Computes a deterministic 16-hex SHA-256 digest of all non-ignored files in `context_dir`.
+pub fn hash_context_dir_with_ignores(arena: *mem.Arena, context_dir: str, exclude_path: str, extra_ignores: []const str) str {
   if context_dir.len == 0 || !fs.exists(context_dir) { return "0000000000000000" }
   ex := normalize_rel_path(exclude_path)
   ctx_norm := normalize_rel_path(context_dir)
@@ -117,9 +187,16 @@ pub fn hash_context_dir_excluding(arena: *mem.Arena, context_dir: str, exclude_p
       ex = ex[pref.len..]
     }
   }
+  ignores := load_ignore_patterns(arena, context_dir, extra_ignores)
   b := strings.Builder{}
-  walk_context(arena, context_dir, "", ex, &b, 0)
+  walk_context(arena, context_dir, "", ex, ignores, &b, 0)
   return sha256_short_hex(arena, strings.bytes(&b))
+}
+
+// Computes a deterministic 16-hex SHA-256 digest of all files in `context_dir`,
+// excluding `exclude_path` (e.g. `output_dcf` so writing it never invalidates the context hash).
+pub fn hash_context_dir_excluding(arena: *mem.Arena, context_dir: str, exclude_path: str) str {
+  return hash_context_dir_with_ignores(arena, context_dir, exclude_path, [])
 }
 
 // Computes a deterministic 16-hex SHA-256 digest of all files in `context_dir`.

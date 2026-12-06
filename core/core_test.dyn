@@ -89,3 +89,34 @@ fn test_context_hash_excludes_output_dcf() {
   h3 := hash_context_dir_excluding(arena, dir, "./generated/image.dcf")
   testing.expect(!bytes.equal(h1, h3), "source file edit changes context hash")
 }
+
+fn test_drawignore_cache_mounts_secrets_and_digest() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  src := "name = hardened\ntarget = oci\nignore = [\"*.log\", \"target/\"]\nstages = [\n  {\n    name = build\n    from = \"docker.io/library/alpine:3.20\"\n    cache_mounts = [\"/root/.cargo/registry\"]\n    secrets = [\"npmrc\"]\n    run = [\"echo ok\"]\n  }\n]\n"
+  loaded := parse_recipe_source(arena, src, "hardened.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  cf := render_containerfile(arena, &loaded.recipe, "1122334455667788")
+  testing.expect(has_substr(cf, "RUN --mount=type=cache,target=/root/.cargo/registry --mount=type=secret,id=npmrc echo ok"), "cache + secret mounts rendered")
+
+  dir := "/tmp/draw-ignore-test"
+  _ = fs.make_directory_all("/tmp/draw-ignore-test/target") catch {}
+  defer {
+    _ = fs.remove("/tmp/draw-ignore-test/.drawignore") catch {}
+    _ = fs.remove("/tmp/draw-ignore-test/app.txt") catch {}
+    _ = fs.remove("/tmp/draw-ignore-test/debug.log") catch {}
+    _ = fs.remove("/tmp/draw-ignore-test/secret.env") catch {}
+    _ = fs.remove("/tmp/draw-ignore-test/target/out.bin") catch {}
+    _ = fs.remove_directory("/tmp/draw-ignore-test/target") catch {}
+    _ = fs.remove_directory(dir) catch {}
+  }
+  _ = fs.write_all("/tmp/draw-ignore-test/.drawignore", "*.env\n") catch {}
+  _ = fs.write_all("/tmp/draw-ignore-test/app.txt", "v1") catch {}
+  h1 := hash_context_dir_with_ignores(arena, dir, "", loaded.recipe.ignore)
+  _ = fs.write_all("/tmp/draw-ignore-test/debug.log", "noise") catch {}
+  _ = fs.write_all("/tmp/draw-ignore-test/secret.env", "SECRET=1") catch {}
+  _ = fs.write_all("/tmp/draw-ignore-test/target/out.bin", "binary") catch {}
+  h2 := hash_context_dir_with_ignores(arena, dir, "", loaded.recipe.ignore)
+  testing.expect(bytes.equal(h1, h2), "ignored files from .drawignore and recipe.ignore do not change context hash")
+}

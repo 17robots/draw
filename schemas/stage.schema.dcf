@@ -48,6 +48,12 @@ copy?: [CopyStep]
 /// Shell commands executed in order (`RUN`).
 run?: [string min 1]
 
+/// BuildKit/Podman cache mount targets attached to `RUN` steps (e.g. ["/root/.cargo/registry"]).
+cache_mounts?: [string min 1]
+
+/// Build-time secret IDs mounted into `RUN` steps via `--mount=type=secret,id=<id>` (never baked into layers).
+secrets?: [string min 1]
+
 /// Container entrypoint (`ENTRYPOINT`).
 entrypoint?: [string min 1]
 
