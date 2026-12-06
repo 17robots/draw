@@ -225,6 +225,7 @@ fn test_spdx_sbom_and_ed25519_sign_verify_tamper() {
     _ = fs.remove(pub_path) catch {}
     _ = fs.remove(".draw/signed-unit.sbom.json") catch {}
     _ = fs.remove(".draw/signed-unit.sig.json") catch {}
+    _ = fs.remove(".draw/signed-unit.slsa.intoto.json") catch {}
   }
 
   src := "name = signed-unit\ntag = \"localhost/signed-unit:v1\"\nfrom = \"docker.io/library/alpine:3.20\"\nsign = true\nsigning_key = \"/tmp/draw-unit-sign.key\"\n"
@@ -371,4 +372,69 @@ fn test_cyclonedx_sbom_and_prune() {
   pr := prune_draw_dir(arena, prune_dir, 2, false)
   testing.expect(pr.files_removed == 1 && pr.history_trimmed == 2, "prune removed 1 scratch file and trimmed 2 history lines")
   testing.expect(!fs.exists("/tmp/draw-prune-unit/old.Containerfile") && fs.exists("/tmp/draw-prune-unit/keep.sig.json"), "scratch removed and signature kept")
+}
+
+fn test_dsse_slsa_provenance_and_sbom_policy() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  key_path := "/tmp/draw-slsa-unit.key"
+  pub_path := "/tmp/draw-slsa-unit.key.pub"
+  sbom_out := "/tmp/draw-slsa-policy.cdx.json"
+  _ = fs.remove(key_path) catch {}
+  _ = fs.remove(pub_path) catch {}
+  defer {
+    _ = fs.remove(key_path) catch {}
+    _ = fs.remove(pub_path) catch {}
+    _ = fs.remove(sbom_out) catch {}
+    _ = fs.remove(".draw/slsa-unit.sbom.json") catch {}
+    _ = fs.remove(".draw/slsa-unit.sig.json") catch {}
+    _ = fs.remove(".draw/slsa-unit.slsa.intoto.json") catch {}
+  }
+
+  src := "name = slsa-unit\ntag = \"ghcr.io/17robots/slsa-unit:v1\"\nfrom = \"docker.io/library/alpine:3.20\"\nsign = true\nsigning_key = \"/tmp/draw-slsa-unit.key\"\n"
+  loaded := parse_recipe_source(arena, src, "slsa.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  opts := BuildOptions{ dry_run: true }
+  res := build_oci_recipe(arena, &loaded.recipe, &opts)
+  testing.expect(res.ok, res.error)
+  testing.expect(res.provenance_path.len > 0 && fs.exists(res.provenance_path), "DSSE SLSA v1.0 provenance file written")
+
+  empty_b: []u8
+  prov_raw := fs.read_all(arena, res.provenance_path, 256 * 1024) catch empty_b
+  testing.expect(has_substr(prov_raw, "\"payloadType\":\"application/vnd.in-toto+json\""), "DSSE payloadType present")
+  testing.expect(has_substr(prov_raw, "\"signatures\":[{\"keyid\":\"sha256:"), "DSSE keyid signature present")
+
+  // Verify via verify_slsa_provenance_file AND auto-detect via verify_signature_file
+  vr := verify_slsa_provenance_file(arena, res.provenance_path, pub_path)
+  testing.expect(vr.ok && vr.slsa_verified && vr.sbom_verified, vr.error)
+  vr_auto := verify_signature_file(arena, res.provenance_path, pub_path)
+  testing.expect(vr_auto.ok && vr_auto.slsa_verified, vr_auto.error)
+
+  // Wrong key rejected
+  empty_kp := SigningKeypair{}
+  other := generate_ed25519_keypair(arena) catch empty_kp
+  bad_vr := verify_slsa_provenance_file(arena, res.provenance_path, other.public_b64)
+  testing.expect(!bad_vr.ok, "wrong public key must fail DSSE SLSA verification")
+
+  // Tampered SBOM detected via resolvedDependencies digest
+  sbom_txt := fs.read_all(arena, res.sbom_path, 256 * 1024) catch empty_b
+  _ = fs.write_all(res.sbom_path, strings.format(arena, "{} ", sbom_txt)) catch {}
+  t_vr := verify_slsa_provenance_file(arena, res.provenance_path, pub_path)
+  testing.expect(!t_vr.ok, "tampered resolvedDependency SBOM must fail SLSA verification")
+
+  // CycloneDX SBOM policy gate (--deny-pkg & --max-components)
+  sb := write_cyclonedx_sbom(arena, &loaded.recipe, &res, sbom_out, false)
+  testing.expect(sb.ok, sb.error)
+  ok_deny: [1]str = ["openssl=1.0"]
+  pol_ok := check_sbom_policy(arena, sbom_out, ok_deny[..], 10)
+  testing.expect(pol_ok.ok, "non-matching deny pattern should pass")
+
+  hit_deny: [1]str = ["alpine:3.20"]
+  pol_hit := check_sbom_policy(arena, sbom_out, hit_deny[..], 0)
+  testing.expect(!pol_hit.ok && pol_hit.violations.len == 1, "matching deny pattern should fail")
+
+  no_deny: []str
+  pol_cap := check_sbom_policy(arena, sbom_out, no_deny, 0)
+  testing.expect(pol_cap.ok, "max_components=0 means unlimited")
 }

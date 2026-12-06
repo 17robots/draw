@@ -29,7 +29,36 @@ pub struct VerifyResult {
   digest: str,
   public_key: str,
   sbom_verified: bool,
+  slsa_verified: bool,
   error: str,
+}
+
+pub const DsseInTotoType: str = "application/vnd.in-toto+json"
+
+// Standard DSSE Pre-Authentication Encoding (PAE):
+// PAE(type, body) = "DSSEv1 " + len(type) + " " + type + " " + len(body) + " " + body
+pub fn dsse_pae(arena: *mem.Arena, payload_type: str, payload: []const u8) []const u8 {
+  b := strings.Builder{}
+  strings.append(arena, &b, strings.format(arena, "DSSEv1 {} {} {} ", payload_type.len, payload_type, payload.len))
+  strings.append(arena, &b, payload)
+  return strings.bytes(&b)
+}
+
+fn is_hex64(s: []const u8) bool {
+  if s.len != 64 { return false }
+  for c in s {
+    ok := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+    if !ok { return false }
+  }
+  return true
+}
+
+fn normalize_subject_sha256(arena: *mem.Arena, digest: str, fallback: str) str {
+  s := digest
+  if bytes.starts_with(s, "sha256:") { s = s[7..] }
+  if is_hex64(s) { return s }
+  if fallback.len > 0 { return sha256_hex(arena, fallback) }
+  return sha256_hex(arena, digest)
 }
 
 pub fn generate_ed25519_keypair(arena: *mem.Arena) SigningKeypair!io.IoErr {
@@ -138,7 +167,203 @@ pub fn sign_build_result(arena: *mem.Arena, recipe_name: str, res: *const BuildR
     payload,
   )
   try fs.write_all(out_path, envelope)
+  _ = write_slsa_provenance(arena, recipe_name, res, &kp) catch ""
   return out_path
+}
+
+// Writes a standards-compliant DSSE (`application/vnd.in-toto+json`) SLSA v1.0 Provenance attestation
+// to `.draw/<recipe_name>.slsa.intoto.json`, signed with Ed25519 over the DSSE PAE message.
+pub fn write_slsa_provenance(arena: *mem.Arena, recipe_name: str, res: *const BuildResult, kp: *const SigningKeypair) str!io.IoErr {
+  seed := base64.decode(arena, kp.private_b64) catch { fail .InvalidInput }
+  if seed.len != 32 { fail .InvalidInput }
+  pub_raw := base64.decode(arena, kp.public_b64) catch { fail .InvalidInput }
+  key_id := strings.format(arena, "sha256:{}", sha256_hex(arena, pub_raw))
+
+  digest := res.image_digest
+  if digest.len == 0 { digest = res.artifact_id }
+  subj_sha := normalize_subject_sha256(arena, digest, res.primary_tag)
+  subj_name := res.primary_tag
+  if subj_name.len == 0 { subj_name = recipe_name }
+
+  sbom_sha := sha256_file_hex(arena, res.sbom_path)
+  dt := time.date_time(time.realtime_now(), 0)
+  ts_iso := strings.format(arena, "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
+  inv_id := strings.format(arena, "draw-{}-{}", recipe_name, now_unix_secs())
+
+  deps_json: str = "[]"
+  if res.sbom_path.len > 0 && sbom_sha.len > 0 {
+    deps_json = strings.format(
+      arena,
+      "[{{\"uri\":{},\"digest\":{{\"sha256\":{}}}}}]",
+      json.write_string(arena, res.sbom_path),
+      json.write_string(arena, sbom_sha),
+    )
+  }
+
+  stmt := strings.format(
+    arena,
+    "{{\"_type\":\"https://in-toto.io/Statement/v1\",\"subject\":[{{\"name\":{},\"digest\":{{\"sha256\":{}}}}}],\"predicateType\":\"https://slsa.dev/provenance/v1\",\"predicate\":{{\"buildDefinition\":{{\"buildType\":\"https://draw.17robots.com/recipe/v1\",\"externalParameters\":{{\"recipe\":{},\"target\":{},\"recipe_hash\":{},\"context_hash\":{}}},\"resolvedDependencies\":{}}},\"runDetails\":{{\"builder\":{{\"id\":\"https://17robots.com/draw/v0.9.0\"}},\"metadata\":{{\"invocationId\":{},\"finishedOn\":{}}}}}}}}}",
+    json.write_string(arena, subj_name),
+    json.write_string(arena, subj_sha),
+    json.write_string(arena, recipe_name),
+    json.write_string(arena, res.target),
+    json.write_string(arena, res.recipe_hash),
+    json.write_string(arena, res.context_hash),
+    deps_json,
+    json.write_string(arena, inv_id),
+    json.write_string(arena, ts_iso),
+  )
+
+  pae := dsse_pae(arena, DsseInTotoType, stmt)
+  sig_raw: [64]u8
+  ed25519.sign(sig_raw[..], pae, seed) catch { fail .InvalidInput }
+  sig_b64 := base64.encode(arena, sig_raw[..])
+  payload_b64 := base64.encode(arena, stmt)
+
+  _ = fs.make_directory_all(".draw") catch {}
+  out_path := strings.format(arena, ".draw/{}.slsa.intoto.json", recipe_name)
+  dsse := strings.format(
+    arena,
+    "{{\"payloadType\":{},\"payload\":{},\"signatures\":[{{\"keyid\":{},\"sig\":{},\"public_key\":{}}}]}}\n",
+    json.write_string(arena, DsseInTotoType),
+    json.write_string(arena, payload_b64),
+    json.write_string(arena, key_id),
+    json.write_string(arena, sig_b64),
+    json.write_string(arena, kp.public_b64),
+  )
+  try fs.write_all(out_path, dsse)
+  return out_path
+}
+
+// Verifies a standards-compliant DSSE (`application/vnd.in-toto+json`) SLSA v1.0 Provenance file
+// using Ed25519 over the DSSE PAE message and checks referenced SBOM digest if present.
+pub fn verify_slsa_provenance_file(arena: *mem.Arena, prov_path: str, pub_key_arg: str) VerifyResult {
+  raw := fs.read_all(arena, prov_path, 4 * mem.MiB) catch {
+    return VerifyResult{ ok: false, error: strings.format(arena, "cannot read provenance file '{}'", prov_path) }
+  }
+  parsed := json.parse(arena, raw) catch {
+    return VerifyResult{ ok: false, error: strings.format(arena, "invalid JSON in provenance file '{}'", prov_path) }
+  }
+  ptype := json.get<str>(parsed, "payloadType") catch ""
+  if !bytes.equal(ptype, DsseInTotoType) {
+    return VerifyResult{ ok: false, error: strings.format(arena, "unexpected DSSE payloadType '{}'", ptype) }
+  }
+  payload_b64 := json.get<str>(parsed, "payload") catch ""
+  if payload_b64.len == 0 {
+    return VerifyResult{ ok: false, error: "DSSE envelope missing payload" }
+  }
+  sigs := json.object_get(parsed, "signatures")
+  if !json.is_array(sigs) || json.count(sigs) == 0 {
+    return VerifyResult{ ok: false, error: "DSSE envelope has no signatures" }
+  }
+  sig0 := json.at(sigs, 0)
+  sig_b64 := json.get<str>(sig0, "sig") catch ""
+  env_pub_b64 := json.get<str>(sig0, "public_key") catch ""
+
+  use_pub_b64 := env_pub_b64
+  if pub_key_arg.len > 0 {
+    if fs.exists(pub_key_arg) {
+      pk_raw := fs.read_all(arena, pub_key_arg, 4096) catch {
+        return VerifyResult{ ok: false, error: strings.format(arena, "cannot read public key '{}'", pub_key_arg) }
+      }
+      use_pub_b64 = trim_ascii(pk_raw)
+    } else {
+      use_pub_b64 = trim_ascii(pub_key_arg)
+    }
+  }
+  pub_bytes := base64.decode(arena, use_pub_b64) catch {
+    return VerifyResult{ ok: false, error: "invalid base64 Ed25519 public key" }
+  }
+  if pub_bytes.len != 32 || !ed25519.valid_public_key(pub_bytes) {
+    return VerifyResult{ ok: false, error: "malformed Ed25519 public key" }
+  }
+  sig_bytes := base64.decode(arena, sig_b64) catch {
+    return VerifyResult{ ok: false, error: "invalid base64 DSSE signature" }
+  }
+  if sig_bytes.len != 64 {
+    return VerifyResult{ ok: false, error: "invalid Ed25519 signature length" }
+  }
+  payload_bytes := base64.decode(arena, payload_b64) catch {
+    return VerifyResult{ ok: false, error: "invalid base64 DSSE payload" }
+  }
+
+  pae := dsse_pae(arena, ptype, payload_bytes)
+  if !ed25519.verify(sig_bytes, pae, pub_bytes) {
+    return VerifyResult{ ok: false, error: "DSSE SLSA v1.0 Ed25519 signature verification FAILED (tampered or wrong key)" }
+  }
+
+  stmt := json.parse(arena, payload_bytes) catch {
+    return VerifyResult{ ok: false, error: "DSSE payload is not valid JSON" }
+  }
+  st_type := json.get<str>(stmt, "_type") catch ""
+  pred_type := json.get<str>(stmt, "predicateType") catch ""
+  if !bytes.equal(st_type, "https://in-toto.io/Statement/v1") {
+    return VerifyResult{ ok: false, error: strings.format(arena, "unsupported in-toto statement _type '{}'", st_type) }
+  }
+  if !bytes.equal(pred_type, "https://slsa.dev/provenance/v1") {
+    return VerifyResult{ ok: false, error: strings.format(arena, "unsupported SLSA predicateType '{}'", pred_type) }
+  }
+
+  subjs := json.object_get(stmt, "subject")
+  if !json.is_array(subjs) || json.count(subjs) == 0 {
+    return VerifyResult{ ok: false, error: "in-toto statement missing subject array" }
+  }
+  s0 := json.at(subjs, 0)
+  subj_name := json.get<str>(s0, "name") catch ""
+  s0_dig := json.object_get(s0, "digest")
+  subj_sha := ""
+  if json.is_object(s0_dig) {
+    subj_sha = json.get<str>(s0_dig, "sha256") catch ""
+  }
+  if !is_hex64(subj_sha) {
+    return VerifyResult{ ok: false, error: "in-toto subject missing valid sha256 digest" }
+  }
+
+  recipe_name := subj_name
+  sbom_ok := false
+  pred := json.object_get(stmt, "predicate")
+  if json.is_object(pred) {
+    bd := json.object_get(pred, "buildDefinition")
+    if json.is_object(bd) {
+      ep := json.object_get(bd, "externalParameters")
+      if json.is_object(ep) {
+        rn := json.get<str>(ep, "recipe") catch ""
+        if rn.len > 0 { recipe_name = rn }
+      }
+      rdeps := json.object_get(bd, "resolvedDependencies")
+      if json.is_array(rdeps) && json.count(rdeps) > 0 {
+        d0 := json.at(rdeps, 0)
+        uri := json.get<str>(d0, "uri") catch ""
+        ddig := json.object_get(d0, "digest")
+        exp_sha := ""
+        if json.is_object(ddig) { exp_sha = json.get<str>(ddig, "sha256") catch "" }
+        if uri.len > 0 && exp_sha.len > 0 && fs.exists(uri) {
+          actual_sha := sha256_file_hex(arena, uri)
+          if !bytes.equal(actual_sha, exp_sha) {
+            return VerifyResult{
+              ok: false,
+              artifact: recipe_name,
+              primary_tag: subj_name,
+              digest: strings.format(arena, "sha256:{}", subj_sha),
+              public_key: use_pub_b64,
+              error: strings.format(arena, "SLSA resolvedDependency '{}' sha256 mismatch (expected {}, got {})", uri, exp_sha, actual_sha),
+            }
+          }
+          sbom_ok = true
+        }
+      }
+    }
+  }
+
+  return VerifyResult{
+    ok: true,
+    artifact: recipe_name,
+    primary_tag: subj_name,
+    digest: strings.format(arena, "sha256:{}", subj_sha),
+    public_key: use_pub_b64,
+    sbom_verified: sbom_ok,
+    slsa_verified: true,
+  }
 }
 
 // Verifies an Ed25519 `.sig.json` attestation envelope against an explicit public key (file path or base64)
@@ -149,6 +374,12 @@ pub fn verify_signature_file(arena: *mem.Arena, sig_path: str, pub_key_arg: str)
   }
   parsed := json.parse(arena, raw) catch {
     return VerifyResult{ ok: false, error: strings.format(arena, "invalid JSON in signature file '{}'", sig_path) }
+  }
+
+  // Auto-detect standards-compliant DSSE SLSA v1.0 provenance envelopes
+  dsse_pt := json.get<str>(parsed, "payloadType") catch ""
+  if bytes.equal(dsse_pt, DsseInTotoType) {
+    return verify_slsa_provenance_file(arena, sig_path, pub_key_arg)
   }
 
   alg := json.get<str>(parsed, "algorithm") catch ""
@@ -453,7 +684,9 @@ fn oci_reg_curl(arena: *mem.Arena, method: str, url: str, content_type: str, bod
   }
   tmp_body: str = ""
   if body.len > 4096 {
-    tmp_body = strings.format(arena, "/tmp/draw-oci-body-{}-{}.tmp", process.process_id(), time.realtime_now())
+    rnd: [8]u8
+    random.fill(rnd[..]) catch {}
+    tmp_body = strings.format(arena, "/tmp/draw-oci-body-{}.tmp", sha256_short_hex(arena, rnd[..]))
     tf := try fs.create_private(tmp_body)
     _ = fs.write(&tf, body) catch {
       fs.close(&tf)
@@ -586,4 +819,77 @@ pub fn verify_oci_attestation(arena: *mem.Arena, image_ref: str, pub_key_arg: st
     _ = fs.remove(tmp_sig) catch {}
   }
   return verify_signature_file(arena, tmp_sig, pub_key_arg)
+}
+
+// Attaches a DSSE SLSA v1.0 Provenance file (`.slsa.intoto.json`) to an OCI registry as an OCI 1.1
+// artifact manifest (`<registry>/<repo>:<tag>.att`, mediaType `application/vnd.dsse.envelope.v1+json`).
+pub fn push_oci_provenance(arena: *mem.Arena, image_ref: str, prov_path: str, tls_verify: bool) bool {
+  parts := parse_oci_ref(arena, image_ref, tls_verify)
+  if !parts.ok { return false }
+  prov_bytes := fs.read_all(arena, prov_path, 4 * mem.MiB) catch { return false }
+  if prov_bytes.len == 0 { return false }
+
+  auth_hdr := oci_resolve_registry_auth(arena, &parts, "pull,push", tls_verify)
+  prov_sha := sha256_hex(arena, prov_bytes)
+  empty_cfg := "{}"
+  cfg_sha := sha256_hex(arena, empty_cfg)
+
+  base := strings.format(arena, "{}://{}/v2/{}", parts.scheme, parts.registry, parts.repo)
+  cfg_url := strings.format(arena, "{}/blobs/uploads/?digest=sha256:{}", base, cfg_sha)
+  _ = oci_reg_curl(arena, "PUT", cfg_url, "application/octet-stream", empty_cfg, tls_verify, "", auth_hdr) catch { return false }
+  blob_url := strings.format(arena, "{}/blobs/uploads/?digest=sha256:{}", base, prov_sha)
+  _ = oci_reg_curl(arena, "PUT", blob_url, "application/octet-stream", prov_bytes, tls_verify, "", auth_hdr) catch { return false }
+
+  att_tag := strings.format(arena, "{}.att", parts.sig_tag[..parts.sig_tag.len - 4])
+  manifest := strings.format(
+    arena,
+    "{{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"artifactType\":\"application/vnd.in-toto+json\",\"config\":{{\"mediaType\":\"application/vnd.oci.empty.v1+json\",\"digest\":\"sha256:{}\",\"size\":{}}},\"layers\":[{{\"mediaType\":\"application/vnd.dsse.envelope.v1+json\",\"digest\":\"sha256:{}\",\"size\":{}}}]}}",
+    cfg_sha,
+    empty_cfg.len,
+    prov_sha,
+    prov_bytes.len,
+  )
+  man_url := strings.format(arena, "{}/manifests/{}", base, att_tag)
+  _ = oci_reg_curl(arena, "PUT", man_url, "application/vnd.oci.image.manifest.v1+json", manifest, tls_verify, "", auth_hdr) catch { return false }
+  return true
+}
+
+// Fetches an attached DSSE SLSA v1.0 Provenance manifest (`<registry>/<repo>:<tag>.att`)
+// from an OCI registry and verifies its Ed25519 DSSE signature + in-toto SLSA v1.0 statement.
+pub fn verify_oci_provenance(arena: *mem.Arena, image_ref: str, pub_key_arg: str, tls_verify: bool) VerifyResult {
+  parts := parse_oci_ref(arena, image_ref, tls_verify)
+  if !parts.ok {
+    return VerifyResult{ ok: false, error: strings.format(arena, "invalid OCI image reference '{}'", image_ref) }
+  }
+  auth_hdr := oci_resolve_registry_auth(arena, &parts, "pull", tls_verify)
+  base := strings.format(arena, "{}://{}/v2/{}", parts.scheme, parts.registry, parts.repo)
+  att_tag := strings.format(arena, "{}.att", parts.sig_tag[..parts.sig_tag.len - 4])
+  man_url := strings.format(arena, "{}/manifests/{}", base, att_tag)
+  mcap := oci_reg_curl(arena, "GET", man_url, "", "", tls_verify, "application/vnd.oci.image.manifest.v1+json", auth_hdr) catch {
+    return VerifyResult{ ok: false, error: strings.format(arena, "no SLSA provenance manifest found at {}", man_url) }
+  }
+  mparsed := json.parse(arena, mcap.output) catch {
+    return VerifyResult{ ok: false, error: "invalid JSON in remote OCI provenance manifest" }
+  }
+  layers := json.object_get(mparsed, "layers")
+  if !json.is_array(layers) || json.count(layers) == 0 {
+    return VerifyResult{ ok: false, error: "remote OCI provenance manifest has no layers" }
+  }
+  layer_digest := json.get<str>(json.at(layers, 0), "digest") catch ""
+  if layer_digest.len == 0 {
+    return VerifyResult{ ok: false, error: "remote OCI provenance layer missing digest" }
+  }
+  blob_url := strings.format(arena, "{}/blobs/{}", base, layer_digest)
+  bcap := oci_reg_curl(arena, "GET", blob_url, "", "", tls_verify, "", auth_hdr) catch {
+    return VerifyResult{ ok: false, error: strings.format(arena, "failed to fetch provenance blob {}", layer_digest) }
+  }
+  _ = fs.make_directory_all(".draw") catch {}
+  tmp_prov := strings.format(arena, ".draw/.verify-{}.slsa.intoto.json", sha256_short_hex(arena, image_ref))
+  fs.write_all(tmp_prov, bcap.output) catch {
+    return VerifyResult{ ok: false, error: "failed to write temporary remote provenance" }
+  }
+  defer {
+    _ = fs.remove(tmp_prov) catch {}
+  }
+  return verify_slsa_provenance_file(arena, tmp_prov, pub_key_arg)
 }

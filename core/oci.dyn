@@ -754,8 +754,13 @@ pub fn finalize_build(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const
       return res
     }
     res.signature_path = sig_p
+    prov_p := strings.format(arena, ".draw/{}.slsa.intoto.json", recipe.name)
+    if fs.exists(prov_p) { res.provenance_path = prov_p }
     if res.pushed && res.primary_tag.len > 0 {
       _ = push_oci_attestation(arena, res.primary_tag, sig_p, recipe.tls_verify)
+      if res.provenance_path.len > 0 {
+        _ = push_oci_provenance(arena, res.primary_tag, res.provenance_path, recipe.tls_verify)
+      }
     }
   }
   record_build_history(arena, recipe, &res)

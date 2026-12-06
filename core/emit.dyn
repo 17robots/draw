@@ -24,6 +24,7 @@ pub struct BuildResult {
   emitted_dcf_path: str,
   sbom_path: str,
   signature_path: str,
+  provenance_path: str,
   error: str,
 }
 
@@ -84,7 +85,7 @@ pub fn write_sbom(arena: *mem.Arena, recipe: *const RecipeSpec, res: *const Buil
     &b,
     strings.format(
     arena,
-    "{{\"spdxVersion\":\"SPDX-2.3\",\"dataLicense\":\"CC0-1.0\",\"SPDXID\":\"SPDXRef-DOCUMENT\",\"name\":{},\"documentNamespace\":{},\"creationInfo\":{{\"created\":{},\"creators\":[\"Tool: draw-0.8.0\"]}},\"packages\":[",
+    "{{\"spdxVersion\":\"SPDX-2.3\",\"dataLicense\":\"CC0-1.0\",\"SPDXID\":\"SPDXRef-DOCUMENT\",\"name\":{},\"documentNamespace\":{},\"creationInfo\":{{\"created\":{},\"creators\":[\"Tool: draw-0.9.0\"]}},\"packages\":[",
     json.write_string(arena, recipe.name),
     json.write_string(arena, doc_ns),
     json.write_string(arena, created_iso),
@@ -249,7 +250,7 @@ pub fn write_cyclonedx_sbom(
     &b,
     strings.format(
     arena,
-    "{{\"bomFormat\":\"CycloneDX\",\"specVersion\":\"1.5\",\"version\":1,\"metadata\":{{\"timestamp\":{},\"tools\":[{{\"vendor\":\"17robots\",\"name\":\"draw\",\"version\":\"0.8.0\"}}],\"component\":{{\"type\":\"container\",\"name\":{},\"version\":{},\"properties\":[{{\"name\":\"draw:target\",\"value\":{}}},{{\"name\":\"draw:recipe_hash\",\"value\":{}}},{{\"name\":\"draw:context_hash\",\"value\":{}}}]}}}},\"components\":[",
+    "{{\"bomFormat\":\"CycloneDX\",\"specVersion\":\"1.5\",\"version\":1,\"metadata\":{{\"timestamp\":{},\"tools\":[{{\"vendor\":\"17robots\",\"name\":\"draw\",\"version\":\"0.9.0\"}}],\"component\":{{\"type\":\"container\",\"name\":{},\"version\":{},\"properties\":[{{\"name\":\"draw:target\",\"value\":{}}},{{\"name\":\"draw:recipe_hash\",\"value\":{}}},{{\"name\":\"draw:context_hash\",\"value\":{}}}]}}}},\"components\":[",
     json.write_string(arena, ts),
     json.write_string(arena, res.primary_tag),
     json.write_string(arena, res.recipe_hash),
@@ -329,6 +330,53 @@ pub fn write_cyclonedx_sbom(
     path: out_path,
     components: comp_count,
     sha256: sha256_hex(arena, raw),
+  }
+}
+
+pub struct SbomPolicyResult {
+  ok: bool,
+  components: usize,
+  violations: []str,
+}
+
+// Evaluates supply-chain gates against a generated CycloneDX 1.5 SBOM JSON file:
+// - `deny_pkgs`: list of forbidden package name/version substrings (e.g., "openssl=1.0", "curl", "busybox")
+// - `max_components`: fail if total SBOM components exceed this cap (0 = unlimited)
+pub fn check_sbom_policy(arena: *mem.Arena, sbom_path: str, deny_pkgs: []str, max_components: usize) SbomPolicyResult {
+  vlist := array.make<str>(arena)
+  raw := fs.read_all(arena, sbom_path, 16 * mem.MiB) catch {
+    array.push(&vlist, strings.format(arena, "cannot read SBOM '{}'", sbom_path))
+    return SbomPolicyResult{ ok: false, violations: vlist.items }
+  }
+  doc := json.parse(arena, raw) catch {
+    array.push(&vlist, strings.format(arena, "invalid JSON in SBOM '{}'", sbom_path))
+    return SbomPolicyResult{ ok: false, violations: vlist.items }
+  }
+  comps := json.object_get(doc, "components")
+  total: usize = 0
+  if json.is_array(comps) {
+    total = json.count(comps)
+    if max_components > 0 && total > max_components {
+      array.push(&vlist, strings.format(arena, "SBOM component count {} exceeds policy max_components {}", total, max_components))
+    }
+    item := comps.first
+    for item != nil {
+      cname := json.get<str>(item, "name") catch ""
+      cver := json.get<str>(item, "version") catch ""
+      cpurl := json.get<str>(item, "purl") catch ""
+      full_id := strings.format(arena, "{}={} {}", cname, cver, cpurl)
+      for pat in deny_pkgs {
+        if pat.len > 0 && bytes.contains(full_id, pat) {
+          array.push(&vlist, strings.format(arena, "denied component '{}' (version '{}') matches policy pattern '{}'", cname, cver, pat))
+        }
+      }
+      item = item.next
+    }
+  }
+  return SbomPolicyResult{
+    ok: vlist.items.len == 0,
+    components: total,
+    violations: vlist.items,
   }
 }
 

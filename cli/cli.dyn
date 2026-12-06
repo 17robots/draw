@@ -13,7 +13,7 @@ use core "../core"
 use dcf "../deps/dcf"
 use schemas "../schemas"
 
-pub const Version: str = "0.8.3"
+pub const Version: str = "0.9.0"
 
 pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if args.len < 2 {
@@ -63,9 +63,9 @@ fn print_usage() {
   console.println("  draw render   <image.dcf>                                        Print compiled Containerfile / cloud-init")
   console.println("  draw build    <image.dcf> [--platform P] [--cache-from C] [--cache-to C] [--sign] [--key K] [--push] [--no-cache] [--dry-run]")
   console.println("  draw bake     [bake.dcf] [--target NAME] [--push] [--sign] [--dry-run]  Build multiple recipes in parallel waves")
-  console.println("  draw sign     <image.dcf> [--key PATH] [--push]                  Sign artifact & SLSA v1.0 provenance")
-  console.println("  draw verify   <sig.json|image> [--pub KEY_PATH_OR_B64]           Verify Ed25519 signature & SBOM digest")
-  console.println("  draw sbom     <image.dcf> [--out FILE] [--push] [--no-inspect]   Generate CycloneDX 1.5 SBOM (OCI 1.1)")
+  console.println("  draw sign     <image.dcf> [--key PATH] [--push]                  Sign artifact & DSSE SLSA v1.0 provenance")
+  console.println("  draw verify   <sig|slsa.intoto.json|image> [--provenance] [--pub KEY]  Verify Ed25519 signature / DSSE SLSA v1.0")
+  console.println("  draw sbom     <image.dcf> [--out FILE] [--push] [--deny-pkg P] [--max-components N]  CycloneDX 1.5 SBOM & policy gate")
   console.println("  draw prune    [--keep 20] [--images]                             Clean stale .draw scratch files & history")
   console.println("  draw watch    <image.dcf> [--interval MS] [--push] [--emit-dcf PATH] [--once]")
   console.println("  draw inspect  <image.dcf>                                        Show hashes & cache status")
@@ -90,7 +90,7 @@ fn find_flag(args: [][]const u8, name: str, fallback: str) str {
 }
 
 fn is_value_flag(arg: []const u8) bool {
-  return bytes.equal(arg, "--target") || bytes.equal(arg, "-o") || bytes.equal(arg, "--output") || bytes.equal(arg, "--out") || bytes.equal(arg, "--keep") || bytes.equal(arg, "--arg") || bytes.equal(arg, "--secret") || bytes.equal(arg, "--emit-dcf") || bytes.equal(arg, "--name") || bytes.equal(arg, "--interval") || bytes.equal(arg, "--platform") || bytes.equal(arg, "--cache-from") || bytes.equal(arg, "--cache-to") || bytes.equal(arg, "--key") || bytes.equal(arg, "--pub") || bytes.equal(arg, "--builder")
+  return bytes.equal(arg, "--target") || bytes.equal(arg, "-o") || bytes.equal(arg, "--output") || bytes.equal(arg, "--out") || bytes.equal(arg, "--keep") || bytes.equal(arg, "--arg") || bytes.equal(arg, "--secret") || bytes.equal(arg, "--emit-dcf") || bytes.equal(arg, "--name") || bytes.equal(arg, "--interval") || bytes.equal(arg, "--platform") || bytes.equal(arg, "--cache-from") || bytes.equal(arg, "--cache-to") || bytes.equal(arg, "--key") || bytes.equal(arg, "--pub") || bytes.equal(arg, "--builder") || bytes.equal(arg, "--deny-pkg") || bytes.equal(arg, "--max-components")
 }
 
 fn collect_multi_flag(arena: *mem.Arena, args: [][]const u8, flag: str) []str {
@@ -470,6 +470,7 @@ fn cmd_sign(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   empty_kp := core.SigningKeypair{}
   kp := core.ensure_signing_key(arena, kpath) catch empty_kp
+  prov_path := strings.format(arena, ".draw/{}.slsa.intoto.json", r.name)
   if has_flag(args, "--push") {
     tls_v := r.tls_verify && !has_flag(args, "--no-tls-verify")
     if !core.push_oci_attestation(arena, tag, sig_path, tls_v) {
@@ -477,22 +478,38 @@ fn cmd_sign(arena: *mem.Arena, args: [][]const u8) i32 {
       return 1
     }
     console.println("pushed OCI attestation -> {}.sig", tag)
+    if fs.exists(prov_path) {
+      if core.push_oci_provenance(arena, tag, prov_path, tls_v) {
+        console.println("pushed OCI DSSE SLSA v1.0 provenance -> {}.att", tag)
+      }
+    }
   }
-  console.println("signed '{}' -> {} (pubkey={})", r.name, sig_path, kp.pub_path)
+  if fs.exists(prov_path) {
+    console.println("signed '{}' -> {} + {} (pubkey={})", r.name, sig_path, prov_path, kp.pub_path)
+  } else {
+    console.println("signed '{}' -> {} (pubkey={})", r.name, sig_path, kp.pub_path)
+  }
   return 0
 }
 
 fn cmd_verify(arena: *mem.Arena, args: [][]const u8) i32 {
   sig_path := first_positional(args)
   if sig_path.len == 0 {
-    console.eprintln("usage: draw verify <sig.json|registry/repo:tag> [--pub KEY_PATH_OR_B64] [--no-tls-verify]")
+    console.eprintln("usage: draw verify <sig.json|slsa.intoto.json|registry/repo:tag> [--provenance] [--pub KEY_PATH_OR_B64] [--no-tls-verify]")
     return 2
   }
   pub_arg := find_flag(args, "--pub", "")
+  want_prov := has_flag(args, "--provenance")
   vr := core.VerifyResult{}
   if !fs.exists(sig_path) && (bytes.contains(sig_path, "/") || bytes.contains(sig_path, ":")) {
     tls_v := !has_flag(args, "--no-tls-verify")
-    vr = core.verify_oci_attestation(arena, sig_path, pub_arg, tls_v)
+    if want_prov {
+      vr = core.verify_oci_provenance(arena, sig_path, pub_arg, tls_v)
+    } else {
+      vr = core.verify_oci_attestation(arena, sig_path, pub_arg, tls_v)
+    }
+  } else if want_prov {
+    vr = core.verify_slsa_provenance_file(arena, sig_path, pub_arg)
   } else {
     vr = core.verify_signature_file(arena, sig_path, pub_arg)
   }
@@ -502,7 +519,11 @@ fn cmd_verify(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   sbom_s: str = "not checked"
   if vr.sbom_verified { sbom_s = "SPDX SHA-256 verified" }
-  console.println("VERIFIED: {} [{}] digest={} (ed25519 ok, sbom={})", vr.artifact, vr.primary_tag, vr.digest, sbom_s)
+  if vr.slsa_verified {
+    console.println("VERIFIED (DSSE SLSA v1.0): {} [{}] digest={} (ed25519 ok, sbom={})", vr.artifact, vr.primary_tag, vr.digest, sbom_s)
+  } else {
+    console.println("VERIFIED: {} [{}] digest={} (ed25519 ok, sbom={})", vr.artifact, vr.primary_tag, vr.digest, sbom_s)
+  }
   return 0
 }
 
@@ -683,6 +704,19 @@ fn cmd_sbom(arena: *mem.Arena, args: [][]const u8) i32 {
     console.println("pushed OCI CycloneDX SBOM -> {}.sbom", tag)
   }
   console.println("wrote CycloneDX 1.5 SBOM -> {} ({} component(s), sha256={})", sb.path, sb.components, sb.sha256)
+  deny_pkgs := collect_multi_flag(arena, args, "--deny-pkg")
+  max_c_str := find_flag(args, "--max-components", "0")
+  max_c := parse.value<usize>(max_c_str) catch 0
+  if deny_pkgs.len > 0 || max_c > 0 {
+    pol := core.check_sbom_policy(arena, sb.path, deny_pkgs, max_c)
+    if !pol.ok {
+      for v in pol.violations {
+        console.eprintln("SBOM POLICY VIOLATION: {}", v)
+      }
+      return 1
+    }
+    console.println("SBOM policy check PASSED ({} component(s))", pol.components)
+  }
   return 0
 }
 

@@ -154,6 +154,7 @@ fn sha256_file_short_hex(arena: *mem.Arena, path: str) str {
   }
   digest: [32]u8
   _ = sha256.finish(&st, digest[..])
+  _ = st
   full := hex_encode(arena, digest[..])
   if full.len > 16 { return full[..16] }
   return full
