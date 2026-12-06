@@ -15,6 +15,7 @@ use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
 use "std/fs"
+use "std/net/http"
 use "std/process"
 use "std/time"
 
@@ -129,59 +130,16 @@ fn extract_path_from_url(url: str) str {
   return "/"
 }
 
-// Performs an HTTP/HTTPS request via `curl` (full DNS + TLS 1.3 + HTTP/1.1 support for AWS/GCP & local mocks).
+// Performs a native pure-Dyn HTTP/HTTPS request (zero `curl` dependency; full DNS + TLS + HTTP/1.1).
 fn curl_request(arena: *mem.Arena, method: str, url: str, headers: []const KvPair, body: str) HttpResp {
-  empty_e: []u8
-  curl_bin := process.find_executable(arena, "curl") catch empty_e
-  if curl_bin.len == 0 { return HttpResp{ status: 0, body: "curl not found in PATH", ok: false } }
-  args := array.make<[]const u8>(arena)
-  array.push(&args, curl_bin)
-  array.push(&args, "-sS")
-  array.push(&args, "-X")
-  array.push(&args, method)
-  array.push(&args, "--max-time")
-  array.push(&args, "30")
-  array.push(&args, "-w")
-  array.push(&args, "\n%{http_code}")
+  hdrs := array.make<http.Header>(arena)
   for h in headers {
-    array.push(&args, "-H")
-    array.push(&args, strings.format(arena, "{}: {}", h.key, h.value))
+    array.push(&hdrs, http.Header{ name: h.key, value: h.value })
   }
-  if body.len > 0 {
-    array.push(&args, "--data-raw")
-    array.push(&args, body)
+  resp := native_http_do(arena, method, url, hdrs.items, body, true, 30) catch {
+    return HttpResp{ status: 0, body: "native HTTP request failed", ok: false }
   }
-  array.push(&args, url)
-
-  cap := process.capture(
-    arena,
-    curl_bin,
-    args.items,
-    process.Options{ environment: inherit_env(arena), group: true },
-    process.CaptureOptions{ timeout: 35 * time.Second, output_limit: 1 * mem.MiB, error_limit: 64 * 1024 },
-  ) catch {
-    return HttpResp{ status: 0, body: "failed to invoke curl", ok: false }
-  }
-  if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
-    return HttpResp{ status: 0, body: trim_ascii(cap.errors), ok: false }
-  }
-  out := cap.output
-  last_nl := out.len
-  i := out.len
-  for i > 0 {
-    i -= 1
-    if out[i] == '\n' {
-      last_nl = i
-      break
-    }
-  }
-  if last_nl == out.len {
-    st := parse.value<u16>(trim_ascii(out)) catch 0
-    return HttpResp{ status: st, body: "", ok: st >= 200 && st < 300 }
-  }
-  code_s := trim_ascii(out[last_nl + 1..])
-  st := parse.value<u16>(code_s) catch 0
-  return HttpResp{ status: st, body: out[..last_nl], ok: st >= 200 && st < 300 }
+  return HttpResp{ status: resp.status, body: resp.body, ok: resp.ok }
 }
 
 fn aws_sigv4_post(arena: *mem.Arena, endpoint: str, region: str, service: str, form_body: str, access_key: str, secret_key: str) HttpResp {

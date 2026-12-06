@@ -12,6 +12,7 @@ use "heap/mem"
 use "heap/strings"
 use "std/crypto/random"
 use "std/fs"
+use "std/net/http"
 use "std/process"
 use "std/time"
 
@@ -576,77 +577,42 @@ fn load_docker_basic_auth(arena: *mem.Arena, registry: str) str {
   return ""
 }
 
-// Resolves OCI Registry authorization header (`Bearer <token>` via WWW-Authenticate exchange, or `Basic <b64>`).
+// Resolves OCI Registry authorization header (`Bearer <token>` via WWW-Authenticate exchange, or `Basic <b64>`)
+// using native pure-Dyn HTTP/HTTPS (zero `curl` dependency).
 pub fn oci_resolve_registry_auth(arena: *mem.Arena, parts: *const OciRefParts, actions: str, tls_verify: bool) str {
   empty_e: []u8
   env_tok := process.environment(arena, "REGISTRY_TOKEN") catch empty_e
   if env_tok.len > 0 { return strings.format(arena, "Bearer {}", env_tok) }
 
   basic_b64 := load_docker_basic_auth(arena, parts.registry)
-  curl_bin := process.find_executable(arena, "curl") catch empty_e
-  if curl_bin.len == 0 {
-    if basic_b64.len > 0 { return strings.format(arena, "Basic {}", basic_b64) }
-    return ""
-  }
-
   // Probe `/v2/` headers to detect `WWW-Authenticate: Bearer realm="...",service="..."`
   ping_url := strings.format(arena, "{}://{}/v2/", parts.scheme, parts.registry)
-  pargs := array.make<[]const u8>(arena)
-  array.push(&pargs, curl_bin)
-  array.push(&pargs, "-sS")
-  array.push(&pargs, "-D")
-  array.push(&pargs, "-")
-  array.push(&pargs, "-o")
-  array.push(&pargs, "/dev/null")
-  if !tls_verify { array.push(&pargs, "-k") }
-  array.push(&pargs, "--max-time")
-  array.push(&pargs, "15")
-  array.push(&pargs, ping_url)
-  pcap := process.capture(
-    arena,
-    curl_bin,
-    pargs.items,
-    process.Options{ environment: inherit_env(arena), group: true },
-    process.CaptureOptions{ timeout: 20 * time.Second, output_limit: 64 * 1024, error_limit: 16 * 1024 },
-  ) catch {
+  no_hdrs: []const http.Header
+  presp := native_http_do(arena, "GET", ping_url, no_hdrs, "", tls_verify, 15) catch {
     if basic_b64.len > 0 { return strings.format(arena, "Basic {}", basic_b64) }
     return ""
   }
-  hdrs := pcap.output
-  realm := extract_auth_param(hdrs, "realm")
+  realm := extract_auth_param(presp.raw, "realm")
   if realm.len == 0 {
     if basic_b64.len > 0 { return strings.format(arena, "Basic {}", basic_b64) }
     return ""
   }
-  svc := extract_auth_param(hdrs, "service")
+  svc := extract_auth_param(presp.raw, "service")
   scope := strings.format(arena, "repository:{}:{}", parts.repo, actions)
   tok_url := strings.format(arena, "{}?scope={}", realm, scope)
   if svc.len > 0 {
     tok_url = strings.format(arena, "{}?service={}&scope={}", realm, svc, scope)
   }
-  targs := array.make<[]const u8>(arena)
-  array.push(&targs, curl_bin)
-  array.push(&targs, "-sSf")
-  if !tls_verify { array.push(&targs, "-k") }
-  array.push(&targs, "--max-time")
-  array.push(&targs, "15")
+  thdrs := array.make<http.Header>(arena)
   if basic_b64.len > 0 {
-    array.push(&targs, "-H")
-    array.push(&targs, strings.format(arena, "Authorization: Basic {}", basic_b64))
+    array.push(&thdrs, http.Header{ name: "Authorization", value: strings.format(arena, "Basic {}", basic_b64) })
   }
-  array.push(&targs, tok_url)
-  tcap := process.capture(
-    arena,
-    curl_bin,
-    targs.items,
-    process.Options{ environment: inherit_env(arena), group: true },
-    process.CaptureOptions{ timeout: 20 * time.Second, output_limit: 256 * 1024, error_limit: 16 * 1024 },
-  ) catch {
+  tresp := native_http_do(arena, "GET", tok_url, thdrs.items, "", tls_verify, 15) catch {
     if basic_b64.len > 0 { return strings.format(arena, "Basic {}", basic_b64) }
     return ""
   }
-  if tcap.exit.finished && tcap.exit.code == 0 {
-    tp := json.parse(arena, tcap.output) catch nil
+  if tresp.ok {
+    tp := json.parse(arena, tresp.body) catch nil
     if tp != nil {
       tok := json.get<str>(tp, "token") catch ""
       if tok.len == 0 { tok = json.get<str>(tp, "access_token") catch "" }
@@ -658,61 +624,22 @@ pub fn oci_resolve_registry_auth(arena: *mem.Arena, parts: *const OciRefParts, a
 }
 
 fn oci_reg_curl(arena: *mem.Arena, method: str, url: str, content_type: str, body: []const u8, tls_verify: bool, accept: str, auth_hdr: str) process.Captured!io.IoErr {
-  empty_e: []u8
-  curl_bin := process.find_executable(arena, "curl") catch empty_e
-  if curl_bin.len == 0 { fail .NotFound }
-  args := array.make<[]const u8>(arena)
-  array.push(&args, curl_bin)
-  array.push(&args, "-sS")
-  array.push(&args, "-f")
-  if !tls_verify { array.push(&args, "-k") }
-  array.push(&args, "-X")
-  array.push(&args, method)
-  array.push(&args, "--max-time")
-  array.push(&args, "30")
+  hdrs := array.make<http.Header>(arena)
   if auth_hdr.len > 0 {
-    array.push(&args, "-H")
-    array.push(&args, strings.format(arena, "Authorization: {}", auth_hdr))
+    array.push(&hdrs, http.Header{ name: "Authorization", value: auth_hdr })
   }
   if content_type.len > 0 {
-    array.push(&args, "-H")
-    array.push(&args, strings.format(arena, "Content-Type: {}", content_type))
+    array.push(&hdrs, http.Header{ name: "Content-Type", value: content_type })
   }
   if accept.len > 0 {
-    array.push(&args, "-H")
-    array.push(&args, strings.format(arena, "Accept: {}", accept))
+    array.push(&hdrs, http.Header{ name: "Accept", value: accept })
   }
-  tmp_body: str = ""
-  if body.len > 4096 {
-    rnd: [8]u8
-    random.fill(rnd[..]) catch {}
-    tmp_body = strings.format(arena, "/tmp/draw-oci-body-{}.tmp", sha256_short_hex(arena, rnd[..]))
-    tf := try fs.create_private(tmp_body)
-    _ = fs.write(&tf, body) catch {
-      fs.close(&tf)
-      _ = fs.remove(tmp_body) catch {}
-      fail .InvalidInput
-    }
-    fs.close(&tf)
-    array.push(&args, "--data-binary")
-    array.push(&args, strings.format(arena, "@{}", tmp_body))
-  } else if body.len > 0 {
-    array.push(&args, "--data-raw")
-    array.push(&args, body)
+  resp := try native_http_do(arena, method, url, hdrs.items, body, tls_verify, 30)
+  if !resp.ok { fail .PermissionDenied }
+  return process.Captured{
+    output: resp.body,
+    exit: process.Exit{ finished: true, code: 0 },
   }
-  defer {
-    if tmp_body.len > 0 {
-      _ = fs.remove(tmp_body) catch {}
-    }
-  }
-  array.push(&args, url)
-  return try process.capture(
-    arena,
-    curl_bin,
-    args.items,
-    process.Options{ environment: inherit_env(arena), group: true },
-    process.CaptureOptions{ timeout: 35 * time.Second, output_limit: 16 * mem.MiB, error_limit: 64 * 1024 },
-  )
 }
 
 // Attaches a draw Ed25519 `.sig.json` attestation envelope to an OCI registry as an OCI 1.1 artifact manifest
