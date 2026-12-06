@@ -311,3 +311,22 @@ fn test_vm_cloud_init_user_data_and_qemu_seed() {
   testing.expect(has_substr(ud, "#cloud-config"), "NoCloud cloud-config header")
   testing.expect(has_substr(ud, "poweroff"), "cloud-init auto-poweroff after baking")
 }
+
+fn test_verify_checks_and_oci_ref_parsing() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  src := "name = ver-app\nfrom = alpine:3.20\ntag = \"127.0.0.1:5000/org/ver-app:v1\"\nverify = [\n  \"echo ok\",\n  { cmd = \"myapp --version\", expect = \"1.0\", expect_exit = 0 },\n  { cmd = \"false\", expect_exit = 1 }\n]\n"
+  loaded := parse_recipe_source(arena, src, "ver.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  testing.expect(loaded.recipe.verify.len == 3, "decoded 3 verify checks")
+  testing.expect(bytes.equal(loaded.recipe.verify[0].cmd, "echo ok") && loaded.recipe.verify[0].expect_exit == 0, "string shorthand verify")
+  testing.expect(bytes.equal(loaded.recipe.verify[1].expect, "1.0"), "verify expect substring")
+  testing.expect(loaded.recipe.verify[2].expect_exit == 1, "verify expect_exit=1")
+
+  p1 := parse_oci_ref(arena, "127.0.0.1:5000/org/ver-app:v1", false)
+  testing.expect(p1.ok && bytes.equal(p1.scheme, "http") && bytes.equal(p1.registry, "127.0.0.1:5000") && bytes.equal(p1.repo, "org/ver-app") && bytes.equal(p1.sig_tag, "v1.sig"), "parse local OCI ref")
+
+  p2 := parse_oci_ref(arena, "ghcr.io/17robots/app@sha256:abcdef1234", true)
+  testing.expect(p2.ok && bytes.equal(p2.scheme, "https") && bytes.equal(p2.sig_tag, "sha256-abcdef1234.sig"), "parse digest OCI ref")
+}

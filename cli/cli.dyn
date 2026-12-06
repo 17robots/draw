@@ -13,7 +13,7 @@ use core "../core"
 use dcf "../deps/dcf"
 use schemas "../schemas"
 
-pub const Version: str = "0.5.1"
+pub const Version: str = "0.6.0"
 
 pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if args.len < 2 {
@@ -86,7 +86,7 @@ fn find_flag(args: [][]const u8, name: str, fallback: str) str {
 }
 
 fn is_value_flag(arg: []const u8) bool {
-  return bytes.equal(arg, "--target") || bytes.equal(arg, "-o") || bytes.equal(arg, "--output") || bytes.equal(arg, "--arg") || bytes.equal(arg, "--secret") || bytes.equal(arg, "--emit-dcf") || bytes.equal(arg, "--name") || bytes.equal(arg, "--interval") || bytes.equal(arg, "--platform") || bytes.equal(arg, "--cache-from") || bytes.equal(arg, "--cache-to") || bytes.equal(arg, "--key") || bytes.equal(arg, "--pub")
+  return bytes.equal(arg, "--target") || bytes.equal(arg, "-o") || bytes.equal(arg, "--output") || bytes.equal(arg, "--arg") || bytes.equal(arg, "--secret") || bytes.equal(arg, "--emit-dcf") || bytes.equal(arg, "--name") || bytes.equal(arg, "--interval") || bytes.equal(arg, "--platform") || bytes.equal(arg, "--cache-from") || bytes.equal(arg, "--cache-to") || bytes.equal(arg, "--key") || bytes.equal(arg, "--pub") || bytes.equal(arg, "--builder")
 }
 
 fn collect_multi_flag(arena: *mem.Arena, args: [][]const u8, flag: str) []str {
@@ -358,6 +358,7 @@ fn cmd_build(arena: *mem.Arena, args: [][]const u8) i32 {
     cli_platforms: collect_multi_flag(arena, args, "--platform"),
     cli_cache_from: collect_multi_flag(arena, args, "--cache-from"),
     cli_cache_to: collect_multi_flag(arena, args, "--cache-to"),
+    remote_builder: find_flag(args, "--builder", ""),
     force_push: has_flag(args, "--push"),
     force_sign: has_flag(args, "--sign"),
     sign_key: find_flag(args, "--key", ""),
@@ -406,6 +407,7 @@ fn cmd_bake(arena: *mem.Arena, args: [][]const u8) i32 {
     cli_platforms: collect_multi_flag(arena, args, "--platform"),
     cli_cache_from: collect_multi_flag(arena, args, "--cache-from"),
     cli_cache_to: collect_multi_flag(arena, args, "--cache-to"),
+    remote_builder: find_flag(args, "--builder", ""),
     force_push: has_flag(args, "--push"),
     force_sign: has_flag(args, "--sign"),
     sign_key: find_flag(args, "--key", ""),
@@ -464,6 +466,14 @@ fn cmd_sign(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   empty_kp := core.SigningKeypair{}
   kp := core.ensure_signing_key(arena, kpath) catch empty_kp
+  if has_flag(args, "--push") {
+    tls_v := r.tls_verify && !has_flag(args, "--no-tls-verify")
+    if !core.push_oci_attestation(arena, tag, sig_path, tls_v) {
+      console.eprintln("error: failed to push OCI attestation for '{}'", tag)
+      return 1
+    }
+    console.println("pushed OCI attestation -> {}.sig", tag)
+  }
   console.println("signed '{}' -> {} (pubkey={})", r.name, sig_path, kp.pub_path)
   return 0
 }
@@ -471,11 +481,17 @@ fn cmd_sign(arena: *mem.Arena, args: [][]const u8) i32 {
 fn cmd_verify(arena: *mem.Arena, args: [][]const u8) i32 {
   sig_path := first_positional(args)
   if sig_path.len == 0 {
-    console.eprintln("usage: draw verify <sig.json> [--pub KEY_PATH_OR_B64]")
+    console.eprintln("usage: draw verify <sig.json|registry/repo:tag> [--pub KEY_PATH_OR_B64] [--no-tls-verify]")
     return 2
   }
   pub_arg := find_flag(args, "--pub", "")
-  vr := core.verify_signature_file(arena, sig_path, pub_arg)
+  vr := core.VerifyResult{}
+  if !fs.exists(sig_path) && (bytes.contains(sig_path, "/") || bytes.contains(sig_path, ":")) {
+    tls_v := !has_flag(args, "--no-tls-verify")
+    vr = core.verify_oci_attestation(arena, sig_path, pub_arg, tls_v)
+  } else {
+    vr = core.verify_signature_file(arena, sig_path, pub_arg)
+  }
   if !vr.ok {
     console.eprintln("VERIFY FAILED: {}", vr.error)
     return 1

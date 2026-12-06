@@ -79,6 +79,12 @@ pub struct VmConfigSpec {
   wait_secs: u32,
 }
 
+pub struct VerifyCheckSpec {
+  cmd: str,
+  expect: str,
+  expect_exit: i32,
+}
+
 pub struct RecipeSpec {
   name: str,
   target: str,
@@ -96,6 +102,7 @@ pub struct RecipeSpec {
   tls_verify: bool,
   output_dcf: str,
   stages: []StageSpec,
+  verify: []VerifyCheckSpec,
   vm: VmConfigSpec,
   provisioners: []ProvisionerSpec,
   canonical_dcf: str,
@@ -542,6 +549,35 @@ fn decode_recipe(arena: *mem.Arena, root: *const dcf.Value) LoadRecipeResult {
     array.push(&st_list, st)
   }
   rec.stages = st_list.items
+
+  // Decode post-build verify smoke checks
+  ver_list := array.make<VerifyCheckSpec>(arena)
+  ver_node := dcf.get(root, "verify")
+  if dcf.kind(ver_node) == .List {
+    vit := ver_node.first
+    for vit != nil {
+      if dcf.kind(vit) == .String && vit.text.len > 0 {
+        array.push(&ver_list, VerifyCheckSpec{ cmd: vit.text, expect: "", expect_exit: 0 })
+      } else if dcf.kind(vit) == .Table {
+        vcmd := val_str(dcf.get(vit, "cmd"), "")
+        if vcmd.len > 0 {
+          vexp := val_str(dcf.get(vit, "expect"), "")
+          vcode_n := dcf.get(vit, "expect_exit")
+          vcode: i32 = 0
+          if dcf.kind(vcode_n) == .Integer {
+            if vcode_n.negative {
+              vcode = -(#cast(i32, vcode_n.magnitude))
+            } else {
+              vcode = #cast(i32, vcode_n.magnitude)
+            }
+          }
+          array.push(&ver_list, VerifyCheckSpec{ cmd: vcmd, expect: vexp, expect_exit: vcode })
+        }
+      }
+      vit = vit.next
+    }
+  }
+  rec.verify = ver_list.items
 
   // Decode VM config
   vm_node := dcf.get(root, "vm")

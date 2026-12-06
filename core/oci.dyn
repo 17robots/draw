@@ -17,6 +17,7 @@ pub struct BuildOptions {
   cli_cache_from: []str,
   cli_cache_to: []str,
   cli_tags_override: []str,
+  remote_builder: str,
   force_push: bool,
   force_sign: bool,
   sign_key: str,
@@ -446,6 +447,10 @@ pub fn build_oci_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *con
     return BuildResult{ ok: false, error: strings.format(arena, "failed to write generated Containerfile '{}'", cf_path) }
   }
 
+  if bytes.starts_with(opts.remote_builder, "ssh://") {
+    return build_oci_remote_ssh(arena, recipe, opts, cf_path, tags, plats, ctx_hash)
+  }
+
   is_docker := bytes.ends_with(cli, "docker")
   is_multi_arch := plats.len > 1
   already_pushed := false
@@ -521,6 +526,13 @@ pub fn build_oci_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *con
   _ = split_bar3(info, &img_id, &r_h, &c_h)
   if img_id.len == 0 { img_id = primary_tag }
 
+  if recipe.verify.len > 0 && !is_multi_arch {
+    ver_err: str = ""
+    if !run_verify_checks(arena, cli, primary_tag, recipe.verify, &ver_err) {
+      return BuildResult{ ok: false, target: "oci", primary_tag: primary_tag, error: ver_err }
+    }
+  }
+
   res := BuildResult{
     ok: true,
     cached: false,
@@ -540,6 +552,128 @@ pub fn build_oci_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *con
     res.pushed = true
   }
   res.image_digest = oci_inspect_repo_digest(arena, cli, primary_tag)
+  return finalize_build(arena, recipe, opts, res)
+}
+
+pub fn run_verify_checks(arena: *mem.Arena, cli: str, image_tag: str, checks: []const VerifyCheckSpec, err_out: *str) bool {
+  for i in 0..checks.len {
+    c := &checks[i]
+    vargs: [7][]const u8 = [cli, "run", "--rm", "--entrypoint", "sh", image_tag, "-c"]
+    full := array.make<[]const u8>(arena)
+    for a in vargs { array.push(&full, a) }
+    array.push(&full, c.cmd)
+    cap := process.capture(
+      arena,
+      cli,
+      full.items,
+      process.Options{ environment: inherit_env(arena), group: true },
+      process.CaptureOptions{ timeout: 60 * time.Second, output_limit: 256 * 1024, error_limit: 256 * 1024 },
+    ) catch {
+      err_out.* = strings.format(arena, "verify check #{} failed to launch container for '{}'", i + 1, c.cmd)
+      return false
+    }
+    if cap.timed_out || !cap.exit.finished {
+      err_out.* = strings.format(arena, "verify check #{} timed out: {}", i + 1, c.cmd)
+      return false
+    }
+    if cap.exit.code != c.expect_exit {
+      err_out.* = strings.format(arena, "verify check #{} ('{}') exited {} (expected {}): {}", i + 1, c.cmd, cap.exit.code, c.expect_exit, trim_ascii(cap.errors))
+      return false
+    }
+    if c.expect.len > 0 {
+      combined := strings.format(arena, "{}\n{}", cap.output, cap.errors)
+      if !bytes.contains(combined, c.expect) {
+        err_out.* = strings.format(arena, "verify check #{} ('{}') output did not contain expected '{}'; got: {}", i + 1, c.cmd, c.expect, trim_ascii(combined))
+        return false
+      }
+    }
+  }
+  return true
+}
+
+// Offloads an OCI build to a remote host over SSH (`--builder ssh://[user@]host[:port]`) for native-arch builds.
+fn build_oci_remote_ssh(
+  arena: *mem.Arena,
+  recipe: *const RecipeSpec,
+  opts: *const BuildOptions,
+  cf_path: str,
+  tags: []str,
+  plats: []str,
+  ctx_hash: str,
+) BuildResult {
+  primary_tag := tags[0]
+  raw := opts.remote_builder[6..]
+  host_spec := raw
+  ssh_port: str = ""
+  for i in 0..raw.len {
+    if raw[i] == ':' {
+      host_spec = raw[..i]
+      ssh_port = raw[i + 1..]
+      break
+    }
+  }
+  if host_spec.len == 0 {
+    return BuildResult{ ok: false, error: "invalid --builder URI (expected ssh://[user@]host[:port])" }
+  }
+  rdir := strings.format(arena, "/tmp/draw-remote-{}", recipe.recipe_hash)
+  plat_flag: str = ""
+  if plats.len > 0 { plat_flag = strings.format(arena, " --platform {}", plats[0]) }
+  push_cmd: str = ""
+  if recipe.push || opts.force_push {
+    tls_f: str = ""
+    if !recipe.tls_verify { tls_f = " --tls-verify=false" }
+    push_cmd = strings.format(arena, " && $B push{} {}", tls_f, primary_tag)
+  }
+  port_arg: str = ""
+  if ssh_port.len > 0 { port_arg = strings.format(arena, " -p {}", ssh_port) }
+  // Stream build context + generated Containerfile to remote host, build natively, and clean up.
+  shell_cmd := strings.format(
+    arena,
+    "tar -cf - -C '{}' . | ssh{} -o BatchMode=yes '{}' \"mkdir -p '{}' && tar -xf - -C '{}'\" && ssh{} -o BatchMode=yes '{}' \"cat > '{}/Containerfile'\" < '{}' && ssh{} -o BatchMode=yes '{}' \"B=\\$(command -v podman || command -v docker); \\$B build{} -f '{}/Containerfile' -t '{}' '{}'{}; rc=\\$?; rm -rf '{}'; exit \\$rc\"",
+    recipe.context,
+    port_arg,
+    host_spec,
+    rdir,
+    rdir,
+    port_arg,
+    host_spec,
+    rdir,
+    cf_path,
+    port_arg,
+    host_spec,
+    plat_flag,
+    rdir,
+    primary_tag,
+    rdir,
+    push_cmd,
+    rdir,
+  )
+  sh_args: [3][]const u8 = ["/bin/sh", "-c", shell_cmd]
+  cap := process.capture(
+    arena,
+    "/bin/sh",
+    sh_args[..],
+    process.Options{ environment: inherit_env(arena), group: true },
+    process.CaptureOptions{ timeout: 600 * time.Second, output_limit: 2 * mem.MiB, error_limit: 1 * mem.MiB },
+  ) catch {
+    return BuildResult{ ok: false, error: "failed to invoke remote SSH builder" }
+  }
+  if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
+    err := trim_ascii(cap.errors)
+    if err.len == 0 { err = trim_ascii(cap.output) }
+    return BuildResult{ ok: false, error: strings.format(arena, "remote SSH build on '{}' failed: {}", host_spec, err) }
+  }
+  res := BuildResult{
+    ok: true,
+    cached: false,
+    pushed: recipe.push || opts.force_push,
+    target: "oci",
+    primary_tag: primary_tag,
+    artifact_id: strings.format(arena, "remote:{}:{}", host_spec, recipe.recipe_hash),
+    recipe_hash: recipe.recipe_hash,
+    context_hash: ctx_hash,
+    platforms: plats,
+  }
   return finalize_build(arena, recipe, opts, res)
 }
 
@@ -603,6 +737,9 @@ pub fn finalize_build(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const
       return res
     }
     res.signature_path = sig_p
+    if res.pushed && res.primary_tag.len > 0 {
+      _ = push_oci_attestation(arena, res.primary_tag, sig_p, recipe.tls_verify)
+    }
   }
   record_build_history(arena, recipe, &res)
   return res

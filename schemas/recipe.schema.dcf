@@ -44,6 +44,15 @@ type StageStep = {
   run?: string min 1
 }
 
+type VerifyCheck = {
+  /// Shell command executed inside the built image (`sh -c <cmd>`).
+  cmd: string min 1
+  /// Optional substring expected in stdout or stderr.
+  expect?: string min 1
+  /// Expected process exit code (default: 0).
+  expect_exit: i32 = 0
+}
+
 /// Unique recipe name.
 name: string min 1 max 128
 
@@ -138,6 +147,9 @@ cmd?: string min 1 | [string min 1]
 
 /// Optional OCI HEALTHCHECK for a single-stage OCI recipe.
 healthcheck?: string min 1 | StageHealthcheck
+
+/// Post-build smoke tests executed against the built OCI image before pushing or signing.
+verify?: [string min 1 | VerifyCheck]
 
 /// VM builder configuration (required when `target = aws_ami | gcp_image | qemu`).
 vm?: VmTargetConfig

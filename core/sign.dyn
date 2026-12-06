@@ -5,12 +5,15 @@ use "core/bytes"
 use "core/crypto/ed25519"
 use "core/crypto/sha256"
 use "core/io"
+use "heap/container/array"
 use "heap/encoding/base64"
 use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
 use "std/crypto/random"
 use "std/fs"
+use "std/process"
+use "std/time"
 
 pub struct SigningKeypair {
   private_b64: str,
@@ -214,4 +217,180 @@ pub fn verify_signature_file(arena: *mem.Arena, sig_path: str, pub_key_arg: str)
     public_key: use_pub_b64,
     sbom_verified: sbom_ok,
   }
+}
+
+struct OciRefParts {
+  scheme: str,
+  registry: str,
+  repo: str,
+  tag: str,
+  sig_tag: str,
+  ok: bool,
+}
+
+pub fn parse_oci_ref(arena: *mem.Arena, raw: str, tls_verify: bool) OciRefParts {
+  s := trim_ascii(raw)
+  if s.len == 0 { return OciRefParts{ ok: false } }
+  scheme: str = "https"
+  if bytes.starts_with(s, "http://") {
+    scheme = "http"
+    s = s[7..]
+  } else if bytes.starts_with(s, "https://") {
+    scheme = "https"
+    s = s[8..]
+  }
+  slash := s.len
+  for i in 0..s.len {
+    if s[i] == '/' {
+      slash = i
+      break
+    }
+  }
+  if slash == 0 || slash + 1 >= s.len { return OciRefParts{ ok: false } }
+  registry := s[..slash]
+  if !tls_verify && (bytes.starts_with(registry, "127.0.0.1") || bytes.starts_with(registry, "localhost")) {
+    scheme = "http"
+  }
+  rest := s[slash + 1..]
+  // Strip @sha256:... or :tag
+  repo := rest
+  tag: str = "latest"
+  for i in 0..rest.len {
+    if rest[i] == '@' {
+      repo = rest[..i]
+      tag = rest[i + 1..]
+      break
+    }
+    if rest[i] == ':' {
+      repo = rest[..i]
+      tag = rest[i + 1..]
+      break
+    }
+  }
+  if repo.len == 0 { return OciRefParts{ ok: false } }
+  // Cosign / OCI-compatible attestation tag (`<tag>.sig`, replacing `:` with `-` for digest refs)
+  sig_tag_b := strings.Builder{}
+  for c in tag {
+    if c == ':' {
+      strings.append(arena, &sig_tag_b, "-")
+    } else {
+      one: [1]u8 = [c]
+      strings.append(arena, &sig_tag_b, one[..])
+    }
+  }
+  strings.append(arena, &sig_tag_b, ".sig")
+  return OciRefParts{
+    scheme: scheme,
+    registry: registry,
+    repo: repo,
+    tag: tag,
+    sig_tag: strings.bytes(&sig_tag_b),
+    ok: true,
+  }
+}
+
+fn oci_reg_curl(arena: *mem.Arena, method: str, url: str, content_type: str, body: []const u8, tls_verify: bool, accept: str) process.Captured!io.IoErr {
+  empty_e: []u8
+  curl_bin := process.find_executable(arena, "curl") catch empty_e
+  if curl_bin.len == 0 { fail .NotFound }
+  args := array.make<[]const u8>(arena)
+  array.push(&args, curl_bin)
+  array.push(&args, "-sS")
+  array.push(&args, "-f")
+  if !tls_verify { array.push(&args, "-k") }
+  array.push(&args, "-X")
+  array.push(&args, method)
+  array.push(&args, "--max-time")
+  array.push(&args, "30")
+  if content_type.len > 0 {
+    array.push(&args, "-H")
+    array.push(&args, strings.format(arena, "Content-Type: {}", content_type))
+  }
+  if accept.len > 0 {
+    array.push(&args, "-H")
+    array.push(&args, strings.format(arena, "Accept: {}", accept))
+  }
+  if body.len > 0 {
+    array.push(&args, "--data-raw")
+    array.push(&args, body)
+  }
+  array.push(&args, url)
+  return try process.capture(
+    arena,
+    curl_bin,
+    args.items,
+    process.Options{ environment: inherit_env(arena), group: true },
+    process.CaptureOptions{ timeout: 35 * time.Second, output_limit: 4 * mem.MiB, error_limit: 64 * 1024 },
+  )
+}
+
+// Attaches a draw Ed25519 `.sig.json` attestation envelope to an OCI registry as an OCI 1.1 artifact manifest
+// (`<registry>/<repo>:<tag>.sig`) so remote `desk` nodes or `draw verify <image>` can verify it at pull time.
+pub fn push_oci_attestation(arena: *mem.Arena, image_ref: str, sig_path: str, tls_verify: bool) bool {
+  parts := parse_oci_ref(arena, image_ref, tls_verify)
+  if !parts.ok { return false }
+  sig_bytes := fs.read_all(arena, sig_path, 4 * mem.MiB) catch { return false }
+  if sig_bytes.len == 0 { return false }
+
+  sig_sha := sha256_hex(arena, sig_bytes)
+  empty_cfg := "{}"
+  cfg_sha := sha256_hex(arena, empty_cfg)
+
+  base := strings.format(arena, "{}://{}/v2/{}", parts.scheme, parts.registry, parts.repo)
+  // 1. Upload empty OCI config blob and signature attestation blob (monolithic PUT with digest)
+  cfg_url := strings.format(arena, "{}/blobs/uploads/?digest=sha256:{}", base, cfg_sha)
+  _ = oci_reg_curl(arena, "PUT", cfg_url, "application/octet-stream", empty_cfg, tls_verify, "") catch { return false }
+  blob_url := strings.format(arena, "{}/blobs/uploads/?digest=sha256:{}", base, sig_sha)
+  _ = oci_reg_curl(arena, "PUT", blob_url, "application/octet-stream", sig_bytes, tls_verify, "") catch { return false }
+
+  // 2. Upload OCI 1.1 image manifest pointing to the Ed25519 attestation layer
+  manifest := strings.format(
+    arena,
+    "{{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"artifactType\":\"application/vnd.draw.attestation+json\",\"config\":{{\"mediaType\":\"application/vnd.oci.empty.v1+json\",\"digest\":\"sha256:{}\",\"size\":{}}},\"layers\":[{{\"mediaType\":\"application/vnd.draw.attestation+json\",\"digest\":\"sha256:{}\",\"size\":{}}}]}}",
+    cfg_sha,
+    empty_cfg.len,
+    sig_sha,
+    sig_bytes.len,
+  )
+  man_url := strings.format(arena, "{}/manifests/{}", base, parts.sig_tag)
+  _ = oci_reg_curl(arena, "PUT", man_url, "application/vnd.oci.image.manifest.v1+json", manifest, tls_verify, "") catch { return false }
+  return true
+}
+
+// Fetches an attached Ed25519 attestation manifest from an OCI registry (`<registry>/<repo>:<tag>.sig`)
+// and cryptographically verifies it against `pub_key_arg`.
+pub fn verify_oci_attestation(arena: *mem.Arena, image_ref: str, pub_key_arg: str, tls_verify: bool) VerifyResult {
+  parts := parse_oci_ref(arena, image_ref, tls_verify)
+  if !parts.ok {
+    return VerifyResult{ ok: false, error: strings.format(arena, "invalid OCI image reference '{}'", image_ref) }
+  }
+  base := strings.format(arena, "{}://{}/v2/{}", parts.scheme, parts.registry, parts.repo)
+  man_url := strings.format(arena, "{}/manifests/{}", base, parts.sig_tag)
+  mcap := oci_reg_curl(arena, "GET", man_url, "", "", tls_verify, "application/vnd.oci.image.manifest.v1+json") catch {
+    return VerifyResult{ ok: false, error: strings.format(arena, "no attestation manifest found at {}", man_url) }
+  }
+  mparsed := json.parse(arena, mcap.output) catch {
+    return VerifyResult{ ok: false, error: "invalid JSON in remote OCI attestation manifest" }
+  }
+  layers := json.object_get(mparsed, "layers")
+  if !json.is_array(layers) || json.count(layers) == 0 {
+    return VerifyResult{ ok: false, error: "remote OCI attestation manifest has no layers" }
+  }
+  layer_digest := json.get<str>(json.at(layers, 0), "digest") catch ""
+  if layer_digest.len == 0 {
+    return VerifyResult{ ok: false, error: "remote OCI attestation layer missing digest" }
+  }
+  blob_url := strings.format(arena, "{}/blobs/{}", base, layer_digest)
+  bcap := oci_reg_curl(arena, "GET", blob_url, "", "", tls_verify, "") catch {
+    return VerifyResult{ ok: false, error: strings.format(arena, "failed to fetch attestation blob {}", layer_digest) }
+  }
+  _ = fs.make_directory_all(".draw") catch {}
+  tmp_sig := strings.format(arena, ".draw/.verify-{}.sig.json", sha256_short_hex(arena, image_ref))
+  fs.write_all(tmp_sig, bcap.output) catch {
+    return VerifyResult{ ok: false, error: "failed to write temporary remote signature" }
+  }
+  defer {
+    _ = fs.remove(tmp_sig) catch {}
+  }
+  return verify_signature_file(arena, tmp_sig, pub_key_arg)
 }
