@@ -264,7 +264,7 @@ fn home(o: *Out, site: *const Site) {
   raw(o, "<span>Draw</span></div><p>DCF-native image baker (v")
   text(o, site.version)
   raw(o, "). Built in Dyn with zero runtime dependencies.</p></div>\n")
-  raw(o, "<div class=\"foot-col\"><h4>Guide</h4><ul><li><a href=\"docs/getting-started.html\">Getting started</a></li><li><a href=\"docs/oci-images.html\">OCI container images</a></li><li><a href=\"docs/vm-images.html\">Golden VM images</a></li></ul></div>\n")
+  raw(o, "<div class=\"foot-col\"><h4>Guide</h4><ul><li><a href=\"docs/getting-started.html\">Getting started</a></li><li><a href=\"docs/oci-images.html\">OCI container images</a></li><li><a href=\"docs/vm-images.html\">Golden VM images</a></li><li><a href=\"docs/migrating.html\">Migrating to Draw</a></li></ul></div>\n")
   raw(o, "<div class=\"foot-col\"><h4>Reference</h4><ul><li><a href=\"docs/cli.html\">CLI reference</a></li><li><a href=\"docs/config.html\">Configuration schema</a></li></ul></div>\n")
   raw(o, "<div class=\"foot-col\"><h4>17robots</h4><ul><li><a href=\"https://17robots.github.io/dyn/\">Dyn Language</a></li><li><a href=\"https://17robots.github.io/dcf/\">DCF Config</a></li><li><a href=\"https://17robots.github.io/dam/\">Dam IaC</a></li><li><a href=\"https://17robots.github.io/desk/\">Desk Orchestrator</a></li></ul></div>\n")
   raw(o, "</div>\n</div></div>\n</body>\n</html>\n")
