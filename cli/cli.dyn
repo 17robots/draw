@@ -13,7 +13,7 @@ use core "../core"
 use dcf "../deps/dcf"
 use schemas "../schemas"
 
-pub const Version: str = "0.7.0"
+pub const Version: str = "0.8.0"
 
 pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if args.len < 2 {
@@ -41,6 +41,8 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if bytes.equal(cmd, "bake") { return cmd_bake(arena, rest) }
   if bytes.equal(cmd, "sign") { return cmd_sign(arena, rest) }
   if bytes.equal(cmd, "verify") { return cmd_verify(arena, rest) }
+  if bytes.equal(cmd, "sbom") { return cmd_sbom(arena, rest) }
+  if bytes.equal(cmd, "prune") { return cmd_prune(arena, rest) }
   if bytes.equal(cmd, "watch") { return cmd_watch(arena, rest) }
   if bytes.equal(cmd, "inspect") { return cmd_inspect(arena, rest) }
   if bytes.equal(cmd, "history") { return cmd_history(arena, rest) }
@@ -61,8 +63,10 @@ fn print_usage() {
   console.println("  draw render   <image.dcf>                                        Print compiled Containerfile / cloud-init")
   console.println("  draw build    <image.dcf> [--platform P] [--cache-from C] [--cache-to C] [--sign] [--key K] [--push] [--no-cache] [--dry-run]")
   console.println("  draw bake     [bake.dcf] [--target NAME] [--push] [--sign] [--dry-run]  Build multiple recipes in parallel waves")
-  console.println("  draw sign     <image.dcf> [--key PATH]                           Sign artifact & SPDX SBOM with Ed25519")
-  console.println("  draw verify   <sig.json> [--pub KEY_PATH_OR_B64]                 Verify Ed25519 signature & SBOM digest")
+  console.println("  draw sign     <image.dcf> [--key PATH] [--push]                  Sign artifact & SLSA v1.0 provenance")
+  console.println("  draw verify   <sig.json|image> [--pub KEY_PATH_OR_B64]           Verify Ed25519 signature & SBOM digest")
+  console.println("  draw sbom     <image.dcf> [--out FILE] [--push] [--no-inspect]   Generate CycloneDX 1.5 SBOM (OCI 1.1)")
+  console.println("  draw prune    [--keep 20] [--images]                             Clean stale .draw scratch files & history")
   console.println("  draw watch    <image.dcf> [--interval MS] [--push] [--emit-dcf PATH] [--once]")
   console.println("  draw inspect  <image.dcf>                                        Show hashes & cache status")
   console.println("  draw history                                                     Show past builds (.draw/history.log)")
@@ -86,7 +90,7 @@ fn find_flag(args: [][]const u8, name: str, fallback: str) str {
 }
 
 fn is_value_flag(arg: []const u8) bool {
-  return bytes.equal(arg, "--target") || bytes.equal(arg, "-o") || bytes.equal(arg, "--output") || bytes.equal(arg, "--arg") || bytes.equal(arg, "--secret") || bytes.equal(arg, "--emit-dcf") || bytes.equal(arg, "--name") || bytes.equal(arg, "--interval") || bytes.equal(arg, "--platform") || bytes.equal(arg, "--cache-from") || bytes.equal(arg, "--cache-to") || bytes.equal(arg, "--key") || bytes.equal(arg, "--pub") || bytes.equal(arg, "--builder")
+  return bytes.equal(arg, "--target") || bytes.equal(arg, "-o") || bytes.equal(arg, "--output") || bytes.equal(arg, "--out") || bytes.equal(arg, "--keep") || bytes.equal(arg, "--arg") || bytes.equal(arg, "--secret") || bytes.equal(arg, "--emit-dcf") || bytes.equal(arg, "--name") || bytes.equal(arg, "--interval") || bytes.equal(arg, "--platform") || bytes.equal(arg, "--cache-from") || bytes.equal(arg, "--cache-to") || bytes.equal(arg, "--key") || bytes.equal(arg, "--pub") || bytes.equal(arg, "--builder")
 }
 
 fn collect_multi_flag(arena: *mem.Arena, args: [][]const u8, flag: str) []str {
@@ -637,5 +641,60 @@ fn cmd_history(arena: *mem.Arena, _args: [][]const u8) i32 {
     return 0
   }
   console.print("{}", raw)
+  return 0
+}
+
+fn cmd_sbom(arena: *mem.Arena, args: [][]const u8) i32 {
+  path := first_positional(args)
+  if path.len == 0 {
+    console.eprintln("usage: draw sbom <image.dcf> [--out FILE] [--push] [--no-inspect] [--no-tls-verify]")
+    return 2
+  }
+  loaded := core.load_recipe_file(arena, path)
+  if !loaded.ok {
+    console.eprintln("error: {}", loaded.error)
+    return 1
+  }
+  r := &loaded.recipe
+  ctx_h := core.hash_context_dir_with_ignores(arena, r.context, r.output_dcf, r.ignore)
+  tag: str = strings.format(arena, "localhost/{}:latest", r.name)
+  if r.tags.len > 0 { tag = r.tags[0] }
+  res := core.BuildResult{
+    ok: true,
+    target: r.target,
+    primary_tag: tag,
+    artifact_id: r.recipe_hash,
+    recipe_hash: r.recipe_hash,
+    context_hash: ctx_h,
+  }
+  out_arg := find_flag(args, "--out", find_flag(args, "-o", ""))
+  inspect_live := !has_flag(args, "--no-inspect")
+  sb := core.write_cyclonedx_sbom(arena, r, &res, out_arg, inspect_live)
+  if !sb.ok {
+    console.eprintln("error: {}", sb.error)
+    return 1
+  }
+  if has_flag(args, "--push") {
+    tls_v := r.tls_verify && !has_flag(args, "--no-tls-verify")
+    if !core.push_oci_sbom(arena, tag, sb.path, tls_v) {
+      console.eprintln("error: failed to push CycloneDX SBOM for '{}'", tag)
+      return 1
+    }
+    console.println("pushed OCI CycloneDX SBOM -> {}.sbom", tag)
+  }
+  console.println("wrote CycloneDX 1.5 SBOM -> {} ({} component(s), sha256={})", sb.path, sb.components, sb.sha256)
+  return 0
+}
+
+fn cmd_prune(arena: *mem.Arena, args: [][]const u8) i32 {
+  keep_s := find_flag(args, "--keep", "20")
+  keep := parse.value<usize>(keep_s) catch 20
+  prune_imgs := has_flag(args, "--images")
+  pr := core.prune_draw_dir(arena, ".draw", keep, prune_imgs)
+  img_s: str = "skipped"
+  if prune_imgs {
+    if pr.images_pruned { img_s = "pruned" } else { img_s = "none" }
+  }
+  console.println("pruned .draw: removed {} scratch file(s), trimmed {} history line(s), images={}", pr.files_removed, pr.history_trimmed, img_s)
   return 0
 }

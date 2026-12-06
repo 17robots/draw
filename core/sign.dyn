@@ -497,6 +497,39 @@ pub fn push_oci_attestation(arena: *mem.Arena, image_ref: str, sig_path: str, tl
   return true
 }
 
+// Attaches a CycloneDX 1.5 SBOM JSON file to an OCI registry as an OCI 1.1 artifact manifest
+// (`<registry>/<repo>:<tag>.sbom`) using OCI Registry Bearer/Basic auth.
+pub fn push_oci_sbom(arena: *mem.Arena, image_ref: str, sbom_path: str, tls_verify: bool) bool {
+  parts := parse_oci_ref(arena, image_ref, tls_verify)
+  if !parts.ok { return false }
+  sbom_bytes := fs.read_all(arena, sbom_path, 16 * mem.MiB) catch { return false }
+  if sbom_bytes.len == 0 { return false }
+
+  auth_hdr := oci_resolve_registry_auth(arena, &parts, "pull,push", tls_verify)
+  sbom_sha := sha256_hex(arena, sbom_bytes)
+  empty_cfg := "{}"
+  cfg_sha := sha256_hex(arena, empty_cfg)
+
+  base := strings.format(arena, "{}://{}/v2/{}", parts.scheme, parts.registry, parts.repo)
+  cfg_url := strings.format(arena, "{}/blobs/uploads/?digest=sha256:{}", base, cfg_sha)
+  _ = oci_reg_curl(arena, "PUT", cfg_url, "application/octet-stream", empty_cfg, tls_verify, "", auth_hdr) catch { return false }
+  blob_url := strings.format(arena, "{}/blobs/uploads/?digest=sha256:{}", base, sbom_sha)
+  _ = oci_reg_curl(arena, "PUT", blob_url, "application/octet-stream", sbom_bytes, tls_verify, "", auth_hdr) catch { return false }
+
+  sbom_tag := strings.format(arena, "{}.sbom", parts.sig_tag[..parts.sig_tag.len - 4])
+  manifest := strings.format(
+    arena,
+    "{{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"artifactType\":\"application/vnd.cyclonedx+json\",\"config\":{{\"mediaType\":\"application/vnd.oci.empty.v1+json\",\"digest\":\"sha256:{}\",\"size\":{}}},\"layers\":[{{\"mediaType\":\"application/vnd.cyclonedx+json\",\"digest\":\"sha256:{}\",\"size\":{}}}]}}",
+    cfg_sha,
+    empty_cfg.len,
+    sbom_sha,
+    sbom_bytes.len,
+  )
+  man_url := strings.format(arena, "{}/manifests/{}", base, sbom_tag)
+  _ = oci_reg_curl(arena, "PUT", man_url, "application/vnd.oci.image.manifest.v1+json", manifest, tls_verify, "", auth_hdr) catch { return false }
+  return true
+}
+
 // Fetches an attached Ed25519 attestation manifest from an OCI registry (`<registry>/<repo>:<tag>.sig`)
 // and cryptographically verifies it against `pub_key_arg`.
 pub fn verify_oci_attestation(arena: *mem.Arena, image_ref: str, pub_key_arg: str, tls_verify: bool) VerifyResult {

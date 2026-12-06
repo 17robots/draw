@@ -337,3 +337,38 @@ fn test_verify_checks_and_oci_ref_parsing() {
   vscript := render_vm_provision_script(arena, &vm_loaded.recipe)
   testing.expect(has_substr(vscript, "podman pull 'ghcr.io/17robots/app:v1'") && has_substr(vscript, "draw-app.service"), "from_oci bakes podman pull + systemd service")
 }
+
+fn test_cyclonedx_sbom_and_prune() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  sbom_out := "/tmp/draw-cdx-unit.cdx.json"
+  prune_dir := "/tmp/draw-prune-unit"
+  _ = fs.make_directory_all(prune_dir) catch {}
+  defer {
+    _ = fs.remove(sbom_out) catch {}
+    _ = fs.remove("/tmp/draw-prune-unit/old.Containerfile") catch {}
+    _ = fs.remove("/tmp/draw-prune-unit/keep.sig.json") catch {}
+    _ = fs.remove("/tmp/draw-prune-unit/history.log") catch {}
+    _ = fs.remove_directory(prune_dir) catch {}
+  }
+
+  src := "name = cdx-app\ntarget = oci\ntag = \"ghcr.io/17robots/cdx-app:v1\"\nstages {\n  builder { from = \"docker.io/library/golang:1.22\" }\n  runtime { from = \"docker.io/library/alpine:3.20\" }\n}\n"
+  loaded := parse_recipe_source(arena, src, "cdx.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  res := BuildResult{ ok: true, target: "oci", primary_tag: "ghcr.io/17robots/cdx-app:v1", recipe_hash: loaded.recipe.recipe_hash, context_hash: "ctx123" }
+  sb := write_cyclonedx_sbom(arena, &loaded.recipe, &res, sbom_out, false)
+  testing.expect(sb.ok && sb.components == 2 && sb.sha256.len == 64, sb.error)
+  empty_b: []u8
+  raw := fs.read_all(arena, sbom_out, 65536) catch empty_b
+  testing.expect(has_substr(raw, "\"bomFormat\":\"CycloneDX\"") && has_substr(raw, "\"specVersion\":\"1.5\""), "valid CycloneDX 1.5 header")
+  testing.expect(has_substr(raw, "pkg:oci/docker.io/library/alpine:3.20"), "stage base image purl present")
+
+  // Test prune_draw_dir removes scratch Containerfile, preserves .sig.json, and trims history.log
+  _ = fs.write_all("/tmp/draw-prune-unit/old.Containerfile", "FROM alpine\n") catch {}
+  _ = fs.write_all("/tmp/draw-prune-unit/keep.sig.json", "{}") catch {}
+  _ = fs.write_all("/tmp/draw-prune-unit/history.log", "1 a\n2 b\n3 c\n4 d\n") catch {}
+  pr := prune_draw_dir(arena, prune_dir, 2, false)
+  testing.expect(pr.files_removed == 1 && pr.history_trimmed == 2, "prune removed 1 scratch file and trimmed 2 history lines")
+  testing.expect(!fs.exists("/tmp/draw-prune-unit/old.Containerfile") && fs.exists("/tmp/draw-prune-unit/keep.sig.json"), "scratch removed and signature kept")
+}

@@ -2,10 +2,12 @@
 
 use "core/bytes"
 use "core/io"
+use "heap/container/array"
 use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
 use "std/fs"
+use "std/process"
 use "std/time"
 
 pub struct BuildResult {
@@ -82,7 +84,7 @@ pub fn write_sbom(arena: *mem.Arena, recipe: *const RecipeSpec, res: *const Buil
     &b,
     strings.format(
     arena,
-    "{{\"spdxVersion\":\"SPDX-2.3\",\"dataLicense\":\"CC0-1.0\",\"SPDXID\":\"SPDXRef-DOCUMENT\",\"name\":{},\"documentNamespace\":{},\"creationInfo\":{{\"created\":{},\"creators\":[\"Tool: draw-0.5.0\"]}},\"packages\":[",
+    "{{\"spdxVersion\":\"SPDX-2.3\",\"dataLicense\":\"CC0-1.0\",\"SPDXID\":\"SPDXRef-DOCUMENT\",\"name\":{},\"documentNamespace\":{},\"creationInfo\":{{\"created\":{},\"creators\":[\"Tool: draw-0.8.0\"]}},\"packages\":[",
     json.write_string(arena, recipe.name),
     json.write_string(arena, doc_ns),
     json.write_string(arena, created_iso),
@@ -167,4 +169,227 @@ pub fn record_build_history(arena: *mem.Arena, recipe: *const RecipeSpec, res: *
   )
   combined := strings.format(arena, "{}{}", existing, line)
   _ = fs.write_all(hist_path, combined) catch {}
+}
+
+pub struct CdxSbomResult {
+  ok: bool,
+  path: str,
+  components: usize,
+  sha256: str,
+  error: str,
+}
+
+fn scan_live_oci_packages(arena: *mem.Arena, image_tag: str) []KvPair {
+  out := array.make<KvPair>(arena)
+  if image_tag.len == 0 { return out.items }
+  cli := detect_oci_builder(arena)
+  if cli.len == 0 { return out.items }
+  script := "if command -v apk >/dev/null 2>&1; then apk info -v 2>/dev/null; elif command -v dpkg-query >/dev/null 2>&1; then dpkg-query -W -f='${Package}=${Version}\\n' 2>/dev/null; elif command -v rpm >/dev/null 2>&1; then rpm -qa --qf '%{NAME}=%{VERSION}-%{RELEASE}\\n' 2>/dev/null; fi"
+  args: [7][]const u8 = [cli, "run", "--rm", "--entrypoint", "sh", image_tag, "-c"]
+  full := array.make<[]const u8>(arena)
+  for a in args { array.push(&full, a) }
+  array.push(&full, script)
+  cap := process.capture(
+    arena,
+    cli,
+    full.items,
+    process.Options{ environment: inherit_env(arena), group: true },
+    process.CaptureOptions{ timeout: 30 * time.Second, output_limit: 512 * 1024, error_limit: 16 * 1024 },
+  ) catch { return out.items }
+  if !cap.exit.finished || cap.exit.code != 0 { return out.items }
+  pos: usize = 0
+  for pos < cap.output.len {
+    nl := pos
+    for nl < cap.output.len && cap.output[nl] != '\n' { nl += 1 }
+    line := cap.output[pos..nl]
+    pos = nl + 1
+    if line.len == 0 { continue }
+    eq := line.len
+    for i in 0..line.len {
+      if line[i] == '=' {
+        eq = i
+        break
+      }
+    }
+    if eq < line.len && eq > 0 {
+      array.push(&out, KvPair{ key: line[..eq], value: line[eq + 1..] })
+    } else {
+      array.push(&out, KvPair{ key: line, value: "installed" })
+    }
+    if out.items.len >= 500 { break }
+  }
+  return out.items
+}
+
+// Writes a standards-compliant CycloneDX 1.5 JSON SBOM (`<out_path>` or `.draw/<name>.cdx.json`).
+pub fn write_cyclonedx_sbom(
+  arena: *mem.Arena,
+  recipe: *const RecipeSpec,
+  res: *const BuildResult,
+  out_path_override: str,
+  inspect_live: bool,
+) CdxSbomResult {
+  _ = fs.make_directory_all(".draw") catch {}
+  out_path := out_path_override
+  if out_path.len == 0 {
+    out_path = strings.format(arena, ".draw/{}.cdx.json", recipe.name)
+  } else {
+    pdir := parent_dir(out_path)
+    if pdir.len > 0 && !bytes.equal(pdir, ".") {
+      _ = fs.make_directory_all(pdir) catch {}
+    }
+  }
+  dt := time.date_time(time.realtime_now(), 0)
+  ts := strings.format(arena, "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
+  comp_count: usize = 0
+
+  b := strings.Builder{}
+  strings.append(
+    arena,
+    &b,
+    strings.format(
+    arena,
+    "{{\"bomFormat\":\"CycloneDX\",\"specVersion\":\"1.5\",\"version\":1,\"metadata\":{{\"timestamp\":{},\"tools\":[{{\"vendor\":\"17robots\",\"name\":\"draw\",\"version\":\"0.8.0\"}}],\"component\":{{\"type\":\"container\",\"name\":{},\"version\":{},\"properties\":[{{\"name\":\"draw:target\",\"value\":{}}},{{\"name\":\"draw:recipe_hash\",\"value\":{}}},{{\"name\":\"draw:context_hash\",\"value\":{}}}]}}}},\"components\":[",
+    json.write_string(arena, ts),
+    json.write_string(arena, res.primary_tag),
+    json.write_string(arena, res.recipe_hash),
+    json.write_string(arena, res.target),
+    json.write_string(arena, res.recipe_hash),
+    json.write_string(arena, res.context_hash),
+  ),
+  )
+  for s in recipe.stages {
+    if comp_count > 0 { strings.append(arena, &b, ",") }
+    strings.append(
+      arena,
+      &b,
+      strings.format(
+      arena,
+      "{{\"type\":\"container\",\"name\":{},\"version\":{},\"purl\":{}}}",
+      json.write_string(arena, s.from),
+      json.write_string(arena, s.name),
+      json.write_string(arena, strings.format(arena, "pkg:oci/{}", s.from)),
+    ),
+    )
+    comp_count += 1
+  }
+  if recipe.vm.enabled && recipe.vm.base_image.len > 0 {
+    if comp_count > 0 { strings.append(arena, &b, ",") }
+    strings.append(
+      arena,
+      &b,
+      strings.format(
+      arena,
+      "{{\"type\":\"operating-system\",\"name\":{},\"version\":{}}}",
+      json.write_string(arena, recipe.vm.base_image),
+      json.write_string(arena, recipe.target),
+    ),
+    )
+    comp_count += 1
+  }
+  if recipe.vm.enabled && recipe.vm.from_oci.len > 0 {
+    if comp_count > 0 { strings.append(arena, &b, ",") }
+    strings.append(
+      arena,
+      &b,
+      strings.format(
+      arena,
+      "{{\"type\":\"container\",\"name\":{},\"purl\":{}}}",
+      json.write_string(arena, recipe.vm.from_oci),
+      json.write_string(arena, strings.format(arena, "pkg:oci/{}", recipe.vm.from_oci)),
+    ),
+    )
+    comp_count += 1
+  }
+  if inspect_live && bytes.equal(recipe.target, "oci") {
+    pkgs := scan_live_oci_packages(arena, res.primary_tag)
+    for p in pkgs {
+      if comp_count > 0 { strings.append(arena, &b, ",") }
+      strings.append(
+        arena,
+        &b,
+        strings.format(
+        arena,
+        "{{\"type\":\"library\",\"name\":{},\"version\":{},\"purl\":{}}}",
+        json.write_string(arena, p.key),
+        json.write_string(arena, p.value),
+        json.write_string(arena, strings.format(arena, "pkg:generic/{}@{}", p.key, p.value)),
+      ),
+      )
+      comp_count += 1
+    }
+  }
+  strings.append(arena, &b, "]}\n")
+  raw := strings.bytes(&b)
+  fs.write_all(out_path, raw) catch {
+    return CdxSbomResult{ ok: false, error: strings.format(arena, "cannot write CycloneDX SBOM '{}'", out_path) }
+  }
+  return CdxSbomResult{
+    ok: true,
+    path: out_path,
+    components: comp_count,
+    sha256: sha256_hex(arena, raw),
+  }
+}
+
+pub struct PruneResult {
+  files_removed: usize,
+  history_trimmed: usize,
+  images_pruned: bool,
+}
+
+// Cleans temporary scratch files inside `draw_dir` (default `.draw`), trims `history.log` to `keep_history` entries,
+// and optionally runs `<podman|docker> image prune -f --filter label=draw.managed=true`.
+pub fn prune_draw_dir(arena: *mem.Arena, draw_dir: str, keep_history: usize, prune_images: bool) PruneResult {
+  res := PruneResult{}
+  if fs.exists(draw_dir) {
+    entries := fs.list(arena, draw_dir) catch []
+    for ent in entries {
+      is_temp := bytes.ends_with(ent.name, ".Containerfile") || bytes.ends_with(ent.name, ".ignore") || bytes.ends_with(ent.name, ".cloud-init.yaml") || bytes.ends_with(ent.name, "-provision.sh")
+      if is_temp {
+        p := strings.format(arena, "{}/{}", draw_dir, ent.name)
+        _ = fs.remove(p) catch { continue }
+        res.files_removed += 1
+      }
+    }
+    hist_path := strings.format(arena, "{}/history.log", draw_dir)
+    if fs.exists(hist_path) {
+      empty_b: []u8
+      raw := fs.read_all(arena, hist_path, 4 * mem.MiB) catch empty_b
+      lines := array.make<str>(arena)
+      pos: usize = 0
+      for pos < raw.len {
+        nl := pos
+        for nl < raw.len && raw[nl] != '\n' { nl += 1 }
+        if nl > pos { array.push(&lines, raw[pos..nl]) }
+        pos = nl + 1
+      }
+      if lines.items.len > keep_history {
+        drop_n := lines.items.len - keep_history
+        b := strings.Builder{}
+        for i in drop_n..lines.items.len {
+          strings.append(arena, &b, lines.items[i])
+          strings.append(arena, &b, "\n")
+        }
+        _ = fs.write_all(hist_path, strings.bytes(&b)) catch {}
+        res.history_trimmed = drop_n
+      }
+    }
+  }
+  if prune_images {
+    cli := detect_oci_builder(arena)
+    if cli.len > 0 {
+      pargs: [6][]const u8 = [cli, "image", "prune", "-f", "--filter", "label=draw.managed=true"]
+      no_cap := process.Captured{}
+      cap := process.capture(
+        arena,
+        cli,
+        pargs[..],
+        process.Options{ environment: inherit_env(arena), group: true },
+        process.CaptureOptions{ timeout: 60 * time.Second, output_limit: 64 * 1024, error_limit: 16 * 1024 },
+      ) catch no_cap
+      if cap.exit.finished && cap.exit.code == 0 { res.images_pruned = true }
+    }
+  }
+  return res
 }
