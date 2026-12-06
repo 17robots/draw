@@ -29,6 +29,12 @@ pub struct HealthcheckSpec {
   retries: u32,
 }
 
+pub struct StageStepSpec {
+  has_copy: bool,
+  copy: CopyStepSpec,
+  run: str,
+}
+
 pub struct StageSpec {
   name: str,
   from: str,
@@ -40,6 +46,7 @@ pub struct StageSpec {
   expose: []u16,
   copy: []CopyStepSpec,
   run: []str,
+  steps: []StageStepSpec,
   cache_mounts: []str,
   secrets: []str,
   entrypoint: []str,
@@ -106,13 +113,45 @@ fn dir_of(path: []const u8) []const u8 {
   return "."
 }
 
+fn normalize_path_dots(arena: *mem.Arena, raw: []const u8) str {
+  is_abs := raw.len > 0 && raw[0] == '/'
+  segs := array.make<[]const u8>(arena)
+  pos: usize = 0
+  for pos < raw.len {
+    for pos < raw.len && raw[pos] == '/' { pos += 1 }
+    if pos >= raw.len { break }
+    end := pos
+    for end < raw.len && raw[end] != '/' { end += 1 }
+    part := raw[pos..end]
+    pos = end
+    if bytes.equal(part, ".") { continue }
+    if bytes.equal(part, "..") && segs.items.len > 0 && !bytes.equal(segs.items[segs.items.len - 1], "..") {
+      segs.items = segs.items[..segs.items.len - 1]
+      continue
+    }
+    array.push(&segs, part)
+  }
+  b := strings.Builder{}
+  if is_abs { strings.append(arena, &b, "/") }
+  for i in 0..segs.items.len {
+    if i > 0 { strings.append(arena, &b, "/") }
+    strings.append(arena, &b, segs.items[i])
+  }
+  out := strings.bytes(&b)
+  if out.len == 0 {
+    if is_abs { return "/" }
+    return "."
+  }
+  return out
+}
+
 fn join_path(arena: *mem.Arena, base_dir: []const u8, rel: []const u8) []const u8 {
-  if rel.len > 0 && rel[0] == '/' { return rel }
+  if rel.len > 0 && rel[0] == '/' { return normalize_path_dots(arena, rel) }
   clean := rel
   for bytes.starts_with(clean, "./") { clean = clean[2..] }
-  if base_dir.len == 0 || bytes.equal(base_dir, ".") { return clean }
-  if bytes.equal(base_dir, "/") { return strings.format(arena, "/{}", clean) }
-  return strings.format(arena, "{}/{}", base_dir, clean)
+  if base_dir.len == 0 || bytes.equal(base_dir, ".") { return normalize_path_dots(arena, clean) }
+  if bytes.equal(base_dir, "/") { return normalize_path_dots(arena, strings.format(arena, "/{}", clean)) }
+  return normalize_path_dots(arena, strings.format(arena, "{}/{}", base_dir, clean))
 }
 
 fn fs_loader_fn(arena: *mem.Arena, _user: rawptr, base_path: []const u8, import_path: []const u8) dcf.SchemaLoadResult {
@@ -156,13 +195,18 @@ pub fn load_recipe_file(arena: *mem.Arena, path: str) LoadRecipeResult {
     return LoadRecipeResult{ ok: false, error: strings.format(arena, "cannot read recipe '{}'", path) }
   }
   res := parse_recipe_source(arena, src, path)
-  if res.ok && res.recipe.context.len > 0 && res.recipe.context[0] != '/' {
+  if res.ok {
     base := dir_of(path)
     if !bytes.equal(base, ".") {
-      if bytes.equal(res.recipe.context, ".") {
-        res.recipe.context = strings.clone(arena, base)
-      } else {
-        res.recipe.context = join_path(arena, base, res.recipe.context)
+      if res.recipe.context.len > 0 && res.recipe.context[0] != '/' {
+        if bytes.equal(res.recipe.context, ".") {
+          res.recipe.context = strings.clone(arena, base)
+        } else {
+          res.recipe.context = join_path(arena, base, res.recipe.context)
+        }
+      }
+      if res.recipe.output_dcf.len > 0 && res.recipe.output_dcf[0] != '/' {
+        res.recipe.output_dcf = join_path(arena, base, res.recipe.output_dcf)
       }
     }
   }
@@ -302,6 +346,31 @@ fn decode_recipe(arena: *mem.Arena, root: *const dcf.Value) LoadRecipeResult {
             retries: val_u32(dcf.get(hc_node, "retries"), 3),
           }
         }
+        steps := array.make<StageStepSpec>(arena)
+        snode := dcf.get(it, "steps")
+        if dcf.kind(snode) == .List {
+          si := snode.first
+          for si != nil {
+            if dcf.kind(si) == .Table {
+              sc := dcf.get(si, "copy")
+              sr := val_str(dcf.get(si, "run"), "")
+              if dcf.kind(sc) == .Table {
+                array.push(&steps, StageStepSpec{
+                  has_copy: true,
+                  copy: CopyStepSpec{
+                    src: val_str(dcf.get(sc, "src"), ""),
+                    dst: val_str(dcf.get(sc, "dst"), ""),
+                    from: val_str(dcf.get(sc, "from"), ""),
+                    chown: val_str(dcf.get(sc, "chown"), ""),
+                  },
+                })
+              } else if sr.len > 0 {
+                array.push(&steps, StageStepSpec{ has_copy: false, run: sr })
+              }
+            }
+            si = si.next
+          }
+        }
         array.push(&st_list, StageSpec{
           name: val_str(dcf.get(it, "name"), ""),
           from: val_str(dcf.get(it, "from"), ""),
@@ -313,6 +382,7 @@ fn decode_recipe(arena: *mem.Arena, root: *const dcf.Value) LoadRecipeResult {
           expose: decode_u16_list(arena, dcf.get(it, "expose")),
           copy: copies.items,
           run: decode_str_list(arena, dcf.get(it, "run")),
+          steps: steps.items,
           cache_mounts: decode_str_list(arena, dcf.get(it, "cache_mounts")),
           secrets: decode_str_list(arena, dcf.get(it, "secrets")),
           entrypoint: decode_str_list(arena, dcf.get(it, "entrypoint")),

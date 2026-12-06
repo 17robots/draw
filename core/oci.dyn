@@ -84,6 +84,31 @@ pub fn render_containerfile(arena: *mem.Arena, recipe: *const RecipeSpec, ctx_ha
       }
       strings.append(arena, &b, strings.format(arena, " {}\n", r))
     }
+    for st in s.steps {
+      if st.has_copy {
+        strings.append(arena, &b, "COPY")
+        if st.copy.from.len > 0 {
+          strings.append(arena, &b, strings.format(arena, " --from={}", st.copy.from))
+        }
+        if st.copy.chown.len > 0 {
+          strings.append(arena, &b, strings.format(arena, " --chown={}", st.copy.chown))
+        }
+        strings.append(arena, &b, strings.format(arena, " {} {}\n", st.copy.src, st.copy.dst))
+      } else if st.run.len > 0 {
+        strings.append(arena, &b, "RUN")
+        for cm in s.cache_mounts {
+          if cm.len > 0 {
+            strings.append(arena, &b, strings.format(arena, " --mount=type=cache,target={}", cm))
+          }
+        }
+        for sec in s.secrets {
+          if sec.len > 0 {
+            strings.append(arena, &b, strings.format(arena, " --mount=type=secret,id={}", sec))
+          }
+        }
+        strings.append(arena, &b, strings.format(arena, " {}\n", st.run))
+      }
+    }
     for p in s.expose {
       strings.append(arena, &b, strings.format(arena, "EXPOSE {}\n", p))
     }

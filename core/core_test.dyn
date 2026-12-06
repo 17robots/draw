@@ -120,3 +120,21 @@ fn test_drawignore_cache_mounts_secrets_and_digest() {
   h2 := hash_context_dir_with_ignores(arena, dir, "", loaded.recipe.ignore)
   testing.expect(bytes.equal(h1, h2), "ignored files from .drawignore and recipe.ignore do not change context hash")
 }
+
+fn test_ordered_steps_and_relative_output_dcf() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  src := "name = step-app\ntarget = oci\noutput_dcf = \"../generated/image.dcf\"\nstages = [\n  {\n    name = app\n    from = \"docker.io/library/alpine:3.20\"\n    steps = [\n      { copy { src = pkg.json, dst = /app/pkg.json } }\n      { run = \"echo install\" }\n      { copy { src = main.ts, dst = /app/main.ts } }\n    ]\n  }\n]\n"
+  loaded := parse_recipe_source(arena, src, "app/image.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  cf := render_containerfile(arena, &loaded.recipe, "1234567890abcdef")
+  i1 := bytes.find(cf, "COPY pkg.json /app/pkg.json") catch 999999
+  i2 := bytes.find(cf, "RUN echo install") catch 999999
+  i3 := bytes.find(cf, "COPY main.ts /app/main.ts") catch 999999
+  testing.expect(i1 < i2 && i2 < i3 && i3 < 999999, "interleaved COPY -> RUN -> COPY order preserved")
+
+  // Verify join_path resolves app + ../generated/image.dcf -> generated/image.dcf
+  resolved := join_path(arena, "app", "../generated/image.dcf")
+  testing.expect(bytes.equal(resolved, "generated/image.dcf"), "relative ../ path normalized cleanly")
+}

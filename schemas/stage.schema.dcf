@@ -18,6 +18,13 @@ type StageHealthcheck = {
   retries: u32 = 3 min 1
 }
 
+type StageStep = {
+  /// Optional COPY instruction for ordered interleaved builds.
+  copy?: CopyStep
+  /// Optional RUN instruction for ordered interleaved builds.
+  run?: string min 1
+}
+
 /// Stage name (referenced by later stages via `copy[].from`).
 name: string min 1 max 128
 
@@ -47,6 +54,9 @@ copy?: [CopyStep]
 
 /// Shell commands executed in order (`RUN`).
 run?: [string min 1]
+
+/// Optional ordered list of interleaved `copy` and `run` steps (rendered after top-level `copy`/`run`).
+steps?: [StageStep]
 
 /// BuildKit/Podman cache mount targets attached to `RUN` steps (e.g. ["/root/.cargo/registry"]).
 cache_mounts?: [string min 1]
