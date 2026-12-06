@@ -9,32 +9,45 @@ Use `steps = [...]` whenever copy and run order matters (such as installing depe
 ```dcf
 //@schema $draw/recipe
 name = pulse-api
-target = oci
-tags = ["localhost/pulse-api:dev"]
+tag = "localhost/pulse-api:dev"
 context = "../apps/api"
 output_dcf = "../generated/dev/api.dcf"
 ignore = ["node_modules", ".git", "dist"]
 
-stages = [
-  {
-    name = runtime
-    from = "docker.io/oven/bun:1.2-alpine"
-    workdir = /app
-    cache_mounts = [
-      { target = "/root/.bun/install/cache" }
-    ]
-    secrets = [
-      { id = "npmrc", target = "/run/secrets/npmrc" }
-    ]
-    steps = [
-      { copy { src = "package.json", dst = "/app/" } }
-      { run = "bun install --production" }
-      { copy { src = "src", dst = "/app/src" } }
-    ]
-    expose = [8080]
-    cmd = ["bun", "run", "src/index.ts"]
-  }
+from = "docker.io/oven/bun:1.2-alpine"
+workdir = /app
+cache_mounts = ["/root/.bun/install/cache"]
+secrets = ["npmrc"]
+steps = [
+  { copy = "package.json /app/" }
+  "bun install --production"
+  { copy = "src /app/src" }
 ]
+expose = 8080
+cmd = "bun run src/index.ts"
+```
+
+Need multi-stage builds or per-file `chown`? Expand to keyed `stages { builder { ... } runtime { ... } }` and full `{ src, dst, from, chown }` copy tables:
+
+```dcf
+//@schema $draw/recipe
+name = go-api
+tag = "localhost/go-api:v1"
+
+stages {
+  builder {
+    from = "docker.io/library/golang:1.23-alpine"
+    workdir = /src
+    copy = [". ."]
+    run = "go build -o /out/api ."
+  }
+  runtime {
+    from = "docker.io/library/alpine:3.20"
+    copy = ["builder:/out/api /usr/local/bin/api"]
+    expose = 8080
+    cmd = "/usr/local/bin/api"
+  }
+}
 ```
 
 Pass build-time secrets on the CLI without baking them into image layers:

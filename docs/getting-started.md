@@ -24,22 +24,17 @@ draw init image.dcf --target oci
 ```dcf
 //@schema $draw/recipe
 name = my-app
-target = oci
-tags = ["localhost/my-app:v1"]
-context = "."
+tag = "localhost/my-app:v1"
+from = "docker.io/library/alpine:3.20"
+workdir = /app
+env { APP_ENV = prod }
+run = ["echo 'hello from draw' > /app/banner.txt"]
+expose = 8080
+cmd = "cat /app/banner.txt"
 output_dcf = "./generated/image.dcf"
-
-stages = [
-  {
-    name = runtime
-    from = "docker.io/library/alpine:3.20"
-    workdir = /app
-    run = ["echo 'hello from draw' > /app/banner.txt"]
-    expose = [8080]
-    cmd = ["/bin/sh", "-c", "cat /app/banner.txt"]
-  }
-]
 ```
+
+Single-stage images stay flat at the top level; when you need multi-stage builds, expand to keyed `stages { builder { ... } runtime { ... } }`.
 
 Validate, preview the compiled Containerfile, build, and inspect cache state:
 

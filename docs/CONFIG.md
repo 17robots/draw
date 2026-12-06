@@ -13,17 +13,18 @@ draw schemas
 
 Add `//@schema` on line 1 (added automatically by `draw init` and `draw import`):
 ```dcf
-//@schema /home/mdray/.draw/schemas/recipe.schema.dcf
+//@schema $draw/recipe
 ```
 
 ---
 
-## 2. Multi-Stage OCI Recipe (`target = oci`)
+## 2. Single-Stage & Multi-Stage OCI Recipes (`target = oci`)
+
+For single-stage images, put `from`, `workdir`, `steps`, `expose`, and `cmd` directly at the top level. For multi-stage builds, use keyed `stages { builder { ... } runtime { ... } }` (or ordered `stages = [...]`):
 
 ```dcf
-//@schema /home/mdray/.draw/schemas/recipe.schema.dcf
+//@schema $draw/recipe
 name = my-api
-target = oci
 tags = ["localhost/my-api:v1", "ghcr.io/org/my-api:v1"]
 context = "."
 platform = "linux/amd64"        // optional
@@ -35,41 +36,36 @@ args {
   RELEASE = "v1"
 }
 
-stages = [
-  {
-    name = builder
+stages {
+  builder {
     from = "docker.io/oven/bun:1.3.10-slim"
     workdir = /src
-    copy = [
-      { src = package.json, dst = ./ }
-      { src = bun.lock,     dst = ./ }
-    ]
-    run = ["bun install --frozen-lockfile --production"]
-    copy = [
-      { src = server.ts, dst = ./ }
+    steps = [
+      { copy = "package.json ./" }
+      { copy = "bun.lock ./" }
+      "bun install --frozen-lockfile --production"
+      { copy = "server.ts ./" }
     ]
   }
-  {
-    name = runtime
+  runtime {
     from = "docker.io/oven/bun:1.3.10-slim"
     workdir = /app
     copy = [
+      // Full CopyStep table when you need chown; shorthand "builder:/src /app" also works
       { src = /src, dst = /app, from = builder, chown = "bun:bun" }
     ]
-    env {
-      PORT = "8080"
-    }
-    expose = [8080]
-    user = "bun"
+    env { PORT = "8080" }
+    expose = 8080
+    user = bun
     healthcheck {
       cmd = "curl -fsS http://127.0.0.1:8080/healthz || exit 1"
       interval = 10s
       timeout = 2s
       retries = 3
     }
-    cmd = ["bun", "run", "server.ts"]
+    cmd = "bun run server.ts"
   }
-]
+}
 ```
 
 Use `draw render image.dcf` anytime to preview the generated multi-stage `Containerfile`.
@@ -79,10 +75,10 @@ Use `draw render image.dcf` anytime to preview the generated multi-stage `Contai
 ## 3. Golden VM Image Recipe (`target = aws_ami | gcp_image | qemu`)
 
 ```dcf
-//@schema /home/mdray/.draw/schemas/recipe.schema.dcf
+//@schema $draw/recipe
 name = desk-worker
 target = aws_ami                // aws_ami | gcp_image | qemu
-tags = ["desk-worker"]
+tag = "desk-worker"
 output_dcf = "./generated/ami.dcf"
 
 vm {
@@ -96,7 +92,7 @@ vm {
 
 provisioners = [
   { kind = podman, name = install-podman }
-  { kind = desk_agent, name = bake-desk-agent, version = "0.1.0" }
+  { kind = desk_agent, name = bake-desk-agent, version = "0.6.0" }
   { kind = file, name = sysctl-conf, src = "./99-desk.conf", dst = "/etc/sysctl.d/99-desk.conf" }
   {
     kind = shell

@@ -28,10 +28,9 @@ vm {
 }
 
 provisioners = [
-  { kind = packages, packages = ["ca-certificates", "curl", "wireguard-tools"] }
   { kind = podman }
-  { kind = desk_agent, version = "0.5.0" }
-  { kind = shell, name = sysctl, inline = ["sysctl -w net.ipv4.ip_forward=1"] }
+  { kind = desk_agent, version = "0.6.0" }
+  "sysctl -w net.ipv4.ip_forward=1"
 ]
 ```
 
@@ -53,26 +52,19 @@ draw render draw/envs/prod/worker_ami.dcf
 
 ## Wiring Golden Images into Dam
 
-Reference any Draw recipe directly inside a [Dam](https://17robots.github.io/dam/) stack via `dam-provider-draw`:
+Reference any Draw recipe directly inside a [Dam](https://17robots.github.io/dam/) stack (`dam-provider-draw` and `dam-provider-aws` are auto-discovered on `PATH`):
 
 ```dcf
-providers = [
-  { kind = plugin, name = draw, binary = "dam-provider-draw" }
-  { kind = plugin, name = aws, binary = "dam-provider-aws" }
-]
-
 resources {
   worker_ami {
     kind = draw.image
-    props { recipe = "../draw/envs/prod/worker_ami.dcf" }
+    recipe = "../draw/envs/prod/worker_ami.dcf"
   }
   worker_a {
     kind = aws.ec2_instance
-    props {
-      name = "pulse-prod-worker-a"
-      ami = "${ref.worker_ami.artifact_id}"
-      instance_type = "t3.medium"
-    }
+    name = pulse-prod-worker-a
+    ami = "${ref.worker_ami.artifact_id}"
+    instance_type = t3.medium
   }
 }
 ```
