@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       DYN_VERSION: 0.1.0-preview.68
-      DCF_VERSION: 0.12.0
+      DCF_VERSION: 0.12.1
     steps:
       - uses: actions/checkout@v4
 
@@ -44,20 +44,29 @@ jobs:
           dyn build . --release --output build/draw
           ./scripts/smoke.sh ./build/draw
 
-      - name: Package release archive
+      - name: Package release archives (linux-x86_64 + macos-aarch64)
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           if [ -z "$VERSION" ] || [ "$VERSION" = "$GITHUB_REF_NAME" ]; then
-            VERSION="0.3.1"
+            VERSION="0.8.1"
           fi
           mkdir -p dist
-          stage="dist/draw-${VERSION}-linux-x86_64"
-          mkdir -p "$stage/bin" "$stage/docs"
-          cp build/draw "$stage/bin/draw"
-          cp LICENSE README.md "$stage/"
-          cp docs/CONFIG.md "$stage/docs/"
-          tar -C dist -czf "dist/draw-${VERSION}-linux-x86_64.tar.gz" "draw-${VERSION}-linux-x86_64"
-          rm -rf "$stage"
+          for pair in \
+            "native:linux-x86_64" \
+            "aarch64-macos:macos-aarch64"; do
+            IFS=':' read -r target label <<< "$pair"
+            stage="dist/draw-${VERSION}-${label}"
+            mkdir -p "$stage/bin" "$stage/docs"
+            if [ "$target" = "native" ]; then
+              cp build/draw "$stage/bin/draw"
+            else
+              dyn build . --release --target "$target" --output "$stage/bin/draw"
+            fi
+            cp LICENSE README.md "$stage/"
+            cp docs/CONFIG.md "$stage/docs/"
+            tar -C dist -czf "dist/draw-${VERSION}-${label}.tar.gz" "draw-${VERSION}-${label}"
+            rm -rf "$stage"
+          done
           (cd dist && sha256sum draw-* > SHA256SUMS.txt)
 
       - name: Publish GitHub Release

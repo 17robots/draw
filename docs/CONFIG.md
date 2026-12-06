@@ -124,7 +124,31 @@ Import it directly in `dam` (`infra.dcf`) or `desk` (`cluster.dcf`) via pure DCF
 
 ---
 
-## 5. Quick CLI Reference
+## 5. Supply-Chain Security, Container-to-VM & CLI Reference
+
+### Post-Build Verification (`verify`)
+Run smoke assertions against the built OCI image before pushing or signing:
+```dcf
+verify = [
+  "myapp --help"
+  { cmd = "myapp --version", expect = "1.0", expect_exit = 0 }
+]
+```
+
+### Container-to-VM Baking (`vm.from_oci`)
+Pre-pull an OCI image and bake a `draw-app.service` systemd unit directly into an AWS AMI, GCP Image, or QEMU VM:
+```dcf
+target = qemu
+vm {
+  base_image = "/var/lib/images/ubuntu-24.04.qcow2"
+  from_oci = "ghcr.io/org/my-api:v1"
+}
+```
+
+### OCI 1.1 Signing, SLSA v1.0 Provenance & CycloneDX 1.5 SBOMs
+`draw sign` signs an in-toto/SLSA v1.0 provenance statement with Ed25519; `--push` attaches `<tag>.sig` (and `draw sbom --push` attaches `<tag>.sbom`) using standard OCI Registry Bearer authentication (`REGISTRY_TOKEN`, `REGISTRY_USER`/`REGISTRY_PASSWORD`, `$XDG_RUNTIME_DIR/containers/auth.json`, or `~/.docker/config.json`).
+
+### Quick CLI Reference
 
 ```bash
 draw init [image.dcf] [--target oci|aws_ami|gcp_image|qemu]
@@ -132,7 +156,13 @@ draw import <Dockerfile> [-o image.dcf] [--name NAME]
 draw schemas
 draw validate <image.dcf>
 draw render <image.dcf>
-draw build <image.dcf> [--arg k=v] [--push] [--no-cache] [--emit-dcf PATH] [--dry-run]
+draw build <image.dcf> [--platform P] [--cache-from C] [--cache-to C] [--builder ssh://HOST] [--sign] [--key K] [--push] [--no-cache] [--emit-dcf PATH] [--dry-run]
+draw bake [bake.dcf] [--target NAME] [--push] [--sign] [--dry-run]
+draw sign <image.dcf> [--key PATH] [--push]
+draw verify <sig.json|registry/repo:tag> [--pub KEY_PATH_OR_B64]
+draw sbom <image.dcf> [--out FILE] [--push] [--no-inspect]
+draw watch <image.dcf> [--interval MS] [--push] [--emit-dcf PATH] [--once]
+draw prune [--keep 20] [--images]
 draw inspect <image.dcf>
 draw history
 ```
