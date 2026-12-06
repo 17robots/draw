@@ -73,7 +73,9 @@ pub fn ensure_signing_key(arena: *mem.Arena, key_path: str) SigningKeypair!io.Io
     try fs.make_directory_all(pdir)
   }
   kp := try generate_ed25519_keypair(arena)
-  try fs.write_all(path, strings.format(arena, "{}\n", kp.private_b64))
+  priv_f := try fs.create_private(path)
+  defer fs.close(&priv_f)
+  try fs.write(&priv_f, strings.format(arena, "{}\n", kp.private_b64))
   try fs.write_all(pub_path, strings.format(arena, "{}\n", kp.public_b64))
   return SigningKeypair{
     private_b64: kp.private_b64,
@@ -452,7 +454,13 @@ fn oci_reg_curl(arena: *mem.Arena, method: str, url: str, content_type: str, bod
   tmp_body: str = ""
   if body.len > 4096 {
     tmp_body = strings.format(arena, "/tmp/draw-oci-body-{}-{}.tmp", process.process_id(), time.realtime_now())
-    try fs.write_all(tmp_body, body)
+    tf := try fs.create_private(tmp_body)
+    _ = fs.write(&tf, body) catch {
+      fs.close(&tf)
+      _ = fs.remove(tmp_body) catch {}
+      fail .InvalidInput
+    }
+    fs.close(&tf)
     array.push(&args, "--data-binary")
     array.push(&args, strings.format(arena, "@{}", tmp_body))
   } else if body.len > 0 {
