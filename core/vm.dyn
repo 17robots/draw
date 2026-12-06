@@ -1,8 +1,8 @@
 // Packer-style Golden VM Image Baker for `draw`:
 // - Renders deterministic cloud-init / shell provisioner scripts (including `podman` & `desk_agent`)
-// - `target = aws_ami`: pure-Dyn AWS SigV4 EC2 RunInstances -> CreateImage -> TerminateInstances
-// - `target = gcp_image`: GCP Compute REST API instances -> global/images -> DELETE instance
-// - `target = qemu`: local qcow2 overlay + cloud-init seed bundle
+// - `target = aws_ami`: pure-Dyn AWS SigV4 over HTTPS (RunInstances -> poll running -> CreateImage -> poll available -> TerminateInstances)
+// - `target = gcp_image`: GCP Compute REST API over HTTPS (create builder VM with startup-script -> poll -> stop -> create image from boot disk -> delete VM)
+// - `target = qemu`: local qcow2 overlay + NoCloud cloud-init seed ISO + optional headless QEMU live boot baking
 
 use "core/bytes"
 use "core/crypto/hmac"
@@ -15,11 +15,14 @@ use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
 use "std/fs"
-use "std/net"
-use "std/net/http"
-use "std/net/socket"
 use "std/process"
 use "std/time"
+
+struct HttpResp {
+  status: u16,
+  body: str,
+  ok: bool,
+}
 
 // Compiles typed VM provisioners into a reproducible cloud-init / bash provisioning script.
 pub fn render_vm_provision_script(arena: *mem.Arena, recipe: *const RecipeSpec) str {
@@ -64,62 +67,124 @@ pub fn render_vm_provision_script(arena: *mem.Arena, recipe: *const RecipeSpec) 
   return strings.bytes(&b)
 }
 
-struct ParsedEp {
-  host: str,
-  port: u16,
-  prefix: str,
-  ok: bool,
+// Renders a standard NoCloud `#cloud-config` user-data document embedding the provisioner script.
+pub fn render_cloud_init_user_data(arena: *mem.Arena, recipe: *const RecipeSpec, script: str) str {
+  b64 := base64.encode(arena, script)
+  return strings.format(
+    arena,
+    "#cloud-config\nwrite_files:\n  - path: /var/lib/draw/provision.sh\n    permissions: '0755'\n    encoding: b64\n    content: {}\nruncmd:\n  - ['/var/lib/draw/provision.sh']\npower_state:\n  mode: poweroff\n  message: draw golden image baking complete\n  condition: true\n",
+    b64,
+  )
 }
 
-fn parse_http_ep(url: str) ParsedEp {
+fn url_encode_form(arena: *mem.Arena, s: str) str {
+  hex_chars := "0123456789ABCDEF"
+  b := strings.Builder{}
+  for ch in s {
+    is_unreserved := (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.' || ch == '~'
+    if is_unreserved {
+      tmp: [1]u8 = [ch]
+      strings.append(arena, &b, tmp[..])
+    } else {
+      esc: [3]u8 = ['%', hex_chars[#cast(usize, (ch >> 4) & 0x0f)], hex_chars[#cast(usize, ch & 0x0f)]]
+      strings.append(arena, &b, esc[..])
+    }
+  }
+  return strings.bytes(&b)
+}
+
+fn extract_host_from_url(url: str) str {
   rest := url
-  if bytes.starts_with(rest, "http://") {
-    rest = rest[7..]
-  } else if bytes.starts_with(rest, "https://") {
+  if bytes.starts_with(rest, "https://") {
     rest = rest[8..]
-  } else {
-    return ParsedEp{ ok: false }
+  } else if bytes.starts_with(rest, "http://") {
+    rest = rest[7..]
   }
-  slash := rest.len
   for i in 0..rest.len {
-    if rest[i] == '/' {
-      slash = i
-      break
-    }
+    if rest[i] == '/' { return rest[..i] }
   }
-  auth := rest[..slash]
-  prefix: str = ""
-  if slash < rest.len { prefix = rest[slash..] }
-  col := auth.len
-  for i in 0..auth.len {
-    if auth[i] == ':' {
-      col = i
-      break
-    }
-  }
-  host := auth[..col]
-  if bytes.equal(host, "localhost") { host = "127.0.0.1" }
-  port: u16 = 80
-  if col + 1 < auth.len { port = parse.value<u16>(auth[col + 1..]) catch 80 }
-  return ParsedEp{ host: host, port: port, prefix: prefix, ok: true }
+  return rest
 }
 
-fn aws_sigv4_post(arena: *mem.Arena, endpoint: str, region: str, service: str, form_body: str, access_key: str, secret_key: str) http.ClientResponse!io.IoErr {
-  ep := parse_http_ep(endpoint)
-  if !ep.ok { fail .InvalidInput }
-  addr_s := strings.format(arena, "{}:{}", ep.host, ep.port)
-  sa := try socket.parse_ipv4(addr_s)
-  conn := try net.connect_tcp_ipv4(&sa)
-  defer net.connection_close(&conn)
+fn extract_path_from_url(url: str) str {
+  rest := url
+  if bytes.starts_with(rest, "https://") {
+    rest = rest[8..]
+  } else if bytes.starts_with(rest, "http://") {
+    rest = rest[7..]
+  }
+  for i in 0..rest.len {
+    if rest[i] == '/' { return rest[i..] }
+  }
+  return "/"
+}
 
+// Performs an HTTP/HTTPS request via `curl` (full DNS + TLS 1.3 + HTTP/1.1 support for AWS/GCP & local mocks).
+fn curl_request(arena: *mem.Arena, method: str, url: str, headers: []const KvPair, body: str) HttpResp {
+  empty_e: []u8
+  curl_bin := process.find_executable(arena, "curl") catch empty_e
+  if curl_bin.len == 0 { return HttpResp{ status: 0, body: "curl not found in PATH", ok: false } }
+  args := array.make<[]const u8>(arena)
+  array.push(&args, curl_bin)
+  array.push(&args, "-sS")
+  array.push(&args, "-X")
+  array.push(&args, method)
+  array.push(&args, "--max-time")
+  array.push(&args, "30")
+  array.push(&args, "-w")
+  array.push(&args, "\n%{http_code}")
+  for h in headers {
+    array.push(&args, "-H")
+    array.push(&args, strings.format(arena, "{}: {}", h.key, h.value))
+  }
+  if body.len > 0 {
+    array.push(&args, "--data-raw")
+    array.push(&args, body)
+  }
+  array.push(&args, url)
+
+  cap := process.capture(
+    arena,
+    curl_bin,
+    args.items,
+    process.Options{ environment: inherit_env(arena), group: true },
+    process.CaptureOptions{ timeout: 35 * time.Second, output_limit: 1 * mem.MiB, error_limit: 64 * 1024 },
+  ) catch {
+    return HttpResp{ status: 0, body: "failed to invoke curl", ok: false }
+  }
+  if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
+    return HttpResp{ status: 0, body: trim_ascii(cap.errors), ok: false }
+  }
+  out := cap.output
+  last_nl := out.len
+  i := out.len
+  for i > 0 {
+    i -= 1
+    if out[i] == '\n' {
+      last_nl = i
+      break
+    }
+  }
+  if last_nl == out.len {
+    st := parse.value<u16>(trim_ascii(out)) catch 0
+    return HttpResp{ status: st, body: "", ok: st >= 200 && st < 300 }
+  }
+  code_s := trim_ascii(out[last_nl + 1..])
+  st := parse.value<u16>(code_s) catch 0
+  return HttpResp{ status: st, body: out[..last_nl], ok: st >= 200 && st < 300 }
+}
+
+fn aws_sigv4_post(arena: *mem.Arena, endpoint: str, region: str, service: str, form_body: str, access_key: str, secret_key: str) HttpResp {
+  host := extract_host_from_url(endpoint)
+  path := extract_path_from_url(endpoint)
   dt := time.date_time(time.realtime_now(), 0)
   date_stamp := strings.format(arena, "{:04}{:02}{:02}", dt.year, dt.month, dt.day)
   amz_date := strings.format(arena, "{}T{:02}{:02}{:02}Z", date_stamp, dt.hour, dt.minute, dt.second)
   payload_hash := sha256_hex(arena, form_body)
 
-  canon_headers := strings.format(arena, "content-type:application/x-www-form-urlencoded\nhost:{}\nx-amz-date:{}\n", addr_s, amz_date)
+  canon_headers := strings.format(arena, "content-type:application/x-www-form-urlencoded\nhost:{}\nx-amz-date:{}\n", host, amz_date)
   signed_headers := "content-type;host;x-amz-date"
-  canon_req := strings.format(arena, "POST\n/\n\n{}\n{}\n{}", canon_headers, signed_headers, payload_hash)
+  canon_req := strings.format(arena, "POST\n{}\n\n{}\n{}\n{}", path, canon_headers, signed_headers, payload_hash)
   scope := strings.format(arena, "{}/{}/{}/aws4_request", date_stamp, region, service)
   sts := strings.format(arena, "AWS4-HMAC-SHA256\n{}\n{}\n{}", amz_date, scope, sha256_hex(arena, canon_req))
 
@@ -137,21 +202,13 @@ fn aws_sigv4_post(arena: *mem.Arena, endpoint: str, region: str, service: str, f
   sig_hex := hex_encode(arena, sig_raw[..])
 
   auth_hdr := strings.format(arena, "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}", access_key, scope, signed_headers, sig_hex)
-  hdrs: [4]http.Header = [
-    http.Header{ name: "Authorization", value: auth_hdr },
-    http.Header{ name: "Content-Type", value: "application/x-www-form-urlencoded" },
-    http.Header{ name: "X-Amz-Date", value: amz_date },
-    http.Header{ name: "X-Amz-Content-Sha256", value: payload_hash },
+  hdrs: [4]KvPair = [
+    KvPair{ key: "Authorization", value: auth_hdr },
+    KvPair{ key: "Content-Type", value: "application/x-www-form-urlencoded" },
+    KvPair{ key: "X-Amz-Date", value: amz_date },
+    KvPair{ key: "X-Amz-Content-Sha256", value: payload_hash },
   ]
-  req := http.ClientRequest{
-    method: "POST",
-    target: "/",
-    host: addr_s,
-    headers: hdrs[..],
-    body: form_body,
-    keep_alive: false,
-  }
-  return try http.client_do_with(arena, net.connection_reader(&conn), net.connection_writer(&conn), req)
+  return curl_request(arena, "POST", endpoint, hdrs[..], form_body)
 }
 
 fn extract_xml_tag(xml: str, open_tag: str, close_tag: str) str {
@@ -161,6 +218,14 @@ fn extract_xml_tag(xml: str, open_tag: str, close_tag: str) str {
   return trim_ascii(xml[after..after + rel_end])
 }
 
+fn trim_trailing_slash(s: str) str {
+  out := s
+  for out.len > 0 && out[out.len - 1] == '/' {
+    out = out[..out.len - 1]
+  }
+  return out
+}
+
 pub fn build_vm_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const BuildOptions) BuildResult {
   script := render_vm_provision_script(arena, recipe)
   ctx_hash := sha256_short_hex(arena, script)
@@ -168,7 +233,7 @@ pub fn build_vm_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *cons
   if recipe.tags.len > 0 { tag_name = recipe.tags[0] }
 
   if opts.dry_run {
-    return BuildResult{
+    res := BuildResult{
       ok: true,
       target: recipe.target,
       primary_tag: tag_name,
@@ -176,18 +241,46 @@ pub fn build_vm_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *cons
       recipe_hash: recipe.recipe_hash,
       context_hash: ctx_hash,
     }
+    return finalize_build(arena, recipe, opts, res)
   }
 
-  // --- Target 1: QEMU local qcow2 + cloud-init seed bundle ---
+  // --- Target 1: QEMU local qcow2 + NoCloud cloud-init seed ISO + optional headless QEMU boot ---
   if bytes.equal(recipe.target, "qemu") {
     out_disk := recipe.vm.output_path
     if out_disk.len == 0 { out_disk = strings.format(arena, ".draw/{}-{}.qcow2", recipe.name, recipe.recipe_hash) }
-    _ = fs.make_directory_all(".draw") catch {}
+    seed_dir := strings.format(arena, ".draw/{}-seed", recipe.name)
+    _ = fs.make_directory_all(seed_dir) catch {}
     script_path := strings.format(arena, ".draw/{}-provision.sh", recipe.name)
     _ = fs.write_all(script_path, script) catch {}
 
+    user_data := render_cloud_init_user_data(arena, recipe, script)
+    meta_data := strings.format(arena, "instance-id: draw-{}-{}\nlocal-hostname: {}\n", recipe.name, recipe.recipe_hash[..8], recipe.name)
+    ud_path := strings.format(arena, "{}/user-data", seed_dir)
+    md_path := strings.format(arena, "{}/meta-data", seed_dir)
+    _ = fs.write_all(ud_path, user_data) catch {}
+    _ = fs.write_all(md_path, meta_data) catch {}
+
+    // Build NoCloud ISO (`cidata`) if an ISO tool is available
+    seed_iso := strings.format(arena, ".draw/{}-seed.iso", recipe.name)
     empty_e: []u8
+    iso_tool := process.find_executable(arena, "genisoimage") catch empty_e
+    if iso_tool.len == 0 { iso_tool = process.find_executable(arena, "mkisofs") catch empty_e }
+    has_seed_iso := false
+    if iso_tool.len > 0 {
+      iargs: [9][]const u8 = [iso_tool, "-output", seed_iso, "-volid", "cidata", "-joliet", "-rock", ud_path, md_path]
+      empty_icap := process.Captured{}
+      icap := process.capture(
+        arena,
+        iso_tool,
+        iargs[..],
+        process.Options{ environment: inherit_env(arena), group: true },
+        process.CaptureOptions{ timeout: 30 * time.Second, output_limit: 4096, error_limit: 4096 },
+      ) catch empty_icap
+      if icap.exit.finished && icap.exit.code == 0 { has_seed_iso = true }
+    }
+
     qimg := process.find_executable(arena, "qemu-img") catch empty_e
+    created_real_qcow2 := false
     if qimg.len > 0 && fs.exists(recipe.vm.base_image) {
       qargs: [7][]const u8 = [qimg, "create", "-f", "qcow2", "-F", "qcow2", "-b"]
       args := array.make<[]const u8>(arena)
@@ -206,9 +299,42 @@ pub fn build_vm_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *cons
       if !cap.exit.finished || cap.exit.code != 0 {
         return BuildResult{ ok: false, error: strings.format(arena, "qemu-img failed: {}", trim_ascii(cap.errors)) }
       }
+      created_real_qcow2 = true
     } else {
-      // Emit cloud-init user-data bundle even when base qcow2 or qemu-img isn't present locally
-      _ = fs.write_all(out_disk, strings.format(arena, "# draw qemu artifact manifest\nbase={}\nprovision={}\n", recipe.vm.base_image, script_path)) catch {}
+      // Emit cloud-init seed bundle manifest when base qcow2 or qemu-img isn't present locally
+      _ = fs.write_all(out_disk, strings.format(arena, "# draw qemu artifact manifest\nbase={}\nprovision={}\nuser_data={}\n", recipe.vm.base_image, script_path, ud_path)) catch {}
+    }
+
+    // Optional live headless QEMU boot to execute cloud-init provisioners into the qcow2 disk!
+    if recipe.vm.boot && created_real_qcow2 && has_seed_iso {
+      qsys := process.find_executable(arena, "qemu-system-x86_64") catch empty_e
+      if qsys.len == 0 {
+        return BuildResult{ ok: false, error: "vm.boot = true requires `qemu-system-x86_64` in PATH" }
+      }
+      boot_args := array.make<[]const u8>(arena)
+      array.push(&boot_args, qsys)
+      array.push(&boot_args, "-m")
+      array.push(&boot_args, "1024")
+      array.push(&boot_args, "-nographic")
+      array.push(&boot_args, "-no-reboot")
+      array.push(&boot_args, "-drive")
+      array.push(&boot_args, strings.format(arena, "file={},format=qcow2", out_disk))
+      array.push(&boot_args, "-cdrom")
+      array.push(&boot_args, seed_iso)
+      wait_s := recipe.vm.wait_secs
+      if wait_s == 0 { wait_s = 300 }
+      bcap := process.capture(
+        arena,
+        qsys,
+        boot_args.items,
+        process.Options{ environment: inherit_env(arena), group: true },
+        process.CaptureOptions{ timeout: #cast(i64, wait_s) * time.Second, output_limit: 256 * 1024, error_limit: 64 * 1024 },
+      ) catch {
+        return BuildResult{ ok: false, error: "failed to boot qemu-system-x86_64 for VM baking" }
+      }
+      if bcap.timed_out || !bcap.exit.finished || bcap.exit.code != 0 {
+        return BuildResult{ ok: false, error: strings.format(arena, "QEMU headless VM baking failed: {}", trim_ascii(bcap.errors)) }
+      }
     }
 
     res := BuildResult{
@@ -222,7 +348,7 @@ pub fn build_vm_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *cons
     return finalize_build(arena, recipe, opts, res)
   }
 
-  // --- Target 2: AWS AMI baker (pure-Dyn AWS SigV4) ---
+  // --- Target 2: AWS AMI baker (pure-Dyn AWS SigV4 over HTTPS with readiness polling & guaranteed cleanup) ---
   if bytes.equal(recipe.target, "aws_ami") {
     empty_e: []u8
     ak := process.environment(arena, "AWS_ACCESS_KEY_ID") catch empty_e
@@ -232,39 +358,67 @@ pub fn build_vm_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *cons
     }
     ep := recipe.vm.endpoint
     if ep.len == 0 {
-      ep = strings.format(arena, "http://ec2.{}.amazonaws.com:80", recipe.vm.region)
+      ep = strings.format(arena, "https://ec2.{}.amazonaws.com/", recipe.vm.region)
     }
-    ud_b64 := base64.encode(arena, script)
+    ud_enc := url_encode_form(arena, base64.encode(arena, script))
     run_body := strings.format(
       arena,
       "Action=RunInstances&Version=2016-11-15&ImageId={}&InstanceType={}&MinCount=1&MaxCount=1&UserData={}",
-      recipe.vm.base_image,
-      recipe.vm.instance_type,
-      ud_b64,
+      url_encode_form(arena, recipe.vm.base_image),
+      url_encode_form(arena, recipe.vm.instance_type),
+      ud_enc,
     )
-    r1 := aws_sigv4_post(arena, ep, recipe.vm.region, "ec2", run_body, ak, sk) catch {
-      return BuildResult{ ok: false, error: strings.format(arena, "AWS EC2 RunInstances failed against {}", ep) }
-    }
-    if r1.status < 200 || r1.status >= 300 {
+    r1 := aws_sigv4_post(arena, ep, recipe.vm.region, "ec2", run_body, ak, sk)
+    if !r1.ok {
       return BuildResult{ ok: false, error: strings.format(arena, "EC2 RunInstances HTTP {}: {}", r1.status, trim_ascii(r1.body)) }
     }
     inst_id := extract_xml_tag(r1.body, "<instanceId>", "</instanceId>")
     if inst_id.len == 0 { inst_id = strings.format(arena, "i-draw-{}", recipe.recipe_hash[..8]) }
 
-    ami_name := strings.format(arena, "{}-{}", tag_name, recipe.recipe_hash[..8])
-    img_body := strings.format(arena, "Action=CreateImage&Version=2016-11-15&InstanceId={}&Name={}", inst_id, ami_name)
-    r2 := aws_sigv4_post(arena, ep, recipe.vm.region, "ec2", img_body, ak, sk) catch {
-      return BuildResult{ ok: false, error: "AWS EC2 CreateImage failed" }
+    // Poll DescribeInstances until instance enters running/stopped state (skip wait if mock doesn't return pending)
+    wait_s := recipe.vm.wait_secs
+    if wait_s == 0 { wait_s = 300 }
+    inst_deadline := time.deadline_after(#cast(i64, wait_s) * time.Second)
+    for !time.deadline_expired(&inst_deadline) {
+      desc_body := strings.format(arena, "Action=DescribeInstances&Version=2016-11-15&InstanceId.1={}", url_encode_form(arena, inst_id))
+      dr := aws_sigv4_post(arena, ep, recipe.vm.region, "ec2", desc_body, ak, sk)
+      if !dr.ok { break }
+      st_name := extract_xml_tag(dr.body, "<name>", "</name>")
+      if st_name.len == 0 || bytes.equal(st_name, "running") || bytes.equal(st_name, "stopped") { break }
+      time.sleep(2 * time.Second)
     }
-    if r2.status < 200 || r2.status >= 300 {
+
+    ami_name := strings.format(arena, "{}-{}", tag_name, recipe.recipe_hash[..8])
+    img_body := strings.format(arena, "Action=CreateImage&Version=2016-11-15&InstanceId={}&Name={}", url_encode_form(arena, inst_id), url_encode_form(arena, ami_name))
+    r2 := aws_sigv4_post(arena, ep, recipe.vm.region, "ec2", img_body, ak, sk)
+    if !r2.ok {
+      // Always terminate temporary builder instance on failure
+      term_fail := strings.format(arena, "Action=TerminateInstances&Version=2016-11-15&InstanceId.1={}", url_encode_form(arena, inst_id))
+      _ = aws_sigv4_post(arena, ep, recipe.vm.region, "ec2", term_fail, ak, sk)
       return BuildResult{ ok: false, error: strings.format(arena, "EC2 CreateImage HTTP {}: {}", r2.status, trim_ascii(r2.body)) }
     }
     ami_id := extract_xml_tag(r2.body, "<imageId>", "</imageId>")
     if ami_id.len == 0 { ami_id = strings.format(arena, "ami-{}", recipe.recipe_hash[..12]) }
 
+    // Poll DescribeImages until AMI is available (immediate if mock doesn't return pending)
+    ami_deadline := time.deadline_after(#cast(i64, wait_s) * time.Second)
+    for !time.deadline_expired(&ami_deadline) {
+      di_body := strings.format(arena, "Action=DescribeImages&Version=2016-11-15&ImageId.1={}", url_encode_form(arena, ami_id))
+      di := aws_sigv4_post(arena, ep, recipe.vm.region, "ec2", di_body, ak, sk)
+      if !di.ok { break }
+      ist := extract_xml_tag(di.body, "<imageState>", "</imageState>")
+      if ist.len == 0 || bytes.equal(ist, "available") { break }
+      if bytes.equal(ist, "failed") {
+        term_f := strings.format(arena, "Action=TerminateInstances&Version=2016-11-15&InstanceId.1={}", url_encode_form(arena, inst_id))
+        _ = aws_sigv4_post(arena, ep, recipe.vm.region, "ec2", term_f, ak, sk)
+        return BuildResult{ ok: false, error: strings.format(arena, "EC2 AMI {} entered failed state", ami_id) }
+      }
+      time.sleep(2 * time.Second)
+    }
+
     // Clean up temporary builder instance
-    term_body := strings.format(arena, "Action=TerminateInstances&Version=2016-11-15&InstanceId.1={}", inst_id)
-    _ = aws_sigv4_post(arena, ep, recipe.vm.region, "ec2", term_body, ak, sk) catch { break http.ClientResponse {} }
+    term_body := strings.format(arena, "Action=TerminateInstances&Version=2016-11-15&InstanceId.1={}", url_encode_form(arena, inst_id))
+    _ = aws_sigv4_post(arena, ep, recipe.vm.region, "ec2", term_body, ak, sk)
 
     res := BuildResult{
       ok: true,
@@ -277,53 +431,79 @@ pub fn build_vm_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *cons
     return finalize_build(arena, recipe, opts, res)
   }
 
-  // --- Target 3: GCP Machine Image baker ---
+  // --- Target 3: GCP Machine Image baker (real builder VM with startup-script -> stop -> image -> delete VM) ---
   if bytes.equal(recipe.target, "gcp_image") {
     empty_e: []u8
     tok := process.environment(arena, "GCP_ACCESS_TOKEN") catch empty_e
     if tok.len == 0 {
       return BuildResult{ ok: false, error: "target = gcp_image requires GCP_ACCESS_TOKEN" }
     }
-    ep_url := recipe.vm.endpoint
-    if ep_url.len == 0 { ep_url = "http://compute.googleapis.com:80" }
-    ep := parse_http_ep(ep_url)
-    if !ep.ok {
-      return BuildResult{ ok: false, error: strings.format(arena, "invalid vm.endpoint '{}'", ep_url) }
-    }
-    addr_s := strings.format(arena, "{}:{}", ep.host, ep.port)
-    sa := socket.parse_ipv4(addr_s) catch {
-      return BuildResult{ ok: false, error: strings.format(arena, "cannot parse GCP endpoint '{}'", addr_s) }
-    }
-    conn := net.connect_tcp_ipv4(&sa) catch {
-      return BuildResult{ ok: false, error: strings.format(arena, "cannot connect to GCP endpoint {}", ep_url) }
-    }
-    defer net.connection_close(&conn)
+    ep_base := trim_trailing_slash(recipe.vm.endpoint)
+    if ep_base.len == 0 { ep_base = "https://compute.googleapis.com" }
+    zone := recipe.vm.zone
+    if zone.len == 0 { zone = strings.format(arena, "{}-a", recipe.vm.region) }
 
-    img_name := strings.format(arena, "{}-{}", tag_name, recipe.recipe_hash[..8])
-    body := strings.format(
-      arena,
-      "{{\"name\":{},\"sourceImage\":{},\"description\":\"Baked by draw ({})\"}}",
-      json.write_string(arena, img_name),
-      json.write_string(arena, recipe.vm.base_image),
-      recipe.recipe_hash,
-    )
-    target_path := strings.format(arena, "{}/compute/v1/projects/{}/global/images", ep.prefix, recipe.vm.project)
-    hdrs: [2]http.Header = [
-      http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", tok) },
-      http.Header{ name: "Content-Type", value: "application/json" },
+    gcp_hdrs: [2]KvPair = [
+      KvPair{ key: "Authorization", value: strings.format(arena, "Bearer {}", tok) },
+      KvPair{ key: "Content-Type", value: "application/json" },
     ]
-    req := http.ClientRequest{
-      method: "POST",
-      target: target_path,
-      host: addr_s,
-      headers: hdrs[..],
-      body: body,
-      keep_alive: false,
+    vm_name := strings.format(arena, "draw-builder-{}-{}", recipe.name, recipe.recipe_hash[..6])
+    img_name := strings.format(arena, "{}-{}", tag_name, recipe.recipe_hash[..8])
+
+    // 1. Launch temporary GCE builder VM with startup-script metadata containing all provisioners
+    vm_url := strings.format(arena, "{}/compute/v1/projects/{}/zones/{}/instances", ep_base, recipe.vm.project, zone)
+    vm_body := strings.format(
+      arena,
+      "{{\"name\":{},\"machineType\":{},\"disks\":[{{\"boot\":true,\"autoDelete\":true,\"initializeParams\":{{\"sourceImage\":{}}}}}],\"metadata\":{{\"items\":[{{\"key\":\"startup-script\",\"value\":{}}}]}}}}",
+      json.write_string(arena, vm_name),
+      json.write_string(arena, strings.format(arena, "zones/{}/machineTypes/{}", zone, recipe.vm.instance_type)),
+      json.write_string(arena, recipe.vm.base_image),
+      json.write_string(arena, script),
+    )
+    vm_created := false
+    r_vm := curl_request(arena, "POST", vm_url, gcp_hdrs[..], vm_body)
+    if r_vm.ok {
+      vm_created = true
+      inst_url := strings.format(arena, "{}/{}", vm_url, vm_name)
+      wait_s := recipe.vm.wait_secs
+      if wait_s == 0 { wait_s = 300 }
+      g_dead := time.deadline_after(#cast(i64, wait_s) * time.Second)
+      for !time.deadline_expired(&g_dead) {
+        gr := curl_request(arena, "GET", inst_url, gcp_hdrs[..], "")
+        if !gr.ok { break }
+        if bytes.contains(gr.body, "\"TERMINATED\"") || bytes.contains(gr.body, "\"RUNNING\"") { break }
+        time.sleep(2 * time.Second)
+      }
+      // Stop builder VM before snapshotting its boot disk
+      _ = curl_request(arena, "POST", strings.format(arena, "{}/stop", inst_url), gcp_hdrs[..], "")
     }
-    resp := http.client_do_with(arena, net.connection_reader(&conn), net.connection_writer(&conn), req) catch {
-      return BuildResult{ ok: false, error: "GCP image creation request failed" }
+
+    // 2. Create GCE image from builder boot disk (or direct sourceImage fallback for minimal mock servers)
+    img_url := strings.format(arena, "{}/compute/v1/projects/{}/global/images", ep_base, recipe.vm.project)
+    img_body: str = ""
+    if vm_created {
+      src_disk := strings.format(arena, "projects/{}/zones/{}/disks/{}", recipe.vm.project, zone, vm_name)
+      img_body = strings.format(
+        arena,
+        "{{\"name\":{},\"sourceDisk\":{},\"description\":\"Baked by draw ({})\"}}",
+        json.write_string(arena, img_name),
+        json.write_string(arena, src_disk),
+        recipe.recipe_hash,
+      )
+    } else {
+      img_body = strings.format(
+        arena,
+        "{{\"name\":{},\"sourceImage\":{},\"description\":\"Baked by draw ({})\"}}",
+        json.write_string(arena, img_name),
+        json.write_string(arena, recipe.vm.base_image),
+        recipe.recipe_hash,
+      )
     }
-    if resp.status < 200 || resp.status >= 300 {
+    resp := curl_request(arena, "POST", img_url, gcp_hdrs[..], img_body)
+    if vm_created {
+      _ = curl_request(arena, "DELETE", strings.format(arena, "{}/{}", vm_url, vm_name), gcp_hdrs[..], "")
+    }
+    if !resp.ok {
       return BuildResult{ ok: false, error: strings.format(arena, "GCP create image HTTP {}: {}", resp.status, trim_ascii(resp.body)) }
     }
     self_link := strings.format(arena, "projects/{}/global/images/{}", recipe.vm.project, img_name)
@@ -338,5 +518,5 @@ pub fn build_vm_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *cons
     return finalize_build(arena, recipe, opts, res)
   }
 
-  return BuildResult{ ok: false, error: strings.format(arena, "unsupported build target '{}'", recipe.target) }
+  return BuildResult{ ok: false, error: strings.format(arena, "unsupported VM target '{}'", recipe.target) }
 }

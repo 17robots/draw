@@ -1,0 +1,43 @@
+// Multi-recipe parallel build manifest schema for `draw bake`.
+
+type BakeTarget = {
+  /// Path to the draw recipe `.dcf` file (relative to the bake file).
+  recipe: string min 1
+  /// Override tags for this target.
+  tags?: string min 1 | [string min 1]
+  /// Target-specific build arguments (merged on top of top-level `args`).
+  args?: map { string }
+  /// Target-specific platforms (overrides top-level `platforms`).
+  platforms?: [string min 1]
+  /// Remote cache sources for this target.
+  cache_from?: string min 1 | [string min 1]
+  /// Remote cache destinations for this target.
+  cache_to?: string min 1 | [string min 1]
+  /// Override push behavior for this target.
+  push?: bool
+  /// Override emitted `.dcf` artifact path for this target.
+  output_dcf?: string min 1
+  /// Target names that must complete before this target starts.
+  depends_on?: string min 1 | [string min 1]
+}
+
+/// Unique bake group name.
+name: string min 1 max 128
+
+/// Shared build arguments inherited by all targets.
+args?: map { string }
+
+/// Shared multi-arch platforms inherited by all targets.
+platforms?: [string min 1]
+
+/// Shared push toggle inherited by all targets.
+push: bool = false
+
+/// Shared remote cache sources inherited by all targets.
+cache_from?: string min 1 | [string min 1]
+
+/// Shared remote cache destinations inherited by all targets.
+cache_to?: string min 1 | [string min 1]
+
+/// Named build targets keyed by logical target name.
+targets: map { BakeTarget }

@@ -13,7 +13,7 @@ use core "../core"
 use dcf "../deps/dcf"
 use schemas "../schemas"
 
-pub const Version: str = "0.4.0"
+pub const Version: str = "0.5.0"
 
 pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if args.len < 2 {
@@ -38,6 +38,9 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if bytes.equal(cmd, "validate") { return cmd_validate(arena, rest) }
   if bytes.equal(cmd, "render") { return cmd_render(arena, rest) }
   if bytes.equal(cmd, "build") { return cmd_build(arena, rest) }
+  if bytes.equal(cmd, "bake") { return cmd_bake(arena, rest) }
+  if bytes.equal(cmd, "sign") { return cmd_sign(arena, rest) }
+  if bytes.equal(cmd, "verify") { return cmd_verify(arena, rest) }
   if bytes.equal(cmd, "watch") { return cmd_watch(arena, rest) }
   if bytes.equal(cmd, "inspect") { return cmd_inspect(arena, rest) }
   if bytes.equal(cmd, "history") { return cmd_history(arena, rest) }
@@ -56,7 +59,10 @@ fn print_usage() {
   console.println("  draw schemas  [install]                                          Install DCF schemas for dcf lsp")
   console.println("  draw validate <image.dcf>                                        Validate recipe & stage graph")
   console.println("  draw render   <image.dcf>                                        Print compiled Containerfile / cloud-init")
-  console.println("  draw build    <image.dcf> [--arg k=v] [--secret id=...,src=...] [--push] [--no-cache] [--emit-dcf PATH] [--dry-run]")
+  console.println("  draw build    <image.dcf> [--platform P] [--cache-from C] [--cache-to C] [--sign] [--key K] [--push] [--no-cache] [--dry-run]")
+  console.println("  draw bake     [bake.dcf] [--target NAME] [--push] [--sign] [--dry-run]  Build multiple recipes in parallel waves")
+  console.println("  draw sign     <image.dcf> [--key PATH]                           Sign artifact & SPDX SBOM with Ed25519")
+  console.println("  draw verify   <sig.json> [--pub KEY_PATH_OR_B64]                 Verify Ed25519 signature & SBOM digest")
   console.println("  draw watch    <image.dcf> [--interval MS] [--push] [--emit-dcf PATH] [--once]")
   console.println("  draw inspect  <image.dcf>                                        Show hashes & cache status")
   console.println("  draw history                                                     Show past builds (.draw/history.log)")
@@ -80,7 +86,33 @@ fn find_flag(args: [][]const u8, name: str, fallback: str) str {
 }
 
 fn is_value_flag(arg: []const u8) bool {
-  return bytes.equal(arg, "--target") || bytes.equal(arg, "-o") || bytes.equal(arg, "--output") || bytes.equal(arg, "--arg") || bytes.equal(arg, "--secret") || bytes.equal(arg, "--emit-dcf") || bytes.equal(arg, "--name") || bytes.equal(arg, "--interval")
+  return bytes.equal(arg, "--target") || bytes.equal(arg, "-o") || bytes.equal(arg, "--output") || bytes.equal(arg, "--arg") || bytes.equal(arg, "--secret") || bytes.equal(arg, "--emit-dcf") || bytes.equal(arg, "--name") || bytes.equal(arg, "--interval") || bytes.equal(arg, "--platform") || bytes.equal(arg, "--cache-from") || bytes.equal(arg, "--cache-to") || bytes.equal(arg, "--key") || bytes.equal(arg, "--pub")
+}
+
+fn collect_multi_flag(arena: *mem.Arena, args: [][]const u8, flag: str) []str {
+  out := array.make<str>(arena)
+  i: usize = 0
+  for i < args.len {
+    if bytes.equal(args[i], flag) && i + 1 < args.len {
+      raw := args[i + 1]
+      // Also support comma-separated values for --platform linux/amd64,linux/arm64
+      if bytes.equal(flag, "--platform") {
+        pos: usize = 0
+        for pos < raw.len {
+          end := pos
+          for end < raw.len && raw[end] != ',' { end += 1 }
+          if end > pos { array.push(&out, raw[pos..end]) }
+          pos = end + 1
+        }
+      } else {
+        array.push(&out, raw)
+      }
+      i += 2
+      continue
+    }
+    i += 1
+  }
+  return out.items
 }
 
 fn first_positional(args: [][]const u8) str {
@@ -202,6 +234,7 @@ fn install_draw_schemas(arena: *mem.Arena) str {
   _ = fs.write_all(strings.format(arena, "{}/stage.schema.dcf", dir), schemas.StageSchemaSrc) catch {}
   _ = fs.write_all(strings.format(arena, "{}/provisioner.schema.dcf", dir), schemas.ProvisionerSchemaSrc) catch {}
   _ = fs.write_all(strings.format(arena, "{}/recipe.schema.dcf", dir), schemas.RecipeSchemaSrc) catch {}
+  _ = fs.write_all(strings.format(arena, "{}/bake.schema.dcf", dir), schemas.BakeSchemaSrc) catch {}
   _ = fs.write_all(strings.format(arena, "{}/.version", dir), Version) catch {}
   register_dcf_prefix(arena, "draw", dir)
   return "$draw/recipe"
@@ -319,7 +352,12 @@ fn cmd_build(arena: *mem.Arena, args: [][]const u8) i32 {
   opts := core.BuildOptions{
     cli_args: collect_cli_args(arena, args),
     cli_secrets: collect_cli_secrets(arena, args),
+    cli_platforms: collect_multi_flag(arena, args, "--platform"),
+    cli_cache_from: collect_multi_flag(arena, args, "--cache-from"),
+    cli_cache_to: collect_multi_flag(arena, args, "--cache-to"),
     force_push: has_flag(args, "--push"),
+    force_sign: has_flag(args, "--sign"),
+    sign_key: find_flag(args, "--key", ""),
     no_cache: has_flag(args, "--no-cache"),
     dry_run: has_flag(args, "--dry-run"),
     emit_dcf_override: find_flag(args, "--emit-dcf", ""),
@@ -342,8 +380,106 @@ fn cmd_build(arena: *mem.Arena, args: [][]const u8) i32 {
     console.println("emitted artifact DCF -> {}", res.emitted_dcf_path)
   }
   if res.sbom_path.len > 0 {
-    console.println("wrote SBOM provenance -> {}", res.sbom_path)
+    console.println("wrote SPDX 2.3 SBOM -> {}", res.sbom_path)
   }
+  if res.signature_path.len > 0 {
+    console.println("signed Ed25519 attestation -> {}", res.signature_path)
+  }
+  return 0
+}
+
+fn cmd_bake(arena: *mem.Arena, args: [][]const u8) i32 {
+  path := first_positional(args)
+  if path.len == 0 { path = "bake.dcf" }
+  loaded := core.load_bake_file(arena, path)
+  if !loaded.ok {
+    console.eprintln("error: {}", loaded.error)
+    return 1
+  }
+  selected := collect_multi_flag(arena, args, "--target")
+  opts := core.BuildOptions{
+    cli_args: collect_cli_args(arena, args),
+    cli_secrets: collect_cli_secrets(arena, args),
+    cli_platforms: collect_multi_flag(arena, args, "--platform"),
+    cli_cache_from: collect_multi_flag(arena, args, "--cache-from"),
+    cli_cache_to: collect_multi_flag(arena, args, "--cache-to"),
+    force_push: has_flag(args, "--push"),
+    force_sign: has_flag(args, "--sign"),
+    sign_key: find_flag(args, "--key", ""),
+    no_cache: has_flag(args, "--no-cache"),
+    dry_run: has_flag(args, "--dry-run"),
+    emit_dcf_override: find_flag(args, "--emit-dcf", ""),
+  }
+  run_res := core.run_bake(arena, &loaded.bake, selected, &opts)
+  for tr in run_res.results {
+    if tr.result.ok {
+      console.println("  [ok] {} -> {} ({})", tr.target_name, tr.result.primary_tag, tr.result.artifact_id)
+    } else {
+      console.eprintln("  [FAIL] {}: {}", tr.target_name, tr.result.error)
+    }
+  }
+  if !run_res.ok {
+    console.eprintln("bake failed: {}", run_res.error)
+    return 1
+  }
+  console.println("bake '{}' complete ({} target(s))", loaded.bake.name, run_res.results.len)
+  return 0
+}
+
+fn cmd_sign(arena: *mem.Arena, args: [][]const u8) i32 {
+  path := first_positional(args)
+  if path.len == 0 {
+    console.eprintln("usage: draw sign <image.dcf> [--key PATH]")
+    return 2
+  }
+  loaded := core.load_recipe_file(arena, path)
+  if !loaded.ok {
+    console.eprintln("error: {}", loaded.error)
+    return 1
+  }
+  r := &loaded.recipe
+  ctx_h := core.hash_context_dir_with_ignores(arena, r.context, r.output_dcf, r.ignore)
+  tag: str = strings.format(arena, "localhost/{}:latest", r.name)
+  if r.tags.len > 0 { tag = r.tags[0] }
+  sbom_path := strings.format(arena, ".draw/{}.sbom.json", r.name)
+  res := core.BuildResult{
+    ok: true,
+    target: r.target,
+    primary_tag: tag,
+    artifact_id: r.recipe_hash,
+    recipe_hash: r.recipe_hash,
+    context_hash: ctx_h,
+    sbom_path: sbom_path,
+  }
+  if !fs.exists(sbom_path) {
+    res.sbom_path = core.write_sbom(arena, r, &res)
+  }
+  kpath := find_flag(args, "--key", r.signing_key)
+  sig_path := core.sign_build_result(arena, r.name, &res, kpath) catch {
+    console.eprintln("error: failed to sign artifact '{}'", r.name)
+    return 1
+  }
+  empty_kp := core.SigningKeypair{}
+  kp := core.ensure_signing_key(arena, kpath) catch empty_kp
+  console.println("signed '{}' -> {} (pubkey={})", r.name, sig_path, kp.pub_path)
+  return 0
+}
+
+fn cmd_verify(arena: *mem.Arena, args: [][]const u8) i32 {
+  sig_path := first_positional(args)
+  if sig_path.len == 0 {
+    console.eprintln("usage: draw verify <sig.json> [--pub KEY_PATH_OR_B64]")
+    return 2
+  }
+  pub_arg := find_flag(args, "--pub", "")
+  vr := core.verify_signature_file(arena, sig_path, pub_arg)
+  if !vr.ok {
+    console.eprintln("VERIFY FAILED: {}", vr.error)
+    return 1
+  }
+  sbom_s: str = "not checked"
+  if vr.sbom_verified { sbom_s = "SPDX SHA-256 verified" }
+  console.println("VERIFIED: {} [{}] digest={} (ed25519 ok, sbom={})", vr.artifact, vr.primary_tag, vr.digest, sbom_s)
   return 0
 }
 

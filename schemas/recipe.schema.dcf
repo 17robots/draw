@@ -19,6 +19,10 @@ type VmTargetConfig = {
   endpoint?: string min 1
   /// Output disk path (for `target = qemu`).
   output_path?: string min 1
+  /// Boot QEMU headless with NoCloud cloud-init seed ISO to bake provisioners live into the qcow2 disk.
+  boot: bool = false
+  /// Maximum seconds to poll cloud builder VM / image creation before timing out.
+  wait_secs: u32 = 300 min 1
 }
 
 type CopyStep = {
@@ -58,8 +62,23 @@ context: string = "." min 1
 /// Additional glob patterns to exclude from context hashing and build uploads (combined with `.drawignore`).
 ignore?: [string min 1]
 
-/// Optional target platform (e.g. "linux/amd64", "linux/arm64").
+/// Optional single target platform (e.g. "linux/amd64", "linux/arm64").
 platform?: string min 1
+
+/// Optional multi-arch target platforms (e.g. ["linux/amd64", "linux/arm64"]) to build an OCI manifest list.
+platforms?: [string min 1]
+
+/// Remote registry cache sources (e.g. "ghcr.io/org/app:buildcache" or "type=registry,ref=...").
+cache_from?: string min 1 | [string min 1]
+
+/// Remote registry cache destinations (e.g. "ghcr.io/org/app:buildcache" or "type=registry,ref=...,mode=max").
+cache_to?: string min 1 | [string min 1]
+
+/// Automatically sign the built artifact & SPDX SBOM with Ed25519 (`.draw/<name>.sig.json`).
+sign: bool = false
+
+/// Path to Ed25519 private signing key (auto-generated if missing when `sign = true`).
+signing_key?: string min 1
 
 /// Default build arguments (overridable via `--arg k=v`).
 args?: map { string }

@@ -3,3 +3,4 @@
 pub const StageSchemaSrc: []const u8 = #load("stage.schema.dcf")
 pub const ProvisionerSchemaSrc: []const u8 = #load("provisioner.schema.dcf")
 pub const RecipeSchemaSrc: []const u8 = #load("recipe.schema.dcf")
+pub const BakeSchemaSrc: []const u8 = #load("bake.schema.dcf")

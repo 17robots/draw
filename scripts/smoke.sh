@@ -88,27 +88,51 @@ CACHE_OUT=$(cd "$TMP/app" && "$DRAW" build image.dcf)
 echo "$CACHE_OUT"
 echo "$CACHE_OUT" | grep -q "cached (up-to-date)"
 
-echo "==> 4. Packer-style AWS AMI (SigV4) & GCP Image baking against mock cloud APIs"
+echo "==> 4. Packer-style AWS AMI (SigV4 + polling) & GCP Image (builder VM + startup-script) baking"
 python3 - "$TMP/mock.log" <<'PY' &
 import sys
 from http.server import HTTPServer, BaseHTTPRequestHandler
 log = open(sys.argv[1], "w", buffering=1)
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
+    def do_GET(self):
+        log.write(f"GET {self.path}\n")
+        if "/instances/" in self.path:
+            self.send_response(200); self.end_headers()
+            self.wfile.write(b'{"status":"TERMINATED"}')
+        else:
+            self.send_response(200); self.end_headers()
+            self.wfile.write(b'{"status":"DONE"}')
+    def do_DELETE(self):
+        log.write(f"DELETE {self.path}\n")
+        self.send_response(200); self.end_headers()
+        self.wfile.write(b'{"status":"DONE"}')
     def do_POST(self):
         n = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(n).decode("utf-8", "replace")
         auth = self.headers.get("Authorization", "")
-        log.write(f"POST {self.path} auth={auth[:16]} body={body[:60]}\n")
+        log.write(f"POST {self.path} auth={auth[:16]} body={body[:80]}\n")
         if "Action=RunInstances" in body:
             self.send_response(200); self.end_headers()
             self.wfile.write(b"<RunInstancesResponse><instancesSet><item><instanceId>i-draw001</instanceId></item></instancesSet></RunInstancesResponse>")
+        elif "Action=DescribeInstances" in body:
+            self.send_response(200); self.end_headers()
+            self.wfile.write(b"<DescribeInstancesResponse><instanceState><name>running</name></instanceState></DescribeInstancesResponse>")
         elif "Action=CreateImage" in body:
             self.send_response(200); self.end_headers()
             self.wfile.write(b"<CreateImageResponse><imageId>ami-draw999</imageId></CreateImageResponse>")
+        elif "Action=DescribeImages" in body:
+            self.send_response(200); self.end_headers()
+            self.wfile.write(b"<DescribeImagesResponse><imageState>available</imageState></DescribeImagesResponse>")
         elif "Action=TerminateInstances" in body:
             self.send_response(200); self.end_headers()
             self.wfile.write(b"<TerminateInstancesResponse/>")
+        elif "/instances" in self.path and self.path.endswith("/stop"):
+            self.send_response(200); self.end_headers()
+            self.wfile.write(b'{"status":"DONE"}')
+        elif "/instances" in self.path:
+            self.send_response(200); self.end_headers()
+            self.wfile.write(b'{"status":"RUNNING"}')
         elif "/global/images" in self.path:
             self.send_response(200); self.end_headers()
             self.wfile.write(b'{"status":"DONE","name":"desk-worker"}')
@@ -132,13 +156,15 @@ vm {
 }
 provisioners = [
   { kind = podman }
-  { kind = desk_agent, version = "0.1.0" }
+  { kind = desk_agent, version = "0.7.0" }
 ]
 EOF
 
 (cd "$TMP" && AWS_ACCESS_KEY_ID=AKIATEST AWS_SECRET_ACCESS_KEY=SECRETTEST "$DRAW" build aws_ami.dcf)
 grep -q 'ARTIFACT_ID = "ami-draw999"' "$TMP/generated/ami.dcf"
 grep -q "AWS4-HMAC-SHA256" "$TMP/mock.log"
+grep -q "Action=DescribeInstances" "$TMP/mock.log"
+grep -q "Action=DescribeImages" "$TMP/mock.log"
 
 cat <<EOF > "$TMP/gcp_img.dcf"
 name = smoke-gcp
@@ -157,8 +183,29 @@ provisioners = [
 EOF
 (cd "$TMP" && GCP_ACCESS_TOKEN=ya29.test "$DRAW" build gcp_img.dcf)
 grep -q 'ARTIFACT_ID = "projects/demo-proj/global/images/desk-worker-' "$TMP/generated/gcp.dcf"
+grep -q "DELETE /compute/v1/projects/demo-proj/zones/us-central1-a/instances/" "$TMP/mock.log"
 
-echo "==> 5. History"
+echo "==> 5. SPDX 2.3 SBOM + Pure-Dyn Ed25519 sign/verify + parallel draw bake"
+grep -q '"spdxVersion":"SPDX-2.3"' "$TMP/app/.draw/smoke-oci.sbom.json"
+(cd "$TMP/app" && "$DRAW" sign image.dcf --key "$TMP/ci.key")
+(cd "$TMP/app" && "$DRAW" verify .draw/smoke-oci.sig.json --pub "$TMP/ci.key.pub" | grep -q "VERIFIED:")
+
+cat <<EOF > "$TMP/bake.dcf"
+name = smoke-bake
+platforms = ["linux/amd64", "linux/arm64"]
+targets {
+  base {
+    recipe = "app/image.dcf"
+  }
+  ami {
+    recipe = "aws_ami.dcf"
+    depends_on = base
+  }
+}
+EOF
+(cd "$TMP" && "$DRAW" bake bake.dcf --dry-run --sign --key "$TMP/ci.key" | grep -q "bake 'smoke-bake' complete (2 target(s))")
+
+echo "==> 6. History"
 (cd "$TMP/app" && "$DRAW" history)
 
 echo "DRAW SMOKE TEST PASSED!"

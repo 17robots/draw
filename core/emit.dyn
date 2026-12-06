@@ -18,8 +18,10 @@ pub struct BuildResult {
   artifact_id: str,
   recipe_hash: str,
   context_hash: str,
+  platforms: []str,
   emitted_dcf_path: str,
   sbom_path: str,
+  signature_path: str,
   error: str,
 }
 
@@ -64,30 +66,80 @@ pub fn emit_artifact_dcf(arena: *mem.Arena, path: str, res: *const BuildResult) 
   try fs.write_all(path, content)
 }
 
-// Writes a lightweight provenance / SBOM JSON manifest to `.draw/<name>.sbom.json`.
+// Writes a standard SPDX 2.3 JSON SBOM manifest to `.draw/<name>.sbom.json`.
 pub fn write_sbom(arena: *mem.Arena, recipe: *const RecipeSpec, res: *const BuildResult) str {
   _ = fs.make_directory_all(".draw") catch {}
   out_path := strings.format(arena, ".draw/{}.sbom.json", recipe.name)
+  dt := time.date_time(time.realtime_now(), 0)
+  created_iso := strings.format(arena, "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
+  doc_ns := strings.format(arena, "https://draw.17robots.com/spdx/{}-{}", recipe.name, res.recipe_hash)
+  digest := res.image_digest
+  if digest.len == 0 { digest = res.artifact_id }
+
   b := strings.Builder{}
   strings.append(
     arena,
     &b,
     strings.format(
     arena,
-    "{{\"tool\":\"draw\",\"version\":\"0.1.0\",\"name\":{},\"target\":{},\"primary_tag\":{},\"artifact_id\":{},\"recipe_hash\":{},\"context_hash\":{},\"built_at\":{},\"stages\":[",
+    "{{\"spdxVersion\":\"SPDX-2.3\",\"dataLicense\":\"CC0-1.0\",\"SPDXID\":\"SPDXRef-DOCUMENT\",\"name\":{},\"documentNamespace\":{},\"creationInfo\":{{\"created\":{},\"creators\":[\"Tool: draw-0.5.0\"]}},\"packages\":[",
     json.write_string(arena, recipe.name),
-    json.write_string(arena, recipe.target),
-    json.write_string(arena, res.primary_tag),
-    json.write_string(arena, res.artifact_id),
-    json.write_string(arena, res.recipe_hash),
-    json.write_string(arena, res.context_hash),
-    now_unix_secs(),
+    json.write_string(arena, doc_ns),
+    json.write_string(arena, created_iso),
   ),
   )
+  // Root built artifact package
+  strings.append(
+    arena,
+    &b,
+    strings.format(
+    arena,
+    "{{\"SPDXID\":\"SPDXRef-Artifact\",\"name\":{},\"versionInfo\":{},\"downloadLocation\":\"NOASSERTION\",\"filesAnalyzed\":false,\"primaryPackagePurpose\":\"CONTAINER\",\"checksums\":[{{\"algorithm\":\"SHA256\",\"checksumValue\":{}}}],\"comment\":{}}}",
+    json.write_string(arena, res.primary_tag),
+    json.write_string(arena, res.recipe_hash),
+    json.write_string(arena, res.context_hash),
+    json.write_string(arena, strings.format(arena, "target={} digest={}", res.target, digest)),
+  ),
+  )
+  // Stage base image packages
   for i in 0..recipe.stages.len {
-    if i > 0 { strings.append(arena, &b, ",") }
     s := &recipe.stages[i]
-    strings.append(arena, &b, strings.format(arena, "{{\"name\":{},\"from\":{}}}", json.write_string(arena, s.name), json.write_string(arena, s.from)))
+    strings.append(
+      arena,
+      &b,
+      strings.format(
+      arena,
+      ",{{\"SPDXID\":\"SPDXRef-Stage-{}\",\"name\":{},\"versionInfo\":{},\"downloadLocation\":\"NOASSERTION\",\"filesAnalyzed\":false,\"primaryPackagePurpose\":\"CONTAINER\"}}",
+      i,
+      json.write_string(arena, s.from),
+      json.write_string(arena, s.name),
+    ),
+    )
+  }
+  // VM base image package when target != oci
+  if recipe.vm.enabled && recipe.vm.base_image.len > 0 {
+    strings.append(
+      arena,
+      &b,
+      strings.format(
+      arena,
+      ",{{\"SPDXID\":\"SPDXRef-VmBase\",\"name\":{},\"versionInfo\":{},\"downloadLocation\":\"NOASSERTION\",\"filesAnalyzed\":false,\"primaryPackagePurpose\":\"OPERATING-SYSTEM\"}}",
+      json.write_string(arena, recipe.vm.base_image),
+      json.write_string(arena, recipe.target),
+    ),
+    )
+  }
+  strings.append(arena, &b, "],\"relationships\":[{\"spdxElementId\":\"SPDXRef-DOCUMENT\",\"relationshipType\":\"DESCRIBES\",\"relatedSpdxElement\":\"SPDXRef-Artifact\"}")
+  for i in 0..recipe.stages.len {
+    strings.append(
+      arena,
+      &b,
+      strings.format(
+      arena,
+      ",{{\"spdxElementId\":\"SPDXRef-Artifact\",\"relationshipType\":\"BUILD_TOOL_OF\",\"relatedSpdxElement\":\"SPDXRef-Stage-{}\"}}",
+      i,
+    ),
+    )
   }
   strings.append(arena, &b, "]}\n")
   _ = fs.write_all(out_path, strings.bytes(&b)) catch {}

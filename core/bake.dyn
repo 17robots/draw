@@ -1,0 +1,353 @@
+// Parallel multi-recipe builder (`draw bake`):
+// Parses `bake.dcf`, computes dependency waves (`depends_on`), and builds independent
+// targets concurrently with `posix.spawn`, inheriting shared args/platforms/cache/push.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/thread/posix"
+use dcf "../deps/dcf"
+use schemas "../schemas"
+
+pub struct BakeTargetSpec {
+  name: str,
+  recipe_path: str,
+  tags: []str,
+  args: []KvPair,
+  platforms: []str,
+  cache_from: []str,
+  cache_to: []str,
+  has_push: bool,
+  push: bool,
+  output_dcf: str,
+  depends_on: []str,
+}
+
+pub struct BakeSpec {
+  name: str,
+  base_dir: str,
+  args: []KvPair,
+  platforms: []str,
+  push: bool,
+  cache_from: []str,
+  cache_to: []str,
+  targets: []BakeTargetSpec,
+}
+
+pub struct LoadBakeResult {
+  bake: BakeSpec,
+  ok: bool,
+  error: str,
+}
+
+pub struct BakeWave {
+  target_indices: []usize,
+}
+
+pub struct BakePlan {
+  waves: []BakeWave,
+  ok: bool,
+  error: str,
+}
+
+pub struct BakeTargetResult {
+  target_name: str,
+  result: BuildResult,
+}
+
+pub struct BakeRunResult {
+  ok: bool,
+  results: []BakeTargetResult,
+  error: str,
+}
+
+pub fn load_bake_file(arena: *mem.Arena, path: str) LoadBakeResult {
+  src := fs.read_all(arena, path, 4 * mem.MiB) catch {
+    return LoadBakeResult{ ok: false, error: strings.format(arena, "cannot read bake file '{}'", path) }
+  }
+  return parse_bake_source(arena, src, path)
+}
+
+pub fn parse_bake_source(arena: *mem.Arena, source: []const u8, filename: str) LoadBakeResult {
+  problem: dcf.Problem
+  schema := dcf.parse_schema(arena, schemas.BakeSchemaSrc) catch {
+    return LoadBakeResult{ ok: false, error: "internal bake schema error" }
+  }
+  val := dcf.parse_tree(arena, source, &problem) catch {
+    return LoadBakeResult{ ok: false, error: strings.format(arena, "{}: {}", filename, dcf.describe(arena, &problem)) }
+  }
+  problems := dcf.check_all(arena, val, schema)
+  if problems.len > 0 {
+    b := strings.Builder{}
+    for i in 0..problems.len {
+      if i > 0 { strings.append(arena, &b, "\n") }
+      strings.append(arena, &b, dcf.describe(arena, &problems[i]))
+    }
+    return LoadBakeResult{ ok: false, error: strings.bytes(&b) }
+  }
+  resolved := dcf.resolve(arena, val, schema, &problem) catch {
+    return LoadBakeResult{ ok: false, error: dcf.describe(arena, &problem) }
+  }
+
+  spec := BakeSpec{
+    name: val_str(dcf.get(resolved, "name"), "bake"),
+    base_dir: dir_of(filename),
+    args: decode_kv_map(arena, dcf.get(resolved, "args")),
+    platforms: decode_str_list(arena, dcf.get(resolved, "platforms")),
+    push: val_bool(dcf.get(resolved, "push"), false),
+    cache_from: decode_str_list(arena, dcf.get(resolved, "cache_from")),
+    cache_to: decode_str_list(arena, dcf.get(resolved, "cache_to")),
+  }
+
+  tlist := array.make<BakeTargetSpec>(arena)
+  tnode := dcf.get(resolved, "targets")
+  if dcf.kind(tnode) == .Table {
+    it := tnode.first
+    for it != nil {
+      if dcf.kind(it) == .Table && it.key.len > 0 {
+        p_node := dcf.get(it, "push")
+        has_p := dcf.kind(p_node) == .Bool
+        array.push(&tlist, BakeTargetSpec{
+          name: it.key,
+          recipe_path: val_str(dcf.get(it, "recipe"), ""),
+          tags: decode_str_list(arena, dcf.get(it, "tags")),
+          args: decode_kv_map(arena, dcf.get(it, "args")),
+          platforms: decode_str_list(arena, dcf.get(it, "platforms")),
+          cache_from: decode_str_list(arena, dcf.get(it, "cache_from")),
+          cache_to: decode_str_list(arena, dcf.get(it, "cache_to")),
+          has_push: has_p,
+          push: val_bool(p_node, false),
+          output_dcf: val_str(dcf.get(it, "output_dcf"), ""),
+          depends_on: decode_str_list(arena, dcf.get(it, "depends_on")),
+        })
+      }
+      it = it.next
+    }
+  }
+  spec.targets = tlist.items
+  if spec.targets.len == 0 {
+    return LoadBakeResult{ ok: false, error: "bake file declares zero targets" }
+  }
+  return LoadBakeResult{ bake: spec, ok: true }
+}
+
+fn find_bake_target(bake: *const BakeSpec, name: str) isize {
+  for i in 0..bake.targets.len {
+    if bytes.equal(bake.targets[i].name, name) { return #cast(isize, i) }
+  }
+  return -1
+}
+
+fn mark_bake_needed(bake: *const BakeSpec, idx: usize, needed: []bool) bool {
+  if needed[idx] { return true }
+  needed[idx] = true
+  for dep in bake.targets[idx].depends_on {
+    didx := find_bake_target(bake, dep)
+    if didx < 0 { return false }
+    if !mark_bake_needed(bake, #cast(usize, didx), needed) { return false }
+  }
+  return true
+}
+
+// Groups selected bake targets into topological parallel execution waves (detecting unknown deps & cycles).
+pub fn plan_bake_waves(arena: *mem.Arena, bake: *const BakeSpec, selected: []const str) BakePlan {
+  n := bake.targets.len
+  needed := mem.push_array<bool>(arena, n)
+  for i in 0..n { needed[i] = false }
+
+  if selected.len == 0 {
+    for i in 0..n { needed[i] = true }
+  } else {
+    for name in selected {
+      idx := find_bake_target(bake, name)
+      if idx < 0 {
+        return BakePlan{ ok: false, error: strings.format(arena, "unknown bake target '{}'", name) }
+      }
+      if !mark_bake_needed(bake, #cast(usize, idx), needed) {
+        return BakePlan{ ok: false, error: strings.format(arena, "bake target '{}' has an unknown dependency", name) }
+      }
+    }
+  }
+
+  // Validate all needed dependencies exist
+  for i in 0..n {
+    if !needed[i] { continue }
+    for dep in bake.targets[i].depends_on {
+      if find_bake_target(bake, dep) < 0 {
+        return BakePlan{ ok: false, error: strings.format(arena, "bake target '{}' depends_on unknown target '{}'", bake.targets[i].name, dep) }
+      }
+    }
+  }
+
+  done := mem.push_array<bool>(arena, n)
+  for i in 0..n { done[i] = false }
+  remaining: usize = 0
+  for i in 0..n {
+    if needed[i] { remaining += 1 }
+  }
+
+  waves := array.make<BakeWave>(arena)
+  for remaining > 0 {
+    wave_idxs := array.make<usize>(arena)
+    for i in 0..n {
+      if !needed[i] || done[i] { continue }
+      ready := true
+      for dep in bake.targets[i].depends_on {
+        didx := #cast(usize, find_bake_target(bake, dep))
+        if !done[didx] {
+          ready = false
+          break
+        }
+      }
+      if ready { array.push(&wave_idxs, i) }
+    }
+    if wave_idxs.items.len == 0 {
+      return BakePlan{ ok: false, error: "cyclic `depends_on` detected in bake targets" }
+    }
+    for idx in wave_idxs.items {
+      done[idx] = true
+      remaining -= 1
+    }
+    array.push(&waves, BakeWave{ target_indices: wave_idxs.items })
+  }
+  return BakePlan{ waves: waves.items, ok: true }
+}
+
+struct BakeWorkerCtx {
+  bake: *const BakeSpec,
+  target: *const BakeTargetSpec,
+  base_opts: *const BuildOptions,
+  res_arena: *mem.Arena,
+  out: BuildResult,
+}
+
+fn bake_worker_entry(ctx: *BakeWorkerCtx) isize {
+  arena := ctx.res_arena
+  t := ctx.target
+  b := ctx.bake
+  recipe_full := join_path(arena, b.base_dir, t.recipe_path)
+  loaded := load_recipe_file(arena, recipe_full)
+  if !loaded.ok {
+    ctx.out = BuildResult{ ok: false, error: loaded.error }
+    return 1
+  }
+
+  // Merge args: bake global -> target -> CLI
+  merged_args := array.make<KvPair>(arena)
+  for kv in b.args { array.push(&merged_args, kv) }
+  for kv in t.args { array.push(&merged_args, kv) }
+  for kv in ctx.base_opts.cli_args { array.push(&merged_args, kv) }
+
+  plats := ctx.base_opts.cli_platforms
+  if plats.len == 0 {
+    if t.platforms.len > 0 {
+      plats = t.platforms
+    } else if b.platforms.len > 0 {
+      plats = b.platforms
+    }
+  }
+
+  c_from := merge_str_slices(arena, merge_str_slices(arena, b.cache_from, t.cache_from), ctx.base_opts.cli_cache_from)
+  c_to := merge_str_slices(arena, merge_str_slices(arena, b.cache_to, t.cache_to), ctx.base_opts.cli_cache_to)
+
+  push_flag := ctx.base_opts.force_push || b.push
+  if t.has_push { push_flag = ctx.base_opts.force_push || t.push }
+
+  emit_ov := ctx.base_opts.emit_dcf_override
+  if emit_ov.len == 0 && t.output_dcf.len > 0 {
+    emit_ov = join_path(arena, b.base_dir, t.output_dcf)
+  }
+
+  opts := BuildOptions{
+    cli_args: merged_args.items,
+    cli_secrets: ctx.base_opts.cli_secrets,
+    cli_platforms: plats,
+    cli_cache_from: c_from,
+    cli_cache_to: c_to,
+    cli_tags_override: t.tags,
+    force_push: push_flag,
+    force_sign: ctx.base_opts.force_sign,
+    sign_key: ctx.base_opts.sign_key,
+    no_cache: ctx.base_opts.no_cache,
+    dry_run: ctx.base_opts.dry_run,
+    emit_dcf_override: emit_ov,
+  }
+
+  if bytes.equal(loaded.recipe.target, "oci") {
+    ctx.out = build_oci_recipe(arena, &loaded.recipe, &opts)
+  } else {
+    ctx.out = build_vm_recipe(arena, &loaded.recipe, &opts)
+  }
+  if ctx.out.ok { return 0 }
+  return 1
+}
+
+// Executes all selected bake targets in topological parallel waves.
+pub fn run_bake(arena: *mem.Arena, bake: *const BakeSpec, selected: []const str, opts: *const BuildOptions) BakeRunResult {
+  plan := plan_bake_waves(arena, bake, selected)
+  if !plan.ok { return BakeRunResult{ ok: false, error: plan.error } }
+
+  all_res := array.make<BakeTargetResult>(arena)
+  for w in plan.waves {
+    wn := w.target_indices.len
+    ctxs := mem.push_array<BakeWorkerCtx>(arena, wn)
+    threads := mem.push_array<*posix.Thread>(arena, wn)
+    no_t: *posix.Thread = nil
+
+    for i in 0..wn {
+      tidx := w.target_indices[i]
+      ctxs[i] = BakeWorkerCtx{
+        bake: bake,
+        target: &bake.targets[tidx],
+        base_opts: opts,
+        res_arena: mem.arena_alloc(0),
+      }
+      if wn > 1 {
+        threads[i] = posix.spawn<BakeWorkerCtx>(arena, 512 * mem.KiB, bake_worker_entry, &ctxs[i]) catch no_t
+        if threads[i] == nil {
+          _ = bake_worker_entry(&ctxs[i])
+        }
+      } else {
+        threads[i] = nil
+        _ = bake_worker_entry(&ctxs[i])
+      }
+    }
+
+    wave_ok := true
+    wave_err: str = ""
+    for i in 0..wn {
+      if threads[i] != nil {
+        _ = posix.join(threads[i]) catch {}
+      }
+      r := ctxs[i].out
+      copied := BuildResult{
+        ok: r.ok,
+        cached: r.cached,
+        pushed: r.pushed,
+        target: strings.clone(arena, r.target),
+        primary_tag: strings.clone(arena, r.primary_tag),
+        image_digest: strings.clone(arena, r.image_digest),
+        artifact_id: strings.clone(arena, r.artifact_id),
+        recipe_hash: strings.clone(arena, r.recipe_hash),
+        context_hash: strings.clone(arena, r.context_hash),
+        emitted_dcf_path: strings.clone(arena, r.emitted_dcf_path),
+        sbom_path: strings.clone(arena, r.sbom_path),
+        signature_path: strings.clone(arena, r.signature_path),
+        error: strings.clone(arena, r.error),
+      }
+      mem.arena_release(ctxs[i].res_arena)
+      tname := bake.targets[w.target_indices[i]].name
+      array.push(&all_res, BakeTargetResult{ target_name: tname, result: copied })
+      if !copied.ok {
+        wave_ok = false
+        if wave_err.len == 0 {
+          wave_err = strings.format(arena, "bake target '{}' failed: {}", tname, copied.error)
+        }
+      }
+    }
+    if !wave_ok { return BakeRunResult{ ok: false, results: all_res.items, error: wave_err } }
+  }
+  return BakeRunResult{ ok: true, results: all_res.items }
+}

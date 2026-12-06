@@ -75,9 +75,47 @@ args { APP_ENV = "prod" }
 
 Draw hashes both the canonical recipe (`recipe_hash`) and the build context directory (`context_hash`) while excluding `.drawignore` patterns, `ignore = [...]`, and the recipe's own `output_dcf`. When an image with matching labels already exists locally, `draw build` reports a cache HIT in milliseconds and immediately refreshes `output_dcf`.
 
-## Artifact DCF Output & SBOM Provenance
+## Multi-Arch Builds, Remote Registry Cache & Parallel `draw bake`
 
-Every build writes `.draw/<name>.sbom.json` and emits a typed `output_dcf` file:
+Target multiple architectures (`platforms = ["linux/amd64", "linux/arm64"]`) to build and push an OCI manifest list via Docker Buildx or Podman manifests, and attach remote registry build caches for fast CI runs:
+
+```dcf
+//@schema $draw/recipe
+name = pulse-api
+tag = "ghcr.io/acme/pulse-api:v1"
+platforms = ["linux/amd64", "linux/arm64"]
+cache_from = "type=registry,ref=ghcr.io/acme/pulse-api:buildcache"
+cache_to = "type=registry,ref=ghcr.io/acme/pulse-api:buildcache,mode=max"
+sign = true
+push = true
+from = "docker.io/library/alpine:3.20"
+```
+
+Build a whole monorepo of recipes in parallel dependency waves with `bake.dcf`:
+
+```dcf
+//@schema $draw/bake
+name = pulse-monorepo
+platforms = ["linux/amd64", "linux/arm64"]
+targets {
+  base   { recipe = "draw/base.dcf" }
+  api    { recipe = "draw/api.dcf", depends_on = base }
+  worker { recipe = "draw/worker.dcf", depends_on = base }
+}
+```
+
+```bash
+draw bake bake.dcf --push --sign
+```
+
+## Artifact DCF Output, SPDX 2.3 SBOM & Ed25519 Signing
+
+Every build writes a standard **SPDX 2.3 JSON SBOM** to `.draw/<name>.sbom.json`, emits a typed `output_dcf` file, and (when `sign = true` or `draw sign` is run) produces a pure-Dyn RFC 8032 **Ed25519 attestation** (`.draw/<name>.sig.json`) verifiable offline with `draw verify`:
+
+```bash
+draw sign api.dcf --key ci.key
+draw verify .draw/pulse-api.sig.json --pub ci.key.pub
+```
 
 ```dcf
 IMAGE = "ghcr.io/acme/pulse-api:prod"

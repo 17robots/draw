@@ -75,6 +75,8 @@ pub struct VmConfigSpec {
   ssh_user: str,
   endpoint: str,
   output_path: str,
+  boot: bool,
+  wait_secs: u32,
 }
 
 pub struct RecipeSpec {
@@ -84,6 +86,11 @@ pub struct RecipeSpec {
   context: str,
   ignore: []str,
   platform: str,
+  platforms: []str,
+  cache_from: []str,
+  cache_to: []str,
+  sign: bool,
+  signing_key: str,
   args: []KvPair,
   push: bool,
   tls_verify: bool,
@@ -479,13 +486,25 @@ fn decode_recipe(arena: *mem.Arena, root: *const dcf.Value) LoadRecipeResult {
   for t in decode_str_list(arena, dcf.get(root, "tags")) {
     array.push(&all_tags, t)
   }
+  single_plat := val_str(dcf.get(root, "platform"), "")
+  plats := decode_str_list(arena, dcf.get(root, "platforms"))
+  if plats.len == 0 && single_plat.len > 0 {
+    pa := array.make<str>(arena)
+    array.push(&pa, single_plat)
+    plats = pa.items
+  }
   rec := RecipeSpec{
     name: val_str(dcf.get(root, "name"), ""),
     target: val_str(dcf.get(root, "target"), "oci"),
     tags: all_tags.items,
     context: val_str(dcf.get(root, "context"), "."),
     ignore: decode_str_list(arena, dcf.get(root, "ignore")),
-    platform: val_str(dcf.get(root, "platform"), ""),
+    platform: single_plat,
+    platforms: plats,
+    cache_from: decode_str_list(arena, dcf.get(root, "cache_from")),
+    cache_to: decode_str_list(arena, dcf.get(root, "cache_to")),
+    sign: val_bool(dcf.get(root, "sign"), false),
+    signing_key: val_str(dcf.get(root, "signing_key"), ""),
     args: decode_kv_map(arena, dcf.get(root, "args")),
     push: val_bool(dcf.get(root, "push"), false),
     tls_verify: val_bool(dcf.get(root, "tls_verify"), true),
@@ -538,6 +557,8 @@ fn decode_recipe(arena: *mem.Arena, root: *const dcf.Value) LoadRecipeResult {
       ssh_user: val_str(dcf.get(vm_node, "ssh_user"), "ubuntu"),
       endpoint: val_str(dcf.get(vm_node, "endpoint"), ""),
       output_path: val_str(dcf.get(vm_node, "output_path"), ""),
+      boot: val_bool(dcf.get(vm_node, "boot"), false),
+      wait_secs: val_u32(dcf.get(vm_node, "wait_secs"), 300),
     }
   }
 

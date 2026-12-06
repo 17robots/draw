@@ -13,10 +13,151 @@ use "std/time"
 pub struct BuildOptions {
   cli_args: []KvPair,
   cli_secrets: []str,
+  cli_platforms: []str,
+  cli_cache_from: []str,
+  cli_cache_to: []str,
+  cli_tags_override: []str,
   force_push: bool,
+  force_sign: bool,
+  sign_key: str,
   no_cache: bool,
   dry_run: bool,
   emit_dcf_override: str,
+}
+
+pub fn effective_platforms(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const BuildOptions) []str {
+  if opts.cli_platforms.len > 0 { return opts.cli_platforms }
+  if recipe.platforms.len > 0 { return recipe.platforms }
+  if recipe.platform.len > 0 {
+    a := array.make<str>(arena)
+    array.push(&a, recipe.platform)
+    return a.items
+  }
+  return []
+}
+
+pub fn effective_tags(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const BuildOptions) []str {
+  if opts.cli_tags_override.len > 0 { return opts.cli_tags_override }
+  if recipe.tags.len > 0 { return recipe.tags }
+  a := array.make<str>(arena)
+  array.push(&a, strings.format(arena, "localhost/{}:latest", recipe.name))
+  return a.items
+}
+
+fn merge_str_slices(arena: *mem.Arena, a: []const str, b: []const str) []str {
+  out := array.make<str>(arena)
+  for s in a {
+    if s.len > 0 { array.push(&out, s) }
+  }
+  for s in b {
+    if s.len > 0 { array.push(&out, s) }
+  }
+  return out.items
+}
+
+fn join_csv(arena: *mem.Arena, items: []const str) str {
+  b := strings.Builder{}
+  for i in 0..items.len {
+    if i > 0 { strings.append(arena, &b, ",") }
+    strings.append(arena, &b, items[i])
+  }
+  return strings.bytes(&b)
+}
+
+// Builds the OCI CLI argument vector (supports Docker Buildx multi-arch & registry cache, and Podman/Buildah).
+pub fn build_oci_command_args(
+  arena: *mem.Arena,
+  cli: str,
+  cf_path: str,
+  recipe: *const RecipeSpec,
+  opts: *const BuildOptions,
+  single_platform_override: str,
+  manifest_name: str,
+) [][]const u8 {
+  is_docker := bytes.ends_with(cli, "docker")
+  plats := effective_platforms(arena, recipe, opts)
+  tags := effective_tags(arena, recipe, opts)
+  c_from := merge_str_slices(arena, recipe.cache_from, opts.cli_cache_from)
+  c_to := merge_str_slices(arena, recipe.cache_to, opts.cli_cache_to)
+  use_buildx := is_docker && (plats.len > 1 || c_to.len > 0 || c_from.len > 0)
+
+  args := array.make<[]const u8>(arena)
+  array.push(&args, cli)
+  if use_buildx {
+    array.push(&args, "buildx")
+  }
+  array.push(&args, "build")
+  array.push(&args, "-f")
+  array.push(&args, cf_path)
+  if opts.no_cache { array.push(&args, "--no-cache") }
+
+  if single_platform_override.len > 0 {
+    array.push(&args, "--platform")
+    array.push(&args, single_platform_override)
+  } else if plats.len > 0 {
+    array.push(&args, "--platform")
+    array.push(&args, join_csv(arena, plats))
+  }
+
+  for cf in c_from {
+    array.push(&args, "--cache-from")
+    array.push(&args, cf)
+  }
+  for ct in c_to {
+    array.push(&args, "--cache-to")
+    array.push(&args, ct)
+  }
+
+  if manifest_name.len > 0 {
+    array.push(&args, "--manifest")
+    array.push(&args, manifest_name)
+  } else {
+    for t in tags {
+      array.push(&args, "-t")
+      array.push(&args, t)
+    }
+  }
+
+  if use_buildx {
+    if recipe.push || opts.force_push {
+      array.push(&args, "--push")
+    } else if plats.len <= 1 {
+      array.push(&args, "--load")
+    }
+  }
+
+  for a in recipe.args {
+    array.push(&args, "--build-arg")
+    array.push(&args, strings.format(arena, "{}={}", a.key, a.value))
+  }
+  for a in opts.cli_args {
+    array.push(&args, "--build-arg")
+    array.push(&args, strings.format(arena, "{}={}", a.key, a.value))
+  }
+  for s in opts.cli_secrets {
+    if s.len > 0 {
+      array.push(&args, "--secret")
+      array.push(&args, s)
+    }
+  }
+  ignores := load_ignore_patterns(arena, recipe.context, recipe.ignore)
+  if ignores.len > 0 && (bytes.ends_with(cli, "podman") || bytes.ends_with(cli, "buildah")) {
+    ig_buf := strings.Builder{}
+    strings.append(arena, &ig_buf, ".git\n.draw\n.desk\n.dam\n")
+    for p in ignores {
+      strings.append(arena, &ig_buf, p)
+      strings.append(arena, &ig_buf, "\n")
+    }
+    ig_path := strings.format(arena, ".draw/{}.ignore", recipe.name)
+    wrote_ig := true
+    fs.write_all(ig_path, strings.bytes(&ig_buf)) catch { wrote_ig = false }
+    if wrote_ig {
+      array.push(&args, "--ignorefile")
+      array.push(&args, ig_path)
+    }
+  }
+  array.push(&args, recipe.context)
+  return args.items
 }
 
 fn format_json_str_array(arena: *mem.Arena, items: []const str) str {
@@ -243,12 +384,13 @@ pub fn build_oci_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *con
   emit_path := recipe.output_dcf
   if opts.emit_dcf_override.len > 0 { emit_path = opts.emit_dcf_override }
   ctx_hash := hash_context_dir_with_ignores(arena, recipe.context, emit_path, recipe.ignore)
-  primary_tag: str = strings.format(arena, "localhost/{}:latest", recipe.name)
-  if recipe.tags.len > 0 { primary_tag = recipe.tags[0] }
+  tags := effective_tags(arena, recipe, opts)
+  primary_tag := tags[0]
+  plats := effective_platforms(arena, recipe, opts)
 
   cf_text := render_containerfile(arena, recipe, ctx_hash)
   if opts.dry_run {
-    return BuildResult{
+    res := BuildResult{
       ok: true,
       cached: false,
       pushed: false,
@@ -257,7 +399,9 @@ pub fn build_oci_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *con
       artifact_id: strings.format(arena, "dry-run-{}", recipe.recipe_hash),
       recipe_hash: recipe.recipe_hash,
       context_hash: ctx_hash,
+      platforms: plats,
     }
+    return finalize_build(arena, recipe, opts, res)
   }
 
   cli := detect_oci_builder(arena)
@@ -265,8 +409,8 @@ pub fn build_oci_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *con
     return BuildResult{ ok: false, error: "no OCI builder found in PATH (install podman, docker, or buildah)" }
   }
 
-  // Content-addressed cache hit check (instant skip when recipe & context are unchanged!)
-  if !opts.no_cache {
+  // Content-addressed cache hit check for single-arch local builds
+  if !opts.no_cache && plats.len <= 1 {
     cached_id := check_oci_cache(arena, cli, primary_tag, recipe.recipe_hash, ctx_hash)
     if cached_id.len > 0 {
       res := BuildResult{
@@ -278,9 +422,10 @@ pub fn build_oci_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *con
         artifact_id: cached_id,
         recipe_hash: recipe.recipe_hash,
         context_hash: ctx_hash,
+        platforms: plats,
       }
       if recipe.push || opts.force_push {
-        if !push_oci_tags(arena, cli, recipe, primary_tag, &res.error) {
+        if !push_oci_tags(arena, cli, recipe, tags, false, &res.error) {
           res.ok = false
           return res
         }
@@ -297,70 +442,72 @@ pub fn build_oci_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *con
     return BuildResult{ ok: false, error: strings.format(arena, "failed to write generated Containerfile '{}'", cf_path) }
   }
 
-  args := array.make<[]const u8>(arena)
-  array.push(&args, cli)
-  array.push(&args, "build")
-  array.push(&args, "-f")
-  array.push(&args, cf_path)
-  if opts.no_cache { array.push(&args, "--no-cache") }
-  if recipe.platform.len > 0 {
-    array.push(&args, "--platform")
-    array.push(&args, recipe.platform)
-  }
-  if recipe.tags.len == 0 {
-    array.push(&args, "-t")
-    array.push(&args, primary_tag)
-  } else {
-    for t in recipe.tags {
-      array.push(&args, "-t")
-      array.push(&args, t)
-    }
-  }
-  for a in recipe.args {
-    array.push(&args, "--build-arg")
-    array.push(&args, strings.format(arena, "{}={}", a.key, a.value))
-  }
-  for a in opts.cli_args {
-    array.push(&args, "--build-arg")
-    array.push(&args, strings.format(arena, "{}={}", a.key, a.value))
-  }
-  for s in opts.cli_secrets {
-    if s.len > 0 {
-      array.push(&args, "--secret")
-      array.push(&args, s)
-    }
-  }
-  ignores := load_ignore_patterns(arena, recipe.context, recipe.ignore)
-  if ignores.len > 0 && (bytes.ends_with(cli, "podman") || bytes.ends_with(cli, "buildah")) {
-    ig_buf := strings.Builder{}
-    strings.append(arena, &ig_buf, ".git\n.draw\n.desk\n.dam\n")
-    for p in ignores {
-      strings.append(arena, &ig_buf, p)
-      strings.append(arena, &ig_buf, "\n")
-    }
-    ig_path := strings.format(arena, ".draw/{}.ignore", recipe.name)
-    wrote_ig := true
-    fs.write_all(ig_path, strings.bytes(&ig_buf)) catch { wrote_ig = false }
-    if wrote_ig {
-      array.push(&args, "--ignorefile")
-      array.push(&args, ig_path)
-    }
-  }
-  array.push(&args, recipe.context)
+  is_docker := bytes.ends_with(cli, "docker")
+  is_multi_arch := plats.len > 1
+  already_pushed := false
 
-  cap := process.capture(
-    arena,
-    cli,
-    args.items,
-    process.Options{ environment: inherit_env(arena), group: true },
-    process.CaptureOptions{ timeout: 600 * time.Second, output_limit: 2 * mem.MiB, error_limit: 1 * mem.MiB },
-  ) catch {
-    return BuildResult{ ok: false, error: "failed to invoke OCI build tool" }
-  }
-  if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
-    err := trim_ascii(cap.errors)
-    if err.len == 0 { err = trim_ascii(cap.output) }
-    return BuildResult{ ok: false, error: strings.format(arena, "OCI build failed: {}", err) }
+  if is_multi_arch && !is_docker {
+    // Podman / Buildah native OCI manifest list build across all target platforms!
+    rm_args: [4][]const u8 = [cli, "manifest", "rm", primary_tag]
+    empty_cap := process.Captured{}
+    _ = process.capture(
+      arena,
+      cli,
+      rm_args[..],
+      process.Options{ environment: inherit_env(arena), group: true },
+      process.CaptureOptions{ timeout: 30 * time.Second, output_limit: 4096, error_limit: 4096 },
+    ) catch empty_cap
+    mk_args: [4][]const u8 = [cli, "manifest", "create", primary_tag]
+    mk_cap := process.capture(
+      arena,
+      cli,
+      mk_args[..],
+      process.Options{ environment: inherit_env(arena), group: true },
+      process.CaptureOptions{ timeout: 30 * time.Second, output_limit: 4096, error_limit: 8192 },
+    ) catch {
+      return BuildResult{ ok: false, error: "failed to create OCI manifest list" }
+    }
+    if !mk_cap.exit.finished || mk_cap.exit.code != 0 {
+      return BuildResult{ ok: false, error: strings.format(arena, "manifest create failed: {}", trim_ascii(mk_cap.errors)) }
+    }
+    for p in plats {
+      bargs := build_oci_command_args(arena, cli, cf_path, recipe, opts, p, primary_tag)
+      cap := process.capture(
+        arena,
+        cli,
+        bargs,
+        process.Options{ environment: inherit_env(arena), group: true },
+        process.CaptureOptions{ timeout: 600 * time.Second, output_limit: 2 * mem.MiB, error_limit: 1 * mem.MiB },
+      ) catch {
+        return BuildResult{ ok: false, error: strings.format(arena, "failed to invoke OCI build for platform {}", p) }
+      }
+      if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
+        err := trim_ascii(cap.errors)
+        if err.len == 0 { err = trim_ascii(cap.output) }
+        return BuildResult{ ok: false, error: strings.format(arena, "OCI multi-arch build ({}) failed: {}", p, err) }
+      }
+    }
+  } else {
+    bargs := build_oci_command_args(arena, cli, cf_path, recipe, opts, "", "")
+    cap := process.capture(
+      arena,
+      cli,
+      bargs,
+      process.Options{ environment: inherit_env(arena), group: true },
+      process.CaptureOptions{ timeout: 600 * time.Second, output_limit: 2 * mem.MiB, error_limit: 1 * mem.MiB },
+    ) catch {
+      return BuildResult{ ok: false, error: "failed to invoke OCI build tool" }
+    }
+    if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
+      err := trim_ascii(cap.errors)
+      if err.len == 0 { err = trim_ascii(cap.output) }
+      return BuildResult{ ok: false, error: strings.format(arena, "OCI build failed: {}", err) }
+    }
+    c_from := merge_str_slices(arena, recipe.cache_from, opts.cli_cache_from)
+    c_to := merge_str_slices(arena, recipe.cache_to, opts.cli_cache_to)
+    if is_docker && (is_multi_arch || c_from.len > 0 || c_to.len > 0) && (recipe.push || opts.force_push) {
+      already_pushed = true
+    }
   }
 
   img_id := ""
@@ -373,15 +520,16 @@ pub fn build_oci_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *con
   res := BuildResult{
     ok: true,
     cached: false,
-    pushed: false,
+    pushed: already_pushed,
     target: "oci",
     primary_tag: primary_tag,
     artifact_id: img_id,
     recipe_hash: recipe.recipe_hash,
     context_hash: ctx_hash,
+    platforms: plats,
   }
-  if recipe.push || opts.force_push {
-    if !push_oci_tags(arena, cli, recipe, primary_tag, &res.error) {
+  if (recipe.push || opts.force_push) && !already_pushed {
+    if !push_oci_tags(arena, cli, recipe, tags, is_multi_arch && !is_docker, &res.error) {
       res.ok = false
       return res
     }
@@ -391,21 +539,25 @@ pub fn build_oci_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *con
   return finalize_build(arena, recipe, opts, res)
 }
 
-fn push_oci_tags(arena: *mem.Arena, cli: str, recipe: *const RecipeSpec, primary_tag: str, err_out: *str) bool {
-  tags_to_push := array.make<str>(arena)
-  if recipe.tags.len == 0 {
-    array.push(&tags_to_push, primary_tag)
-  } else {
-    for t in recipe.tags { array.push(&tags_to_push, t) }
-  }
-  for t in tags_to_push.items {
+fn push_oci_tags(arena: *mem.Arena, cli: str, recipe: *const RecipeSpec, tags: []const str, is_manifest: bool, err_out: *str) bool {
+  for t in tags {
     pargs := array.make<[]const u8>(arena)
     array.push(&pargs, cli)
-    array.push(&pargs, "push")
-    if !recipe.tls_verify && bytes.ends_with(cli, "podman") {
-      array.push(&pargs, "--tls-verify=false")
+    if is_manifest {
+      array.push(&pargs, "manifest")
+      array.push(&pargs, "push")
+      if !recipe.tls_verify && bytes.ends_with(cli, "podman") {
+        array.push(&pargs, "--tls-verify=false")
+      }
+      array.push(&pargs, tags[0])
+      array.push(&pargs, strings.format(arena, "docker://{}", t))
+    } else {
+      array.push(&pargs, "push")
+      if !recipe.tls_verify && bytes.ends_with(cli, "podman") {
+        array.push(&pargs, "--tls-verify=false")
+      }
+      array.push(&pargs, t)
     }
-    array.push(&pargs, t)
     pcap := process.capture(
       arena,
       cli,
@@ -437,6 +589,17 @@ pub fn finalize_build(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const
     res.emitted_dcf_path = emit_path
   }
   res.sbom_path = write_sbom(arena, recipe, &res)
+  if recipe.sign || opts.force_sign || opts.sign_key.len > 0 {
+    kpath := opts.sign_key
+    if kpath.len == 0 { kpath = recipe.signing_key }
+    sig_p := sign_build_result(arena, recipe.name, &res, kpath) catch ""
+    if sig_p.len == 0 {
+      res.ok = false
+      res.error = "Ed25519 signing failed"
+      return res
+    }
+    res.signature_path = sig_p
+  }
   record_build_history(arena, recipe, &res)
   return res
 }

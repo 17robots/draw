@@ -11,6 +11,7 @@ schemas:
     {{dcf}} schema schemas/stage.schema.dcf
     {{dcf}} schema schemas/provisioner.schema.dcf
     {{dcf}} schema schemas/recipe.schema.dcf
+    {{dcf}} schema schemas/bake.schema.dcf
     {{dcf}} check examples/oci_app.dcf
     {{dcf}} check examples/aws_worker_ami.dcf
     {{dcf}} check examples/gcp_worker_image.dcf

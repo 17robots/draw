@@ -2,6 +2,7 @@
 
 use "core/bytes"
 use "heap/mem"
+use "heap/strings"
 use "std/fs"
 use "std/testing"
 
@@ -170,4 +171,143 @@ fn test_concise_shorthands_and_keyed_stages() {
   s3 := parse_recipe_source(arena, vm_src, "vm.dcf")
   testing.expect(s3.ok, s3.error)
   testing.expect(s3.recipe.provisioners.len == 2 && bytes.equal(s3.recipe.provisioners[0].kind, "shell") && s3.recipe.provisioners[0].inline.len == 1, "vm string provisioner shorthand")
+}
+
+fn has_arg_pair(args: [][]const u8, flag: str, val: str) bool {
+  for i in 0..args.len {
+    if bytes.equal(args[i], flag) && i + 1 < args.len && bytes.equal(args[i + 1], val) { return true }
+  }
+  return false
+}
+
+fn has_arg(args: [][]const u8, flag: str) bool {
+  for a in args {
+    if bytes.equal(a, flag) { return true }
+  }
+  return false
+}
+
+fn test_multi_arch_platforms_and_remote_cache_args() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  src := "name = multiarch\ntag = \"ghcr.io/org/app:v1\"\nfrom = \"docker.io/library/alpine:3.20\"\nplatforms = [\"linux/amd64\", \"linux/arm64\"]\ncache_from = \"type=registry,ref=ghcr.io/org/app:buildcache\"\ncache_to = \"type=registry,ref=ghcr.io/org/app:buildcache,mode=max\"\npush = true\n"
+  loaded := parse_recipe_source(arena, src, "multiarch.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  testing.expect(loaded.recipe.platforms.len == 2, "2 platforms decoded")
+  testing.expect(loaded.recipe.cache_from.len == 1 && loaded.recipe.cache_to.len == 1, "remote cache decoded")
+
+  opts := BuildOptions{}
+  // Docker Buildx multi-arch args
+  dargs := build_oci_command_args(arena, "/usr/bin/docker", ".draw/multiarch.Containerfile", &loaded.recipe, &opts, "", "")
+  testing.expect(has_arg(dargs, "buildx"), "docker uses buildx for multi-arch + cache")
+  testing.expect(has_arg_pair(dargs, "--platform", "linux/amd64,linux/arm64"), "docker buildx CSV platforms")
+  testing.expect(has_arg_pair(dargs, "--cache-from", "type=registry,ref=ghcr.io/org/app:buildcache"), "cache-from forwarded")
+  testing.expect(has_arg_pair(dargs, "--cache-to", "type=registry,ref=ghcr.io/org/app:buildcache,mode=max"), "cache-to forwarded")
+  testing.expect(has_arg(dargs, "--push"), "docker buildx --push flag")
+
+  // Podman per-arch manifest args
+  pargs := build_oci_command_args(arena, "/usr/bin/podman", ".draw/multiarch.Containerfile", &loaded.recipe, &opts, "linux/arm64", "ghcr.io/org/app:v1")
+  testing.expect(has_arg_pair(pargs, "--platform", "linux/arm64"), "podman single platform override")
+  testing.expect(has_arg_pair(pargs, "--manifest", "ghcr.io/org/app:v1"), "podman --manifest target")
+}
+
+fn test_spdx_sbom_and_ed25519_sign_verify_tamper() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  key_path := "/tmp/draw-unit-sign.key"
+  pub_path := "/tmp/draw-unit-sign.key.pub"
+  _ = fs.remove(key_path) catch {}
+  _ = fs.remove(pub_path) catch {}
+  defer {
+    _ = fs.remove(key_path) catch {}
+    _ = fs.remove(pub_path) catch {}
+    _ = fs.remove(".draw/signed-unit.sbom.json") catch {}
+    _ = fs.remove(".draw/signed-unit.sig.json") catch {}
+  }
+
+  src := "name = signed-unit\ntag = \"localhost/signed-unit:v1\"\nfrom = \"docker.io/library/alpine:3.20\"\nsign = true\nsigning_key = \"/tmp/draw-unit-sign.key\"\n"
+  loaded := parse_recipe_source(arena, src, "signed.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  opts := BuildOptions{ dry_run: true }
+  res := build_oci_recipe(arena, &loaded.recipe, &opts)
+  testing.expect(res.ok, res.error)
+  testing.expect(res.sbom_path.len > 0 && fs.exists(res.sbom_path), "SPDX SBOM written")
+  testing.expect(res.signature_path.len > 0 && fs.exists(res.signature_path), "Ed25519 signature written")
+
+  empty_b: []u8
+  sbom_txt := fs.read_all(arena, res.sbom_path, 256 * 1024) catch empty_b
+  testing.expect(has_substr(sbom_txt, "\"spdxVersion\":\"SPDX-2.3\""), "standard SPDX-2.3 version")
+  testing.expect(has_substr(sbom_txt, "\"SPDXRef-DOCUMENT\""), "SPDX document ID")
+  testing.expect(has_substr(sbom_txt, "\"SPDXRef-Artifact\""), "SPDX artifact package")
+
+  // Verify valid signature + SBOM hash
+  vr := verify_signature_file(arena, res.signature_path, pub_path)
+  testing.expect(vr.ok && vr.sbom_verified, vr.error)
+
+  // Verify wrong key is cryptographically rejected
+  empty_kp := SigningKeypair{}
+  other_kp := generate_ed25519_keypair(arena) catch empty_kp
+  bad_key_vr := verify_signature_file(arena, res.signature_path, other_kp.public_b64)
+  testing.expect(!bad_key_vr.ok, "wrong Ed25519 public key must fail verification")
+
+  // Tamper 1 byte in SBOM -> must be detected!
+  _ = fs.write_all(res.sbom_path, strings.format(arena, "{} ", sbom_txt)) catch {}
+  tamper_vr := verify_signature_file(arena, res.signature_path, pub_path)
+  testing.expect(!tamper_vr.ok, "tampered SBOM must fail digest verification")
+}
+
+fn test_bake_parallel_waves_and_cycle_detection() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  bake_src := "name = monorepo\nplatforms = [\"linux/amd64\"]\nargs { ENV = prod }\ntargets {\n  base {\n    recipe = \"./base.dcf\"\n  }\n  api {\n    recipe = \"./api.dcf\"\n    depends_on = base\n  }\n  worker {\n    recipe = \"./worker.dcf\"\n    depends_on = [base]\n  }\n}\n"
+  loaded := parse_bake_source(arena, bake_src, "bake.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  plan := plan_bake_waves(arena, &loaded.bake, [])
+  testing.expect(plan.ok, plan.error)
+  testing.expect(plan.waves.len == 2, "2 topological waves (base, then api+worker in parallel)")
+  testing.expect(plan.waves[0].target_indices.len == 1, "wave 0 has base")
+  testing.expect(plan.waves[1].target_indices.len == 2, "wave 1 runs api & worker in parallel")
+
+  // Filtered target pulls in transitive dependency `base`
+  sel: [1]str = ["api"]
+  fplan := plan_bake_waves(arena, &loaded.bake, sel[..])
+  testing.expect(fplan.ok && fplan.waves.len == 2 && fplan.waves[1].target_indices.len == 1, "filtered target pulls dependency")
+
+  // Cycle detection
+  cyc_src := "name = cyc\ntargets {\n  a { recipe = \"./a.dcf\", depends_on = b }\n  b { recipe = \"./b.dcf\", depends_on = a }\n}\n"
+  cloaded := parse_bake_source(arena, cyc_src, "cyc.dcf")
+  testing.expect(cloaded.ok, cloaded.error)
+  cplan := plan_bake_waves(arena, &cloaded.bake, [])
+  testing.expect(!cplan.ok, "cyclic depends_on rejected")
+}
+
+fn test_vm_cloud_init_user_data_and_qemu_seed() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  defer {
+    _ = fs.remove(".draw/qemu-unit-provision.sh") catch {}
+    _ = fs.remove(".draw/qemu-unit.sbom.json") catch {}
+    _ = fs.remove(".draw/qemu-unit-seed/user-data") catch {}
+    _ = fs.remove(".draw/qemu-unit-seed/meta-data") catch {}
+    _ = fs.remove(".draw/qemu-unit-seed.iso") catch {}
+    _ = fs.remove_directory(".draw/qemu-unit-seed") catch {}
+  }
+
+  src := "name = qemu-unit\ntarget = qemu\nvm { base_image = \"/nonexistent/base.qcow2\", output_path = \"/tmp/draw-qemu-unit.qcow2\" }\nprovisioners = [\"echo baked\"]\n"
+  defer {
+    _ = fs.remove("/tmp/draw-qemu-unit.qcow2") catch {}
+  }
+  loaded := parse_recipe_source(arena, src, "qemu.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  opts := BuildOptions{}
+  res := build_vm_recipe(arena, &loaded.recipe, &opts)
+  testing.expect(res.ok, res.error)
+  empty_b: []u8
+  ud := fs.read_all(arena, ".draw/qemu-unit-seed/user-data", 65536) catch empty_b
+  testing.expect(has_substr(ud, "#cloud-config"), "NoCloud cloud-config header")
+  testing.expect(has_substr(ud, "poweroff"), "cloud-init auto-poweroff after baking")
 }
