@@ -14,10 +14,20 @@ from urllib.parse import urlparse, parse_qs
 
 BLOBS = {}
 MANIFESTS = {}
+PORT = int(sys.argv[1])
+BEARER_TOKEN = "draw-test-bearer-tok-123"
 
 class Reg(BaseHTTPRequestHandler):
     def log_message(self, *args): pass
+    def check_auth(self):
+        if self.headers.get("Authorization") == f"Bearer {BEARER_TOKEN}":
+            return True
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", f'Bearer realm="http://127.0.0.1:{PORT}/token",service="draw-reg"')
+        self.end_headers()
+        return False
     def do_PUT(self):
+        if not self.check_auth(): return
         u = urlparse(self.path)
         n = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(n)
@@ -38,6 +48,15 @@ class Reg(BaseHTTPRequestHandler):
 
     def do_GET(self):
         u = urlparse(self.path)
+        if u.path == "/token":
+            body = f'{{"token":"{BEARER_TOKEN}"}}'.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if not self.check_auth(): return
         if "/manifests/" in u.path:
             data = MANIFESTS.get(u.path)
             if data is None:

@@ -329,4 +329,11 @@ fn test_verify_checks_and_oci_ref_parsing() {
 
   p2 := parse_oci_ref(arena, "ghcr.io/17robots/app@sha256:abcdef1234", true)
   testing.expect(p2.ok && bytes.equal(p2.scheme, "https") && bytes.equal(p2.sig_tag, "sha256-abcdef1234.sig"), "parse digest OCI ref")
+
+  // Container-to-VM baking (`vm.from_oci`) renders podman pull + systemd unit
+  vm_src := "name = vm-oci\ntarget = qemu\nvm { base_image = \"/tmp/base.qcow2\", from_oci = \"ghcr.io/17robots/app:v1\" }\n"
+  vm_loaded := parse_recipe_source(arena, vm_src, "vm_oci.dcf")
+  testing.expect(vm_loaded.ok && bytes.equal(vm_loaded.recipe.vm.from_oci, "ghcr.io/17robots/app:v1"), vm_loaded.error)
+  vscript := render_vm_provision_script(arena, &vm_loaded.recipe)
+  testing.expect(has_substr(vscript, "podman pull 'ghcr.io/17robots/app:v1'") && has_substr(vscript, "draw-app.service"), "from_oci bakes podman pull + systemd service")
 }

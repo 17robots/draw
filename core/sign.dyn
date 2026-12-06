@@ -99,9 +99,10 @@ pub fn sign_build_result(arena: *mem.Arena, recipe_name: str, res: *const BuildR
   digest := res.image_digest
   if digest.len == 0 { digest = res.artifact_id }
 
+  ts := now_unix_secs()
   payload := strings.format(
     arena,
-    "{{\"type\":\"https://draw.17robots.com/attestation/v1\",\"name\":{},\"target\":{},\"primary_tag\":{},\"digest\":{},\"artifact_id\":{},\"recipe_hash\":{},\"context_hash\":{},\"sbom_path\":{},\"sbom_sha256\":{},\"signed_at\":{}}}",
+    "{{\"_type\":\"https://in-toto.io/Statement/v1\",\"predicateType\":\"https://slsa.dev/provenance/v1\",\"type\":\"https://draw.17robots.com/attestation/v1\",\"name\":{},\"target\":{},\"primary_tag\":{},\"digest\":{},\"artifact_id\":{},\"recipe_hash\":{},\"context_hash\":{},\"sbom_path\":{},\"sbom_sha256\":{},\"signed_at\":{},\"predicate\":{{\"buildDefinition\":{{\"buildType\":\"https://draw.17robots.com/recipe/v1\",\"externalParameters\":{{\"recipe\":{},\"target\":{},\"recipe_hash\":{},\"context_hash\":{}}}}},\"runDetails\":{{\"builder\":{{\"id\":\"https://17robots.com/draw\"}},\"metadata\":{{\"finishedOn\":{}}}}}}}}}",
     json.write_string(arena, recipe_name),
     json.write_string(arena, res.target),
     json.write_string(arena, res.primary_tag),
@@ -111,7 +112,12 @@ pub fn sign_build_result(arena: *mem.Arena, recipe_name: str, res: *const BuildR
     json.write_string(arena, res.context_hash),
     json.write_string(arena, res.sbom_path),
     json.write_string(arena, sbom_sha),
-    now_unix_secs(),
+    ts,
+    json.write_string(arena, recipe_name),
+    json.write_string(arena, res.target),
+    json.write_string(arena, res.recipe_hash),
+    json.write_string(arena, res.context_hash),
+    ts,
   )
 
   sig_raw: [64]u8
@@ -289,7 +295,136 @@ pub fn parse_oci_ref(arena: *mem.Arena, raw: str, tls_verify: bool) OciRefParts 
   }
 }
 
-fn oci_reg_curl(arena: *mem.Arena, method: str, url: str, content_type: str, body: []const u8, tls_verify: bool, accept: str) process.Captured!io.IoErr {
+fn extract_auth_param(hdr: []const u8, key: []const u8) []const u8 {
+  // Scan for `key="..."` in WWW-Authenticate header
+  i: usize = 0
+  for i + key.len + 2 < hdr.len {
+    if bytes.starts_with(hdr[i..], key) && hdr[i + key.len] == '=' && hdr[i + key.len + 1] == '"' {
+      start := i + key.len + 2
+      end := start
+      for end < hdr.len && hdr[end] != '"' { end += 1 }
+      if end < hdr.len { return hdr[start..end] }
+    }
+    i += 1
+  }
+  return ""
+}
+
+fn load_docker_basic_auth(arena: *mem.Arena, registry: str) str {
+  // 1. Explicit env vars: REGISTRY_USER + REGISTRY_PASSWORD
+  empty_e: []u8
+  u := process.environment(arena, "REGISTRY_USER") catch empty_e
+  p := process.environment(arena, "REGISTRY_PASSWORD") catch empty_e
+  if u.len > 0 && p.len > 0 { return base64.encode(arena, strings.format(arena, "{}:{}", u, p)) }
+  // 2. Standard Podman/Docker auth files
+  paths := array.make<str>(arena)
+  xdg_rt := process.environment(arena, "XDG_RUNTIME_DIR") catch empty_e
+  if xdg_rt.len > 0 { array.push(&paths, strings.format(arena, "{}/containers/auth.json", xdg_rt)) }
+  home := process.environment(arena, "HOME") catch empty_e
+  if home.len > 0 {
+    array.push(&paths, strings.format(arena, "{}/.docker/config.json", home))
+    array.push(&paths, strings.format(arena, "{}/.config/containers/auth.json", home))
+  }
+  for fp in paths.items {
+    if !fs.exists(fp) { continue }
+    raw := fs.read_all(arena, fp, 1 * mem.MiB) catch { continue }
+    parsed := json.parse(arena, raw) catch { continue }
+    auths := json.object_get(parsed, "auths")
+    if !json.is_object(auths) { continue }
+    entry := json.object_get(auths, registry)
+    if !json.is_object(entry) {
+      entry = json.object_get(auths, strings.format(arena, "https://{}", registry))
+    }
+    if json.is_object(entry) {
+      b64 := json.get<str>(entry, "auth") catch ""
+      if b64.len > 0 { return b64 }
+    }
+  }
+  return ""
+}
+
+// Resolves OCI Registry authorization header (`Bearer <token>` via WWW-Authenticate exchange, or `Basic <b64>`).
+pub fn oci_resolve_registry_auth(arena: *mem.Arena, parts: *const OciRefParts, actions: str, tls_verify: bool) str {
+  empty_e: []u8
+  env_tok := process.environment(arena, "REGISTRY_TOKEN") catch empty_e
+  if env_tok.len > 0 { return strings.format(arena, "Bearer {}", env_tok) }
+
+  basic_b64 := load_docker_basic_auth(arena, parts.registry)
+  curl_bin := process.find_executable(arena, "curl") catch empty_e
+  if curl_bin.len == 0 {
+    if basic_b64.len > 0 { return strings.format(arena, "Basic {}", basic_b64) }
+    return ""
+  }
+
+  // Probe `/v2/` headers to detect `WWW-Authenticate: Bearer realm="...",service="..."`
+  ping_url := strings.format(arena, "{}://{}/v2/", parts.scheme, parts.registry)
+  pargs := array.make<[]const u8>(arena)
+  array.push(&pargs, curl_bin)
+  array.push(&pargs, "-sS")
+  array.push(&pargs, "-D")
+  array.push(&pargs, "-")
+  array.push(&pargs, "-o")
+  array.push(&pargs, "/dev/null")
+  if !tls_verify { array.push(&pargs, "-k") }
+  array.push(&pargs, "--max-time")
+  array.push(&pargs, "15")
+  array.push(&pargs, ping_url)
+  pcap := process.capture(
+    arena,
+    curl_bin,
+    pargs.items,
+    process.Options{ environment: inherit_env(arena), group: true },
+    process.CaptureOptions{ timeout: 20 * time.Second, output_limit: 64 * 1024, error_limit: 16 * 1024 },
+  ) catch {
+    if basic_b64.len > 0 { return strings.format(arena, "Basic {}", basic_b64) }
+    return ""
+  }
+  hdrs := pcap.output
+  realm := extract_auth_param(hdrs, "realm")
+  if realm.len == 0 {
+    if basic_b64.len > 0 { return strings.format(arena, "Basic {}", basic_b64) }
+    return ""
+  }
+  svc := extract_auth_param(hdrs, "service")
+  scope := strings.format(arena, "repository:{}:{}", parts.repo, actions)
+  tok_url := strings.format(arena, "{}?scope={}", realm, scope)
+  if svc.len > 0 {
+    tok_url = strings.format(arena, "{}?service={}&scope={}", realm, svc, scope)
+  }
+  targs := array.make<[]const u8>(arena)
+  array.push(&targs, curl_bin)
+  array.push(&targs, "-sSf")
+  if !tls_verify { array.push(&targs, "-k") }
+  array.push(&targs, "--max-time")
+  array.push(&targs, "15")
+  if basic_b64.len > 0 {
+    array.push(&targs, "-H")
+    array.push(&targs, strings.format(arena, "Authorization: Basic {}", basic_b64))
+  }
+  array.push(&targs, tok_url)
+  tcap := process.capture(
+    arena,
+    curl_bin,
+    targs.items,
+    process.Options{ environment: inherit_env(arena), group: true },
+    process.CaptureOptions{ timeout: 20 * time.Second, output_limit: 256 * 1024, error_limit: 16 * 1024 },
+  ) catch {
+    if basic_b64.len > 0 { return strings.format(arena, "Basic {}", basic_b64) }
+    return ""
+  }
+  if tcap.exit.finished && tcap.exit.code == 0 {
+    tp := json.parse(arena, tcap.output) catch nil
+    if tp != nil {
+      tok := json.get<str>(tp, "token") catch ""
+      if tok.len == 0 { tok = json.get<str>(tp, "access_token") catch "" }
+      if tok.len > 0 { return strings.format(arena, "Bearer {}", tok) }
+    }
+  }
+  if basic_b64.len > 0 { return strings.format(arena, "Basic {}", basic_b64) }
+  return ""
+}
+
+fn oci_reg_curl(arena: *mem.Arena, method: str, url: str, content_type: str, body: []const u8, tls_verify: bool, accept: str, auth_hdr: str) process.Captured!io.IoErr {
   empty_e: []u8
   curl_bin := process.find_executable(arena, "curl") catch empty_e
   if curl_bin.len == 0 { fail .NotFound }
@@ -302,6 +437,10 @@ fn oci_reg_curl(arena: *mem.Arena, method: str, url: str, content_type: str, bod
   array.push(&args, method)
   array.push(&args, "--max-time")
   array.push(&args, "30")
+  if auth_hdr.len > 0 {
+    array.push(&args, "-H")
+    array.push(&args, strings.format(arena, "Authorization: {}", auth_hdr))
+  }
   if content_type.len > 0 {
     array.push(&args, "-H")
     array.push(&args, strings.format(arena, "Content-Type: {}", content_type))
@@ -332,6 +471,7 @@ pub fn push_oci_attestation(arena: *mem.Arena, image_ref: str, sig_path: str, tl
   sig_bytes := fs.read_all(arena, sig_path, 4 * mem.MiB) catch { return false }
   if sig_bytes.len == 0 { return false }
 
+  auth_hdr := oci_resolve_registry_auth(arena, &parts, "pull,push", tls_verify)
   sig_sha := sha256_hex(arena, sig_bytes)
   empty_cfg := "{}"
   cfg_sha := sha256_hex(arena, empty_cfg)
@@ -339,9 +479,9 @@ pub fn push_oci_attestation(arena: *mem.Arena, image_ref: str, sig_path: str, tl
   base := strings.format(arena, "{}://{}/v2/{}", parts.scheme, parts.registry, parts.repo)
   // 1. Upload empty OCI config blob and signature attestation blob (monolithic PUT with digest)
   cfg_url := strings.format(arena, "{}/blobs/uploads/?digest=sha256:{}", base, cfg_sha)
-  _ = oci_reg_curl(arena, "PUT", cfg_url, "application/octet-stream", empty_cfg, tls_verify, "") catch { return false }
+  _ = oci_reg_curl(arena, "PUT", cfg_url, "application/octet-stream", empty_cfg, tls_verify, "", auth_hdr) catch { return false }
   blob_url := strings.format(arena, "{}/blobs/uploads/?digest=sha256:{}", base, sig_sha)
-  _ = oci_reg_curl(arena, "PUT", blob_url, "application/octet-stream", sig_bytes, tls_verify, "") catch { return false }
+  _ = oci_reg_curl(arena, "PUT", blob_url, "application/octet-stream", sig_bytes, tls_verify, "", auth_hdr) catch { return false }
 
   // 2. Upload OCI 1.1 image manifest pointing to the Ed25519 attestation layer
   manifest := strings.format(
@@ -353,7 +493,7 @@ pub fn push_oci_attestation(arena: *mem.Arena, image_ref: str, sig_path: str, tl
     sig_bytes.len,
   )
   man_url := strings.format(arena, "{}/manifests/{}", base, parts.sig_tag)
-  _ = oci_reg_curl(arena, "PUT", man_url, "application/vnd.oci.image.manifest.v1+json", manifest, tls_verify, "") catch { return false }
+  _ = oci_reg_curl(arena, "PUT", man_url, "application/vnd.oci.image.manifest.v1+json", manifest, tls_verify, "", auth_hdr) catch { return false }
   return true
 }
 
@@ -364,9 +504,10 @@ pub fn verify_oci_attestation(arena: *mem.Arena, image_ref: str, pub_key_arg: st
   if !parts.ok {
     return VerifyResult{ ok: false, error: strings.format(arena, "invalid OCI image reference '{}'", image_ref) }
   }
+  auth_hdr := oci_resolve_registry_auth(arena, &parts, "pull", tls_verify)
   base := strings.format(arena, "{}://{}/v2/{}", parts.scheme, parts.registry, parts.repo)
   man_url := strings.format(arena, "{}/manifests/{}", base, parts.sig_tag)
-  mcap := oci_reg_curl(arena, "GET", man_url, "", "", tls_verify, "application/vnd.oci.image.manifest.v1+json") catch {
+  mcap := oci_reg_curl(arena, "GET", man_url, "", "", tls_verify, "application/vnd.oci.image.manifest.v1+json", auth_hdr) catch {
     return VerifyResult{ ok: false, error: strings.format(arena, "no attestation manifest found at {}", man_url) }
   }
   mparsed := json.parse(arena, mcap.output) catch {
@@ -381,7 +522,7 @@ pub fn verify_oci_attestation(arena: *mem.Arena, image_ref: str, pub_key_arg: st
     return VerifyResult{ ok: false, error: "remote OCI attestation layer missing digest" }
   }
   blob_url := strings.format(arena, "{}/blobs/{}", base, layer_digest)
-  bcap := oci_reg_curl(arena, "GET", blob_url, "", "", tls_verify, "") catch {
+  bcap := oci_reg_curl(arena, "GET", blob_url, "", "", tls_verify, "", auth_hdr) catch {
     return VerifyResult{ ok: false, error: strings.format(arena, "failed to fetch attestation blob {}", layer_digest) }
   }
   _ = fs.make_directory_all(".draw") catch {}

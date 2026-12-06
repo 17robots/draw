@@ -77,6 +77,7 @@ pub struct VmConfigSpec {
   output_path: str,
   boot: bool,
   wait_secs: u32,
+  from_oci: str,
 }
 
 pub struct VerifyCheckSpec {
@@ -595,6 +596,7 @@ fn decode_recipe(arena: *mem.Arena, root: *const dcf.Value) LoadRecipeResult {
       output_path: val_str(dcf.get(vm_node, "output_path"), ""),
       boot: val_bool(dcf.get(vm_node, "boot"), false),
       wait_secs: val_u32(dcf.get(vm_node, "wait_secs"), 300),
+      from_oci: val_str(dcf.get(vm_node, "from_oci"), ""),
     }
   }
 
