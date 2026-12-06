@@ -1,0 +1,11 @@
+// Mutation fuzz targets for `draw` OCI & DSSE supply-chain parsers (`dyn fuzz core`).
+
+use "heap/mem"
+
+fn fuzz_oci_ref_and_dsse_pae(data: []const u8) {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  _ = parse_oci_ref(arena, data, true)
+  _ = dsse_pae(arena, DsseInTotoType, data)
+  _ = normalize_subject_sha256(arena, data, data)
+}

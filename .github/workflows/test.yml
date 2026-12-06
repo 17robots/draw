@@ -41,10 +41,12 @@ jobs:
           dcf check examples/aws_worker_ami.dcf
           dcf check examples/gcp_worker_image.dcf
 
-      - name: Check, test, and build release binary
+      - name: Check, test, sanitize, fuzz, and build release binary
         run: |
-          dyn check .
-          dyn test core
+          dyn vet .
+          dyn test core --check-lifetimes --check-overflow
+          dyn test core --race
+          dyn fuzz core --iterations 2000 --check-lifetimes
           mkdir -p build
           dyn build . --release --output build/draw
 
