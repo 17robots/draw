@@ -449,9 +449,20 @@ fn oci_reg_curl(arena: *mem.Arena, method: str, url: str, content_type: str, bod
     array.push(&args, "-H")
     array.push(&args, strings.format(arena, "Accept: {}", accept))
   }
-  if body.len > 0 {
+  tmp_body: str = ""
+  if body.len > 4096 {
+    tmp_body = strings.format(arena, "/tmp/draw-oci-body-{}-{}.tmp", process.process_id(), time.realtime_now())
+    try fs.write_all(tmp_body, body)
+    array.push(&args, "--data-binary")
+    array.push(&args, strings.format(arena, "@{}", tmp_body))
+  } else if body.len > 0 {
     array.push(&args, "--data-raw")
     array.push(&args, body)
+  }
+  defer {
+    if tmp_body.len > 0 {
+      _ = fs.remove(tmp_body) catch {}
+    }
   }
   array.push(&args, url)
   return try process.capture(
@@ -459,7 +470,7 @@ fn oci_reg_curl(arena: *mem.Arena, method: str, url: str, content_type: str, bod
     curl_bin,
     args.items,
     process.Options{ environment: inherit_env(arena), group: true },
-    process.CaptureOptions{ timeout: 35 * time.Second, output_limit: 4 * mem.MiB, error_limit: 64 * 1024 },
+    process.CaptureOptions{ timeout: 35 * time.Second, output_limit: 16 * mem.MiB, error_limit: 64 * 1024 },
   )
 }
 

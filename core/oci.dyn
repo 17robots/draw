@@ -591,6 +591,18 @@ pub fn run_verify_checks(arena: *mem.Arena, cli: str, image_tag: str, checks: []
   return true
 }
 
+fn sh_escape_sq(arena: *mem.Arena, s: str) str {
+  b := strings.Builder{}
+  for i in 0..s.len {
+    if s[i] == '\'' {
+      strings.append(arena, &b, "'\\''")
+    } else {
+      strings.append(arena, &b, s[i..i + 1])
+    }
+  }
+  return strings.bytes(&b)
+}
+
 // Offloads an OCI build to a remote host over SSH (`--builder ssh://[user@]host[:port]`) for native-arch builds.
 fn build_oci_remote_ssh(
   arena: *mem.Arena,
@@ -627,26 +639,31 @@ fn build_oci_remote_ssh(
   port_arg: str = ""
   if ssh_port.len > 0 { port_arg = strings.format(arena, " -p {}", ssh_port) }
   // Stream build context + generated Containerfile to remote host, build natively, and clean up.
+  q_ctx := sh_escape_sq(arena, recipe.context)
+  q_host := sh_escape_sq(arena, host_spec)
+  q_rdir := sh_escape_sq(arena, rdir)
+  q_cf := sh_escape_sq(arena, cf_path)
+  q_tag := sh_escape_sq(arena, primary_tag)
   shell_cmd := strings.format(
     arena,
     "tar -cf - -C '{}' . | ssh{} -o BatchMode=yes '{}' \"mkdir -p '{}' && tar -xf - -C '{}'\" && ssh{} -o BatchMode=yes '{}' \"cat > '{}/Containerfile'\" < '{}' && ssh{} -o BatchMode=yes '{}' \"B=\\$(command -v podman || command -v docker); \\$B build{} -f '{}/Containerfile' -t '{}' '{}'{}; rc=\\$?; rm -rf '{}'; exit \\$rc\"",
-    recipe.context,
+    q_ctx,
     port_arg,
-    host_spec,
-    rdir,
-    rdir,
+    q_host,
+    q_rdir,
+    q_rdir,
     port_arg,
-    host_spec,
-    rdir,
-    cf_path,
+    q_host,
+    q_rdir,
+    q_cf,
     port_arg,
-    host_spec,
+    q_host,
     plat_flag,
-    rdir,
-    primary_tag,
-    rdir,
+    q_rdir,
+    q_tag,
+    q_rdir,
     push_cmd,
-    rdir,
+    q_rdir,
   )
   sh_args: [3][]const u8 = ["/bin/sh", "-c", shell_cmd]
   cap := process.capture(

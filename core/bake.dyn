@@ -321,6 +321,7 @@ pub fn run_bake(arena: *mem.Arena, bake: *const BakeSpec, selected: []const str,
       if threads[i] != nil {
         _ = posix.join(threads[i]) catch {}
       }
+      mem.arena_transfer(ctxs[i].res_arena)
       r := ctxs[i].out
       copied := BuildResult{
         ok: r.ok,

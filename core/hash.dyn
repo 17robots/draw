@@ -141,6 +141,24 @@ pub fn load_ignore_patterns(arena: *mem.Arena, context_dir: str, extra: []const 
   return list.items
 }
 
+fn sha256_file_short_hex(arena: *mem.Arena, path: str) str {
+  f := fs.open(path) catch { return "" }
+  defer fs.close(&f)
+  st: sha256.State
+  sha256.init(&st)
+  buf: [65536]u8
+  for {
+    n := fs.read(&f, buf[..]) catch { break }
+    if n == 0 { break }
+    sha256.update(&st, buf[..n])
+  }
+  digest: [32]u8
+  _ = sha256.finish(&st, digest[..])
+  full := hex_encode(arena, digest[..])
+  if full.len > 16 { return full[..16] }
+  return full
+}
+
 fn walk_context(arena: *mem.Arena, dir_path: str, prefix: str, exclude_rel: []const u8, ignores: []const str, b: *strings.Builder, depth: usize) {
   if depth > 12 { return }
   entries := fs.list(arena, dir_path) catch { return }
@@ -167,10 +185,11 @@ fn walk_context(arena: *mem.Arena, dir_path: str, prefix: str, exclude_rel: []co
     if fs.is_directory(meta) {
       walk_context(arena, full, rel, exclude_rel, ignores, b, depth + 1)
     } else if fs.is_file(meta) {
-      data := fs.read_all(arena, full, 8 * mem.MiB) catch { continue }
+      h := sha256_file_short_hex(arena, full)
+      if h.len == 0 { continue }
       strings.append(arena, b, rel)
       strings.append(arena, b, ":")
-      strings.append(arena, b, sha256_short_hex(arena, data))
+      strings.append(arena, b, h)
       strings.append(arena, b, "\n")
     }
   }
