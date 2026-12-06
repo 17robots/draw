@@ -13,7 +13,7 @@ use core "../core"
 use dcf "../deps/dcf"
 use schemas "../schemas"
 
-pub const Version: str = "0.3.0"
+pub const Version: str = "0.3.1"
 
 pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if args.len < 2 {
@@ -455,6 +455,9 @@ fn cmd_inspect(arena: *mem.Arena, args: [][]const u8) i32 {
   console.println("Primary Tag:  {}", primary_tag)
   console.println("Recipe Hash:  {}", r.recipe_hash)
   console.println("Context Hash: {}", ctx_h)
+  if r.output_dcf.len > 0 {
+    console.println("Output DCF:   {}", r.output_dcf)
+  }
   if bytes.equal(r.target, "oci") {
     cli := core.detect_oci_builder(arena)
     if cli.len > 0 {
