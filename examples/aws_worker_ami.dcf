@@ -1,0 +1,27 @@
+//@schema ../schemas/recipe.schema.dcf
+// Golden AWS EC2 worker AMI recipe (replaces HashiCorp Packer HCL).
+
+name = desk-worker-aws
+target = aws_ami
+tags = ["desk-worker"]
+output_dcf = "./.draw/aws_worker_ami.dcf"
+
+vm {
+  base_image = "ami-0c55b159cbfafe1f0"
+  region = us-east-1
+  instance_type = t3.small
+  disk_size = 20GB
+}
+
+provisioners = [
+  { kind = podman, name = install-podman }
+  { kind = desk_agent, name = install-desk-agent, version = "0.1.0" }
+  {
+    kind = shell
+    name = kernel-tuning
+    inline = [
+      "sysctl -w net.ipv4.ip_forward=1"
+      "echo 'net.ipv4.ip_forward=1' > /etc/sysctl.d/99-desk.conf"
+    ]
+  }
+]

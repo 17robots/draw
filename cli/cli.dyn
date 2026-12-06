@@ -1,0 +1,409 @@
+// Draw CLI: DCF-native container & golden VM image baker (Dockerfile + Packer replacement).
+
+use "core/bytes"
+use "core/parse"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/fs"
+use "std/process"
+use "std/time"
+use core "../core"
+use schemas "../schemas"
+
+pub const Version: str = "0.1.0"
+
+pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
+  if args.len < 2 {
+    print_usage()
+    return 0
+  }
+  cmd := args[1]
+  rest := args[2..]
+
+  if bytes.equal(cmd, "help") || bytes.equal(cmd, "-h") || bytes.equal(cmd, "--help") {
+    print_usage()
+    return 0
+  }
+  if bytes.equal(cmd, "version") || bytes.equal(cmd, "--version") {
+    console.println("draw {}", Version)
+    return 0
+  }
+  if bytes.equal(cmd, "init") { return cmd_init(arena, rest) }
+  if bytes.equal(cmd, "import") { return cmd_import(arena, rest) }
+  if bytes.equal(cmd, "schemas") { return cmd_schemas(arena, rest) }
+  if bytes.equal(cmd, "validate") { return cmd_validate(arena, rest) }
+  if bytes.equal(cmd, "render") { return cmd_render(arena, rest) }
+  if bytes.equal(cmd, "build") { return cmd_build(arena, rest) }
+  if bytes.equal(cmd, "watch") { return cmd_watch(arena, rest) }
+  if bytes.equal(cmd, "inspect") { return cmd_inspect(arena, rest) }
+  if bytes.equal(cmd, "history") { return cmd_history(arena, rest) }
+
+  console.eprintln("error: unknown command '{}'", cmd)
+  print_usage()
+  return 2
+}
+
+fn print_usage() {
+  console.println("draw {} — DCF-native container & golden VM image baker", Version)
+  console.println("")
+  console.println("Usage:")
+  console.println("  draw init     [image.dcf] [--target oci|aws_ami|gcp_image|qemu]  Scaffold a starter recipe")
+  console.println("  draw import   <Dockerfile> [-o image.dcf]                        Convert Dockerfile to image.dcf")
+  console.println("  draw schemas  [install]                                          Install DCF schemas for dcf lsp")
+  console.println("  draw validate <image.dcf>                                        Validate recipe & stage graph")
+  console.println("  draw render   <image.dcf>                                        Print compiled Containerfile / cloud-init")
+  console.println("  draw build    <image.dcf> [--arg k=v] [--push] [--no-cache] [--emit-dcf PATH] [--dry-run]")
+  console.println("  draw watch    <image.dcf> [--interval MS] [--push] [--emit-dcf PATH] [--once]")
+  console.println("  draw inspect  <image.dcf>                                        Show hashes & cache status")
+  console.println("  draw history                                                     Show past builds (.draw/history.log)")
+  console.println("  draw version                                                     Print version")
+}
+
+fn has_flag(args: [][]const u8, name: str) bool {
+  for a in args {
+    if bytes.equal(a, name) { return true }
+  }
+  return false
+}
+
+fn find_flag(args: [][]const u8, name: str, fallback: str) str {
+  i: usize = 0
+  for i < args.len {
+    if bytes.equal(args[i], name) && i + 1 < args.len { return args[i + 1] }
+    i += 1
+  }
+  return fallback
+}
+
+fn is_value_flag(arg: []const u8) bool {
+  return bytes.equal(arg, "--target") || bytes.equal(arg, "-o") || bytes.equal(arg, "--output") || bytes.equal(arg, "--arg") || bytes.equal(arg, "--emit-dcf") || bytes.equal(arg, "--name") || bytes.equal(arg, "--interval")
+}
+
+fn first_positional(args: [][]const u8) str {
+  i: usize = 0
+  for i < args.len {
+    if is_value_flag(args[i]) {
+      i += 2
+      continue
+    }
+    if bytes.starts_with(args[i], "--") || bytes.starts_with(args[i], "-") {
+      i += 1
+      continue
+    }
+    return args[i]
+  }
+  return ""
+}
+
+fn collect_cli_args(arena: *mem.Arena, args: [][]const u8) []core.KvPair {
+  list := array.make<core.KvPair>(arena)
+  i: usize = 0
+  for i < args.len {
+    if bytes.equal(args[i], "--arg") && i + 1 < args.len {
+      raw := args[i + 1]
+      eq := raw.len
+      for j in 0..raw.len {
+        if raw[j] == '=' {
+          eq = j
+          break
+        }
+      }
+      if eq > 0 && eq < raw.len {
+        array.push(&list, core.KvPair{ key: raw[..eq], value: raw[eq + 1..] })
+      }
+      i += 2
+      continue
+    }
+    i += 1
+  }
+  return list.items
+}
+
+fn install_draw_schemas(arena: *mem.Arena) str {
+  empty_h: []u8
+  home := process.environment(arena, "HOME") catch empty_h
+  dir := ".draw/schemas"
+  if home.len > 0 {
+    dir = strings.format(arena, "{}/.draw/schemas", home)
+  }
+  _ = fs.make_directory_all(dir) catch {}
+  _ = fs.write_all(strings.format(arena, "{}/stage.schema.dcf", dir), schemas.StageSchemaSrc) catch {}
+  _ = fs.write_all(strings.format(arena, "{}/provisioner.schema.dcf", dir), schemas.ProvisionerSchemaSrc) catch {}
+  _ = fs.write_all(strings.format(arena, "{}/recipe.schema.dcf", dir), schemas.RecipeSchemaSrc) catch {}
+  return strings.format(arena, "{}/recipe.schema.dcf", dir)
+}
+
+fn cmd_schemas(arena: *mem.Arena, _args: [][]const u8) i32 {
+  p := install_draw_schemas(arena)
+  console.println("installed DCF schemas for dcf lsp -> {}", p)
+  console.println("add at top of image.dcf: //@schema {}", p)
+  return 0
+}
+
+fn cmd_init(arena: *mem.Arena, args: [][]const u8) i32 {
+  out_path := first_positional(args)
+  if out_path.len == 0 { out_path = "image.dcf" }
+  if fs.exists(out_path) {
+    console.eprintln("error: '{}' already exists", out_path)
+    return 1
+  }
+  schema_path := install_draw_schemas(arena)
+  tgt := find_flag(args, "--target", "oci")
+  body: str = ""
+  if bytes.equal(tgt, "aws_ami") {
+    body = "// Golden AWS EC2 worker AMI recipe (Podman + desk agent pre-baked)\nname = desk-worker-ami\ntarget = aws_ami\ntags = [\"desk-worker\"]\noutput_dcf = \"./generated/ami.dcf\"\n\nvm {\n  base_image = \"ami-0c55b159cbfafe1f0\"\n  region = us-east-1\n  instance_type = t3.small\n  disk_size = 20GB\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent, version = \"0.1.0\" }\n  { kind = shell, name = tune, inline = [\"sysctl -w net.ipv4.ip_forward=1\"] }\n]\n"
+  } else if bytes.equal(tgt, "gcp_image") {
+    body = "// Golden GCP Compute worker image recipe (Podman + desk agent pre-baked)\nname = desk-worker-gcp\ntarget = gcp_image\ntags = [\"desk-worker\"]\noutput_dcf = \"./generated/gcp_image.dcf\"\n\nvm {\n  base_image = \"projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64\"\n  project = \"my-gcp-project\"\n  region = us-central1\n  zone = us-central1-a\n  instance_type = e2-small\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent, version = \"0.1.0\" }\n]\n"
+  } else if bytes.equal(tgt, "qemu") {
+    body = "// Local QEMU qcow2 golden VM recipe\nname = local-vm\ntarget = qemu\ntags = [\"local-vm\"]\noutput_dcf = \"./generated/vm.dcf\"\n\nvm {\n  base_image = \"./base-ubuntu.qcow2\"\n  disk_size = 10GB\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent }\n]\n"
+  } else {
+    body = "// Multi-stage OCI container image recipe\nname = my-app\ntarget = oci\ntags = [\"localhost/my-app:v1\"]\ncontext = \".\"\noutput_dcf = \"./generated/image.dcf\"\n\nstages = [\n  {\n    name = runtime\n    from = \"docker.io/library/alpine:3.20\"\n    workdir = /app\n    env {\n      APP_ENV = \"prod\"\n    }\n    run = [\"echo 'hello from draw' > /app/banner.txt\"]\n    expose = [8080]\n    cmd = [\"/bin/sh\", \"-c\", \"cat /app/banner.txt\"]\n  }\n]\n"
+  }
+  content := strings.format(arena, "//@schema {}\n{}", schema_path, body)
+  fs.write_all(out_path, content) catch {
+    console.eprintln("error: failed to write '{}'", out_path)
+    return 1
+  }
+  console.println("created '{}' (target={}, schemas installed for dcf lsp; run: draw validate {} && draw build {})", out_path, tgt, out_path, out_path)
+  return 0
+}
+
+fn cmd_import(arena: *mem.Arena, args: [][]const u8) i32 {
+  in_path := first_positional(args)
+  if in_path.len == 0 {
+    console.eprintln("usage: draw import <Dockerfile> [-o image.dcf] [--name NAME]")
+    return 2
+  }
+  out_path := find_flag(args, "-o", "")
+  if out_path.len == 0 { out_path = find_flag(args, "--output", "") }
+  rname := find_flag(args, "--name", "imported-app")
+  raw := fs.read_all(arena, in_path, 4 * mem.MiB) catch {
+    console.eprintln("error: cannot read '{}'", in_path)
+    return 1
+  }
+  schema_path := install_draw_schemas(arena)
+  dcf_text := core.convert_dockerfile_to_dcf(arena, raw, rname, schema_path)
+  if out_path.len > 0 {
+    fs.write_all(out_path, dcf_text) catch {
+      console.eprintln("error: failed to write '{}'", out_path)
+      return 1
+    }
+    console.println("converted '{}' -> '{}' (run: draw validate {} && draw build {})", in_path, out_path, out_path, out_path)
+  } else {
+    console.print("{}", dcf_text)
+  }
+  return 0
+}
+
+fn cmd_validate(arena: *mem.Arena, args: [][]const u8) i32 {
+  path := first_positional(args)
+  if path.len == 0 {
+    console.eprintln("usage: draw validate <image.dcf>")
+    return 2
+  }
+  loaded := core.load_recipe_file(arena, path)
+  if !loaded.ok {
+    console.eprintln("invalid recipe '{}':\n{}", path, loaded.error)
+    return 1
+  }
+  r := &loaded.recipe
+  console.println("valid: recipe '{}' (target={}, stages={}, provisioners={}, hash={})", r.name, r.target, r.stages.len, r.provisioners.len, r.recipe_hash)
+  return 0
+}
+
+fn cmd_render(arena: *mem.Arena, args: [][]const u8) i32 {
+  path := first_positional(args)
+  if path.len == 0 {
+    console.eprintln("usage: draw render <image.dcf>")
+    return 2
+  }
+  loaded := core.load_recipe_file(arena, path)
+  if !loaded.ok {
+    console.eprintln("error: {}", loaded.error)
+    return 1
+  }
+  if bytes.equal(loaded.recipe.target, "oci") {
+    ctx_h := core.hash_context_dir_excluding(arena, loaded.recipe.context, loaded.recipe.output_dcf)
+    console.print("{}", core.render_containerfile(arena, &loaded.recipe, ctx_h))
+  } else {
+    console.print("{}", core.render_vm_provision_script(arena, &loaded.recipe))
+  }
+  return 0
+}
+
+fn cmd_build(arena: *mem.Arena, args: [][]const u8) i32 {
+  path := first_positional(args)
+  if path.len == 0 {
+    console.eprintln("usage: draw build <image.dcf> [--arg k=v] [--push] [--no-cache] [--emit-dcf PATH] [--dry-run]")
+    return 2
+  }
+  loaded := core.load_recipe_file(arena, path)
+  if !loaded.ok {
+    console.eprintln("error: {}", loaded.error)
+    return 1
+  }
+  opts := core.BuildOptions{
+    cli_args: collect_cli_args(arena, args),
+    force_push: has_flag(args, "--push"),
+    no_cache: has_flag(args, "--no-cache"),
+    dry_run: has_flag(args, "--dry-run"),
+    emit_dcf_override: find_flag(args, "--emit-dcf", ""),
+  }
+  res := core.BuildResult{}
+  if bytes.equal(loaded.recipe.target, "oci") {
+    res = core.build_oci_recipe(arena, &loaded.recipe, &opts)
+  } else {
+    res = core.build_vm_recipe(arena, &loaded.recipe, &opts)
+  }
+  if !res.ok {
+    console.eprintln("build failed: {}", res.error)
+    return 1
+  }
+  status_s: str = "built"
+  if res.cached { status_s = "cached (up-to-date)" }
+  if opts.dry_run { status_s = "dry-run" }
+  console.println("{}: {} [{}] -> {} (recipe={}, ctx={}, pushed={})", status_s, res.primary_tag, res.target, res.artifact_id, res.recipe_hash, res.context_hash, res.pushed)
+  if res.emitted_dcf_path.len > 0 {
+    console.println("emitted artifact DCF -> {}", res.emitted_dcf_path)
+  }
+  if res.sbom_path.len > 0 {
+    console.println("wrote SBOM provenance -> {}", res.sbom_path)
+  }
+  return 0
+}
+
+fn cmd_watch(arena: *mem.Arena, args: [][]const u8) i32 {
+  path := first_positional(args)
+  if path.len == 0 {
+    console.eprintln("usage: draw watch <image.dcf> [--interval MS] [--push] [--emit-dcf PATH] [--once]")
+    return 2
+  }
+  interval_ms := parse.value<i64>(find_flag(args, "--interval", "500")) catch 500
+  if interval_ms < 100 { interval_ms = 100 }
+  once := has_flag(args, "--once")
+  opts := core.BuildOptions{
+    cli_args: collect_cli_args(arena, args),
+    force_push: has_flag(args, "--push"),
+    no_cache: false,
+    dry_run: has_flag(args, "--dry-run"),
+    emit_dcf_override: find_flag(args, "--emit-dcf", ""),
+  }
+
+  state_arena := mem.arena_alloc(0)
+  defer mem.arena_release(state_arena)
+  last_recipe_hash: str = ""
+  last_ctx_hash: str = ""
+  last_err: str = ""
+
+  console.println("draw watch: watching '{}' and its context (poll {}ms, Ctrl+C to stop)...", path, interval_ms)
+  for {
+    tick_arena := mem.arena_alloc(0)
+    loaded := core.load_recipe_file(tick_arena, path)
+    if !loaded.ok {
+      if !bytes.equal(loaded.error, last_err) {
+        console.eprintln("draw watch: waiting for valid recipe '{}': {}", path, loaded.error)
+        next_state := mem.arena_alloc(0)
+        last_recipe_hash = strings.clone(next_state, last_recipe_hash)
+        last_ctx_hash = strings.clone(next_state, last_ctx_hash)
+        last_err = strings.clone(next_state, loaded.error)
+        mem.arena_release(state_arena)
+        state_arena = next_state
+      }
+      mem.arena_release(tick_arena)
+      if once { return 1 }
+      time.sleep(interval_ms * time.Millisecond)
+      continue
+    }
+
+    r := &loaded.recipe
+    emit_path := r.output_dcf
+    if opts.emit_dcf_override.len > 0 { emit_path = opts.emit_dcf_override }
+    ctx_h := core.hash_context_dir_excluding(tick_arena, r.context, emit_path)
+    changed := !bytes.equal(r.recipe_hash, last_recipe_hash) || !bytes.equal(ctx_h, last_ctx_hash)
+    if changed {
+      if last_recipe_hash.len > 0 {
+        console.println("draw watch: change detected (recipe={}, ctx={}) — rebuilding '{}'...", r.recipe_hash, ctx_h, r.name)
+      }
+      res := core.BuildResult{}
+      if bytes.equal(r.target, "oci") {
+        res = core.build_oci_recipe(tick_arena, r, &opts)
+      } else {
+        res = core.build_vm_recipe(tick_arena, r, &opts)
+      }
+      if !res.ok {
+        console.eprintln("draw watch: build failed: {}", res.error)
+        if once {
+          mem.arena_release(tick_arena)
+          return 1
+        }
+      } else {
+        st: str = "built"
+        if res.cached { st = "up-to-date" }
+        if opts.dry_run { st = "dry-run" }
+        console.println("draw watch: {} {} -> {} (recipe={}, ctx={})", st, res.primary_tag, res.artifact_id, res.recipe_hash, res.context_hash)
+        if res.emitted_dcf_path.len > 0 {
+          console.println("draw watch: emitted -> {}", res.emitted_dcf_path)
+        }
+      }
+      next_state := mem.arena_alloc(0)
+      last_recipe_hash = strings.clone(next_state, r.recipe_hash)
+      last_ctx_hash = strings.clone(next_state, ctx_h)
+      last_err = ""
+      mem.arena_release(state_arena)
+      state_arena = next_state
+    }
+    mem.arena_release(tick_arena)
+    if once { return 0 }
+    time.sleep(interval_ms * time.Millisecond)
+  }
+  return 0
+}
+
+fn cmd_inspect(arena: *mem.Arena, args: [][]const u8) i32 {
+  path := first_positional(args)
+  if path.len == 0 {
+    console.eprintln("usage: draw inspect <image.dcf>")
+    return 2
+  }
+  loaded := core.load_recipe_file(arena, path)
+  if !loaded.ok {
+    console.eprintln("error: {}", loaded.error)
+    return 1
+  }
+  r := &loaded.recipe
+  ctx_h := core.hash_context_dir_excluding(arena, r.context, r.output_dcf)
+  primary_tag: str = strings.format(arena, "localhost/{}:latest", r.name)
+  if r.tags.len > 0 { primary_tag = r.tags[0] }
+  console.println("Recipe:       {}", r.name)
+  console.println("Target:       {}", r.target)
+  console.println("Primary Tag:  {}", primary_tag)
+  console.println("Recipe Hash:  {}", r.recipe_hash)
+  console.println("Context Hash: {}", ctx_h)
+  if bytes.equal(r.target, "oci") {
+    cli := core.detect_oci_builder(arena)
+    if cli.len > 0 {
+      cid := core.check_oci_cache(arena, cli, primary_tag, r.recipe_hash, ctx_h)
+      if cid.len > 0 {
+        console.println("Cache Status: HIT ({})", cid)
+      } else {
+        console.println("Cache Status: MISS (rebuild required)")
+      }
+    }
+  }
+  return 0
+}
+
+fn cmd_history(arena: *mem.Arena, _args: [][]const u8) i32 {
+  raw := fs.read_all(arena, ".draw/history.log", 2 * mem.MiB) catch {
+    console.println("No builds recorded.")
+    return 0
+  }
+  if raw.len == 0 {
+    console.println("No builds recorded.")
+    return 0
+  }
+  console.print("{}", raw)
+  return 0
+}

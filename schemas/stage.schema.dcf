@@ -1,0 +1,58 @@
+// Multi-stage OCI build stage schema for draw.
+
+type CopyStep = {
+  /// Source path in build context or another stage.
+  src: string min 1
+  /// Destination path inside the image.
+  dst: string min 1
+  /// Optional source stage name for multi-stage copy (`COPY --from=<stage>`).
+  from?: string min 1
+  /// Optional chown ownership (e.g. "1000:1000").
+  chown?: string min 1
+}
+
+type StageHealthcheck = {
+  cmd: string min 1
+  interval: duration = 30s min 1s
+  timeout: duration = 5s min 1s
+  retries: u32 = 3 min 1
+}
+
+/// Stage name (referenced by later stages via `copy[].from`).
+name: string min 1 max 128
+
+/// Base image reference (e.g. "docker.io/library/alpine:3.20" or "scratch").
+from: string min 1
+
+/// Working directory inside this stage (`WORKDIR`).
+workdir?: string min 1
+
+/// User/UID for subsequent commands and runtime (`USER`).
+user?: string min 1
+
+/// Build-time ARG declarations for this stage.
+args?: map { string }
+
+/// Runtime environment variables (`ENV`).
+env?: map { string }
+
+/// OCI image metadata labels (`LABEL`).
+labels?: map { string }
+
+/// Exposed container ports (`EXPOSE`).
+expose?: [u16 min 1]
+
+/// Files copied into this stage (`COPY`).
+copy?: [CopyStep]
+
+/// Shell commands executed in order (`RUN`).
+run?: [string min 1]
+
+/// Container entrypoint (`ENTRYPOINT`).
+entrypoint?: [string min 1]
+
+/// Default command (`CMD`).
+cmd?: [string min 1]
+
+/// Optional OCI HEALTHCHECK instruction.
+healthcheck?: StageHealthcheck

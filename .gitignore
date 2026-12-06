@@ -1,0 +1,5 @@
+build/
+.draw/
+*.db
+*.db-wal
+*.db-shm

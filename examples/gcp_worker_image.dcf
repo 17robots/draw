@@ -1,0 +1,21 @@
+//@schema ../schemas/recipe.schema.dcf
+// Golden GCP Compute worker image recipe.
+
+name = desk-worker-gcp
+target = gcp_image
+tags = ["desk-worker"]
+output_dcf = "./.draw/gcp_worker_image.dcf"
+
+vm {
+  base_image = "projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64"
+  project = "my-gcp-project"
+  region = us-central1
+  zone = us-central1-a
+  instance_type = e2-small
+  disk_size = 20GB
+}
+
+provisioners = [
+  { kind = podman }
+  { kind = desk_agent, version = "0.1.0" }
+]

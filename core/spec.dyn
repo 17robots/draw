@@ -1,0 +1,404 @@
+// DCF schema loader, validator, and typed recipe decoder for draw.
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use dcf "../deps/dcf"
+use schemas "../schemas"
+
+pub struct KvPair {
+  key: str,
+  value: str,
+}
+
+pub struct CopyStepSpec {
+  src: str,
+  dst: str,
+  from: str,
+  chown: str,
+}
+
+pub struct HealthcheckSpec {
+  enabled: bool,
+  cmd: str,
+  interval_ns: u64,
+  timeout_ns: u64,
+  retries: u32,
+}
+
+pub struct StageSpec {
+  name: str,
+  from: str,
+  workdir: str,
+  user: str,
+  args: []KvPair,
+  env: []KvPair,
+  labels: []KvPair,
+  expose: []u16,
+  copy: []CopyStepSpec,
+  run: []str,
+  entrypoint: []str,
+  cmd: []str,
+  healthcheck: HealthcheckSpec,
+}
+
+pub struct ProvisionerSpec {
+  kind: str,
+  name: str,
+  inline: []str,
+  src: str,
+  dst: str,
+  env: []KvPair,
+  version: str,
+}
+
+pub struct VmConfigSpec {
+  enabled: bool,
+  base_image: str,
+  region: str,
+  zone: str,
+  project: str,
+  instance_type: str,
+  disk_size_bytes: u64,
+  ssh_user: str,
+  endpoint: str,
+  output_path: str,
+}
+
+pub struct RecipeSpec {
+  name: str,
+  target: str,
+  tags: []str,
+  context: str,
+  platform: str,
+  args: []KvPair,
+  push: bool,
+  tls_verify: bool,
+  output_dcf: str,
+  stages: []StageSpec,
+  vm: VmConfigSpec,
+  provisioners: []ProvisionerSpec,
+  canonical_dcf: str,
+  recipe_hash: str,
+}
+
+pub struct LoadRecipeResult {
+  recipe: RecipeSpec,
+  ok: bool,
+  error: str,
+}
+
+fn dir_of(path: []const u8) []const u8 {
+  i := path.len
+  for i > 0 {
+    i -= 1
+    if path[i] == '/' {
+      if i == 0 { return "/" }
+      return path[..i]
+    }
+  }
+  return "."
+}
+
+fn join_path(arena: *mem.Arena, base_dir: []const u8, rel: []const u8) []const u8 {
+  if rel.len > 0 && rel[0] == '/' { return rel }
+  clean := rel
+  for bytes.starts_with(clean, "./") { clean = clean[2..] }
+  if base_dir.len == 0 || bytes.equal(base_dir, ".") { return clean }
+  if bytes.equal(base_dir, "/") { return strings.format(arena, "/{}", clean) }
+  return strings.format(arena, "{}/{}", base_dir, clean)
+}
+
+fn fs_loader_fn(arena: *mem.Arena, _user: rawptr, base_path: []const u8, import_path: []const u8) dcf.SchemaLoadResult {
+  resolved := join_path(arena, dir_of(base_path), import_path)
+  data := fs.read_all(arena, resolved, 16 * mem.MiB) catch {
+    return dcf.SchemaLoadResult{
+      ok: false,
+      resolved_path: resolved,
+      error_message: strings.format(arena, "cannot read imported file '{}'", resolved),
+    }
+  }
+  return dcf.SchemaLoadResult{ ok: true, source: data, resolved_path: resolved }
+}
+
+fn embedded_schema_loader_fn(arena: *mem.Arena, _user: rawptr, _base_path: []const u8, import_path: []const u8) dcf.SchemaLoadResult {
+  clean := import_path
+  for bytes.starts_with(clean, "./") { clean = clean[2..] }
+  if bytes.ends_with(clean, "stage.schema.dcf") {
+    return dcf.SchemaLoadResult{ ok: true, source: schemas.StageSchemaSrc, resolved_path: "embedded/stage.schema.dcf" }
+  }
+  if bytes.ends_with(clean, "provisioner.schema.dcf") {
+    return dcf.SchemaLoadResult{ ok: true, source: schemas.ProvisionerSchemaSrc, resolved_path: "embedded/provisioner.schema.dcf" }
+  }
+  if bytes.ends_with(clean, "recipe.schema.dcf") {
+    return dcf.SchemaLoadResult{ ok: true, source: schemas.RecipeSchemaSrc, resolved_path: "embedded/recipe.schema.dcf" }
+  }
+  return dcf.SchemaLoadResult{
+    ok: false,
+    resolved_path: import_path,
+    error_message: strings.format(arena, "unknown embedded schema '{}'", import_path),
+  }
+}
+
+fn load_embedded_recipe_schema(arena: *mem.Arena, problem: *dcf.Problem) *const dcf.Schema!dcf.Err {
+  loader := dcf.SchemaLoader{ load: embedded_schema_loader_fn, user: nil }
+  return try dcf.schema_with_loader(arena, schemas.RecipeSchemaSrc, "embedded/recipe.schema.dcf", &loader, problem)
+}
+
+pub fn load_recipe_file(arena: *mem.Arena, path: str) LoadRecipeResult {
+  src := fs.read_all(arena, path, 16 * mem.MiB) catch {
+    return LoadRecipeResult{ ok: false, error: strings.format(arena, "cannot read recipe '{}'", path) }
+  }
+  res := parse_recipe_source(arena, src, path)
+  if res.ok && res.recipe.context.len > 0 && res.recipe.context[0] != '/' {
+    base := dir_of(path)
+    if !bytes.equal(base, ".") {
+      if bytes.equal(res.recipe.context, ".") {
+        res.recipe.context = strings.clone(arena, base)
+      } else {
+        res.recipe.context = join_path(arena, base, res.recipe.context)
+      }
+    }
+  }
+  return res
+}
+
+pub fn parse_recipe_source(arena: *mem.Arena, source: []const u8, virtual_path: str) LoadRecipeResult {
+  problem: dcf.Problem
+  schema := load_embedded_recipe_schema(arena, &problem) catch {
+    return LoadRecipeResult{ ok: false, error: strings.format(arena, "internal schema error: {}", dcf.describe(arena, &problem)) }
+  }
+  loader := dcf.SchemaLoader{ load: fs_loader_fn, user: nil }
+  raw := dcf.parse_tree_with_loader(arena, source, virtual_path, &loader, &problem) catch {
+    return LoadRecipeResult{ ok: false, error: dcf.describe(arena, &problem) }
+  }
+  problems := dcf.check_all(arena, raw, schema)
+  if problems.len > 0 {
+    out := strings.Builder{}
+    for i in 0..problems.len {
+      if i > 0 { strings.append(arena, &out, "\n") }
+      strings.append(arena, &out, dcf.describe(arena, &problems[i]))
+    }
+    return LoadRecipeResult{ ok: false, error: strings.bytes(&out) }
+  }
+  resolved := dcf.resolve(arena, raw, schema, &problem) catch {
+    return LoadRecipeResult{ ok: false, error: dcf.describe(arena, &problem) }
+  }
+  return decode_recipe(arena, resolved)
+}
+
+fn val_str(v: *const dcf.Value, fallback: str) str {
+  if dcf.kind(v) == .String { return v.text }
+  return fallback
+}
+
+fn val_bool(v: *const dcf.Value, fallback: bool) bool {
+  if dcf.kind(v) == .Bool { return v.boolean }
+  return fallback
+}
+
+fn val_u32(v: *const dcf.Value, fallback: u32) u32 {
+  if dcf.kind(v) == .Integer && !v.negative { return #cast(u32, v.magnitude) }
+  return fallback
+}
+
+fn val_u64(v: *const dcf.Value, fallback: u64) u64 {
+  k := dcf.kind(v)
+  if (k == .Integer || k == .Duration || k == .Size) && !v.negative { return v.magnitude }
+  return fallback
+}
+
+fn decode_str_list(arena: *mem.Arena, v: *const dcf.Value) []str {
+  if dcf.kind(v) != .List { return [] }
+  list := array.make<str>(arena)
+  it := v.first
+  for it != nil {
+    if dcf.kind(it) == .String { array.push(&list, it.text) }
+    it = it.next
+  }
+  return list.items
+}
+
+fn decode_u16_list(arena: *mem.Arena, v: *const dcf.Value) []u16 {
+  if dcf.kind(v) != .List { return [] }
+  list := array.make<u16>(arena)
+  it := v.first
+  for it != nil {
+    if dcf.kind(it) == .Integer && !it.negative && it.magnitude <= 65535 {
+      array.push(&list, #cast(u16, it.magnitude))
+    }
+    it = it.next
+  }
+  return list.items
+}
+
+fn decode_kv_map(arena: *mem.Arena, v: *const dcf.Value) []KvPair {
+  if dcf.kind(v) != .Table { return [] }
+  list := array.make<KvPair>(arena)
+  it := v.first
+  for it != nil {
+    if it.key.len > 0 && dcf.kind(it) == .String {
+      array.push(&list, KvPair{ key: it.key, value: it.text })
+    }
+    it = it.next
+  }
+  return list.items
+}
+
+fn decode_recipe(arena: *mem.Arena, root: *const dcf.Value) LoadRecipeResult {
+  canonical := dcf.format_value(arena, root)
+  rec := RecipeSpec{
+    name: val_str(dcf.get(root, "name"), ""),
+    target: val_str(dcf.get(root, "target"), "oci"),
+    tags: decode_str_list(arena, dcf.get(root, "tags")),
+    context: val_str(dcf.get(root, "context"), "."),
+    platform: val_str(dcf.get(root, "platform"), ""),
+    args: decode_kv_map(arena, dcf.get(root, "args")),
+    push: val_bool(dcf.get(root, "push"), false),
+    tls_verify: val_bool(dcf.get(root, "tls_verify"), true),
+    output_dcf: val_str(dcf.get(root, "output_dcf"), ""),
+    canonical_dcf: canonical,
+    recipe_hash: sha256_short_hex(arena, canonical),
+  }
+
+  // Decode OCI stages
+  st_list := array.make<StageSpec>(arena)
+  st_node := dcf.get(root, "stages")
+  if dcf.kind(st_node) == .List {
+    it := st_node.first
+    for it != nil {
+      if dcf.kind(it) == .Table {
+        copies := array.make<CopyStepSpec>(arena)
+        cnode := dcf.get(it, "copy")
+        if dcf.kind(cnode) == .List {
+          ci := cnode.first
+          for ci != nil {
+            if dcf.kind(ci) == .Table {
+              array.push(&copies, CopyStepSpec{
+                src: val_str(dcf.get(ci, "src"), ""),
+                dst: val_str(dcf.get(ci, "dst"), ""),
+                from: val_str(dcf.get(ci, "from"), ""),
+                chown: val_str(dcf.get(ci, "chown"), ""),
+              })
+            }
+            ci = ci.next
+          }
+        }
+        hc := HealthcheckSpec{ enabled: false }
+        hc_node := dcf.get(it, "healthcheck")
+        if dcf.kind(hc_node) == .Table {
+          hc = HealthcheckSpec{
+            enabled: true,
+            cmd: val_str(dcf.get(hc_node, "cmd"), ""),
+            interval_ns: val_u64(dcf.get(hc_node, "interval"), 30000000000),
+            timeout_ns: val_u64(dcf.get(hc_node, "timeout"), 5000000000),
+            retries: val_u32(dcf.get(hc_node, "retries"), 3),
+          }
+        }
+        array.push(&st_list, StageSpec{
+          name: val_str(dcf.get(it, "name"), ""),
+          from: val_str(dcf.get(it, "from"), ""),
+          workdir: val_str(dcf.get(it, "workdir"), ""),
+          user: val_str(dcf.get(it, "user"), ""),
+          args: decode_kv_map(arena, dcf.get(it, "args")),
+          env: decode_kv_map(arena, dcf.get(it, "env")),
+          labels: decode_kv_map(arena, dcf.get(it, "labels")),
+          expose: decode_u16_list(arena, dcf.get(it, "expose")),
+          copy: copies.items,
+          run: decode_str_list(arena, dcf.get(it, "run")),
+          entrypoint: decode_str_list(arena, dcf.get(it, "entrypoint")),
+          cmd: decode_str_list(arena, dcf.get(it, "cmd")),
+          healthcheck: hc,
+        })
+      }
+      it = it.next
+    }
+  }
+  rec.stages = st_list.items
+
+  // Decode VM config
+  vm_node := dcf.get(root, "vm")
+  if dcf.kind(vm_node) == .Table {
+    rec.vm = VmConfigSpec{
+      enabled: true,
+      base_image: val_str(dcf.get(vm_node, "base_image"), ""),
+      region: val_str(dcf.get(vm_node, "region"), "us-east-1"),
+      zone: val_str(dcf.get(vm_node, "zone"), ""),
+      project: val_str(dcf.get(vm_node, "project"), ""),
+      instance_type: val_str(dcf.get(vm_node, "instance_type"), "t3.small"),
+      disk_size_bytes: val_u64(dcf.get(vm_node, "disk_size"), 20000000000),
+      ssh_user: val_str(dcf.get(vm_node, "ssh_user"), "ubuntu"),
+      endpoint: val_str(dcf.get(vm_node, "endpoint"), ""),
+      output_path: val_str(dcf.get(vm_node, "output_path"), ""),
+    }
+  }
+
+  // Decode VM provisioners
+  pr_list := array.make<ProvisionerSpec>(arena)
+  pr_node := dcf.get(root, "provisioners")
+  if dcf.kind(pr_node) == .List {
+    it := pr_node.first
+    for it != nil {
+      if dcf.kind(it) == .Table {
+        array.push(&pr_list, ProvisionerSpec{
+          kind: val_str(dcf.get(it, "kind"), ""),
+          name: val_str(dcf.get(it, "name"), ""),
+          inline: decode_str_list(arena, dcf.get(it, "inline")),
+          src: val_str(dcf.get(it, "src"), ""),
+          dst: val_str(dcf.get(it, "dst"), ""),
+          env: decode_kv_map(arena, dcf.get(it, "env")),
+          version: val_str(dcf.get(it, "version"), ""),
+        })
+      }
+      it = it.next
+    }
+  }
+  rec.provisioners = pr_list.items
+
+  // Semantic checks
+  if bytes.equal(rec.target, "oci") {
+    if rec.stages.len == 0 {
+      return LoadRecipeResult{ ok: false, error: "target = oci requires at least one entry in `stages`" }
+    }
+    // Verify multi-stage `copy[].from` references point to an earlier stage (or external image with ':' or '/')
+    for i in 0..rec.stages.len {
+      s := &rec.stages[i]
+      for c in s.copy {
+        if c.from.len == 0 { continue }
+        is_ext := false
+        for ch in c.from {
+          if ch == ':' || ch == '/' {
+            is_ext = true
+            break
+          }
+        }
+        if is_ext { continue }
+        found := false
+        for prev in 0..i {
+          if bytes.equal(rec.stages[prev].name, c.from) {
+            found = true
+            break
+          }
+        }
+        if !found {
+          return LoadRecipeResult{
+            ok: false,
+            error: strings.format(arena, "stage '{}' copy.from references unknown or later stage '{}'", s.name, c.from),
+          }
+        }
+      }
+    }
+  } else {
+    if !rec.vm.enabled {
+      return LoadRecipeResult{ ok: false, error: strings.format(arena, "target = {} requires a `vm {{ base_image = ... }}` block", rec.target) }
+    }
+    if bytes.equal(rec.target, "gcp_image") && rec.vm.project.len == 0 {
+      return LoadRecipeResult{ ok: false, error: "target = gcp_image requires `vm.project`" }
+    }
+  }
+
+  return LoadRecipeResult{ recipe: rec, ok: true }
+}

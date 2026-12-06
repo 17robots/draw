@@ -1,0 +1,58 @@
+// Top-level image recipe schema for draw (OCI containers + Packer-style VM golden images).
+
+type VmTargetConfig = {
+  /// Base AMI ID, GCP source image family, or local base qcow2 path.
+  base_image: string min 1
+  /// Cloud region (e.g. "us-east-1" or "us-central1").
+  region: string = us-east-1 min 1
+  /// Cloud availability zone (GCP / EC2).
+  zone?: string min 1
+  /// GCP project ID (for `target = gcp_image`).
+  project?: string min 1
+  /// Builder VM size (e.g. "t3.small" or "e2-small").
+  instance_type: string = t3.small min 1
+  /// Root disk size.
+  disk_size: size = 20GB min 1GB
+  /// SSH user on the builder VM.
+  ssh_user: string = ubuntu min 1
+  /// Optional custom API endpoint (LocalStack / mock testing).
+  endpoint?: string min 1
+  /// Output disk path (for `target = qemu`).
+  output_path?: string min 1
+}
+
+/// Unique recipe name.
+name: string min 1 max 128
+
+/// Build target: OCI container image or golden VM image (AWS AMI, GCP Image, QEMU qcow2).
+target: oci | aws_ami | gcp_image | qemu = oci
+
+/// Output tags/names (e.g. ["localhost/my-app:v1", "ghcr.io/org/my-app:latest"]).
+tags?: [string min 1]
+
+/// Build context directory (for OCI `COPY` and content hashing).
+context: string = "." min 1
+
+/// Optional target platform (e.g. "linux/amd64", "linux/arm64").
+platform?: string min 1
+
+/// Default build arguments (overridable via `--arg k=v`).
+args?: map { string }
+
+/// Whether to push built OCI tags to their container registry automatically.
+push: bool = false
+
+/// Verify TLS certificates when pushing to a registry.
+tls_verify: bool = true
+
+/// Optional path to emit a valid `.dcf` artifact manifest (for `dam` or `desk` `use`).
+output_dcf?: string min 1
+
+/// Multi-stage OCI build definition (required when `target = oci`).
+stages?: [use ./stage.schema.dcf]
+
+/// VM builder configuration (required when `target = aws_ami | gcp_image | qemu`).
+vm?: VmTargetConfig
+
+/// Ordered VM provisioning steps (for `target = aws_ami | gcp_image | qemu`).
+provisioners?: [use ./provisioner.schema.dcf]

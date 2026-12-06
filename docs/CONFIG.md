@@ -1,0 +1,142 @@
+# Draw Configuration Guide (`image.dcf` Recipes)
+
+`draw` recipes are written in **DCF** (typed, schema-checked configuration). Every field is validated against [`schemas/`](../schemas/) and supports live autocomplete, hover docs, and inline diagnostics via `dcf lsp`.
+
+---
+
+## 1. Enable Live Editor Autocomplete (`dcf lsp`)
+
+```bash
+draw schemas
+# -> writes ~/.draw/schemas/{recipe,stage,provisioner}.schema.dcf
+```
+
+Add `//@schema` on line 1 (added automatically by `draw init` and `draw import`):
+```dcf
+//@schema /home/mdray/.draw/schemas/recipe.schema.dcf
+```
+
+---
+
+## 2. Multi-Stage OCI Recipe (`target = oci`)
+
+```dcf
+//@schema /home/mdray/.draw/schemas/recipe.schema.dcf
+name = my-api
+target = oci
+tags = ["localhost/my-api:v1", "ghcr.io/org/my-api:v1"]
+context = "."
+platform = "linux/amd64"        // optional
+push = false                    // or pass --push at build time
+tls_verify = true
+output_dcf = "./generated/image.dcf"
+
+args {
+  RELEASE = "v1"
+}
+
+stages = [
+  {
+    name = builder
+    from = "docker.io/oven/bun:1.3.10-slim"
+    workdir = /src
+    copy = [
+      { src = package.json, dst = ./ }
+      { src = bun.lock,     dst = ./ }
+    ]
+    run = ["bun install --frozen-lockfile --production"]
+    copy = [
+      { src = server.ts, dst = ./ }
+    ]
+  }
+  {
+    name = runtime
+    from = "docker.io/oven/bun:1.3.10-slim"
+    workdir = /app
+    copy = [
+      { src = /src, dst = /app, from = builder, chown = "bun:bun" }
+    ]
+    env {
+      PORT = "8080"
+    }
+    expose = [8080]
+    user = "bun"
+    healthcheck {
+      cmd = "curl -fsS http://127.0.0.1:8080/healthz || exit 1"
+      interval = 10s
+      timeout = 2s
+      retries = 3
+    }
+    cmd = ["bun", "run", "server.ts"]
+  }
+]
+```
+
+Use `draw render image.dcf` anytime to preview the generated multi-stage `Containerfile`.
+
+---
+
+## 3. Golden VM Image Recipe (`target = aws_ami | gcp_image | qemu`)
+
+```dcf
+//@schema /home/mdray/.draw/schemas/recipe.schema.dcf
+name = desk-worker
+target = aws_ami                // aws_ami | gcp_image | qemu
+tags = ["desk-worker"]
+output_dcf = "./generated/ami.dcf"
+
+vm {
+  base_image = "ami-0c55b159cbfafe1f0"
+  region = us-east-1            // GCP: also set `project` and `zone`
+  instance_type = t3.small
+  disk_size = 20GB
+  ssh_user = ubuntu
+  // endpoint = "http://127.0.0.1:4566"  // optional LocalStack/mock endpoint
+}
+
+provisioners = [
+  { kind = podman, name = install-podman }
+  { kind = desk_agent, name = bake-desk-agent, version = "0.1.0" }
+  { kind = file, name = sysctl-conf, src = "./99-desk.conf", dst = "/etc/sysctl.d/99-desk.conf" }
+  {
+    kind = shell
+    name = harden
+    inline = [
+      "sysctl --system"
+      "apt-get clean && rm -rf /var/lib/apt/lists/*"
+    ]
+  }
+]
+```
+
+Use `draw render image.dcf` to inspect the generated provisioning script before baking!
+
+---
+
+## 4. Handoff to `dam` and `desk`
+
+When `output_dcf = "./generated/image.dcf"` is set, `draw build` writes:
+```dcf
+IMAGE = "localhost/my-api:v1"
+ARTIFACT_ID = "sha256:..."      // or "ami-..." / "projects/.../global/images/..."
+TARGET = "oci"
+RECIPE_HASH = "..."
+CONTEXT_HASH = "..."
+PUSHED = "false"
+```
+Import it directly in `dam` (`infra.dcf`) or `desk` (`cluster.dcf`) via pure DCF `use`, or use `draw` standalone with any other tool.
+
+---
+
+## 5. Quick CLI Reference
+
+```bash
+draw init [image.dcf] [--target oci|aws_ami|gcp_image|qemu]
+draw import <Dockerfile> [-o image.dcf] [--name NAME]
+draw schemas
+draw validate <image.dcf>
+draw render <image.dcf>
+draw build <image.dcf> [--arg k=v] [--push] [--no-cache] [--emit-dcf PATH] [--dry-run]
+draw inspect <image.dcf>
+draw history
+```

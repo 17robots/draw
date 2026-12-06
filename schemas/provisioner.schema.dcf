@@ -1,0 +1,22 @@
+// Packer-style VM provisioner schema for draw (`aws_ami`, `gcp_image`, `qemu`).
+
+/// Provisioner type: shell commands, file upload, Podman install, or pre-baked desk agent.
+kind: shell | file | podman | desk_agent
+
+/// Optional step name for logs and caching.
+name?: string min 1
+
+/// Shell lines executed on the VM (for `kind = shell`).
+inline?: [string min 1]
+
+/// Source file path (for `kind = file`).
+src?: string min 1
+
+/// Destination path on VM (for `kind = file`).
+dst?: string min 1
+
+/// Environment variables exported for this provisioner step.
+env?: map { string }
+
+/// Binary URL or version hint (for `kind = desk_agent`).
+version?: string min 1

@@ -1,0 +1,5 @@
+// Embedded canonical DCF 0.5 schemas for draw (single source of truth).
+
+pub const StageSchemaSrc: []const u8 = #load("stage.schema.dcf")
+pub const ProvisionerSchemaSrc: []const u8 = #load("provisioner.schema.dcf")
+pub const RecipeSchemaSrc: []const u8 = #load("recipe.schema.dcf")

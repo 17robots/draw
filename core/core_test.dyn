@@ -1,0 +1,91 @@
+// Unit tests for draw core: schema validation, multi-stage OCI rendering, Dockerfile import, VM cloud-init & hashing.
+
+use "core/bytes"
+use "heap/mem"
+use "std/fs"
+use "std/testing"
+
+fn has_substr(hay: []const u8, needle: []const u8) bool {
+  _ = bytes.find(hay, needle) catch { return false }
+  return true
+}
+
+fn test_parse_multistage_oci_recipe_and_render() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  src := "name = demo-api\ntarget = oci\ntags = [\"localhost/demo-api:v1\"]\nstages = [\n  {\n    name = builder\n    from = \"docker.io/library/alpine:3.20\"\n    workdir = /src\n    run = [\"echo hi > /src/out.txt\"]\n  }\n  {\n    name = runtime\n    from = \"docker.io/library/alpine:3.20\"\n    workdir = /app\n    copy = [{ src = /src/out.txt, dst = /app/out.txt, from = builder }]\n    expose = [8080]\n    cmd = [\"/bin/sh\", \"-c\", \"cat /app/out.txt\"]\n  }\n]\n"
+
+  loaded := parse_recipe_source(arena, src, "demo.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  testing.expect(bytes.equal(loaded.recipe.name, "demo-api"), "name decoded")
+  testing.expect(loaded.recipe.stages.len == 2, "two stages decoded")
+
+  cf := render_containerfile(arena, &loaded.recipe, "abcdef0123456789")
+  testing.expect(has_substr(cf, "FROM docker.io/library/alpine:3.20 AS builder"), "builder stage rendered")
+  testing.expect(has_substr(cf, "COPY --from=builder /src/out.txt /app/out.txt"), "multi-stage COPY rendered")
+  testing.expect(has_substr(cf, "EXPOSE 8080"), "EXPOSE rendered")
+  testing.expect(has_substr(cf, "LABEL draw.context_hash=\"abcdef0123456789\""), "context hash label stamped")
+}
+
+fn test_semantic_error_on_bad_copy_from_stage() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  src := "name = bad\ntarget = oci\nstages = [{ name = app, from = \"alpine:3.20\", copy = [{ src = a, dst = b, from = ghost_stage }] }]\n"
+  loaded := parse_recipe_source(arena, src, "bad.dcf")
+  testing.expect(!loaded.ok, "unknown copy.from stage must be rejected")
+}
+
+fn test_dockerfile_import_roundtrips_cleanly() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  df := "FROM docker.io/library/alpine:3.20 AS build\nWORKDIR /src\nRUN echo ok > /src/app\n\nFROM docker.io/library/alpine:3.20 AS run\nWORKDIR /app\nCOPY --from=build /src/app /app/app\nENV PORT=8080\nEXPOSE 8080\nUSER 1000\nCMD [\"/bin/sh\", \"-c\", \"echo hello\"]\n"
+  dcf_text := convert_dockerfile_to_dcf(arena, df, "imported-app", "")
+  loaded := parse_recipe_source(arena, dcf_text, "imported.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  testing.expect(loaded.recipe.stages.len == 2, "imported 2 stages")
+  testing.expect(bytes.equal(loaded.recipe.stages[1].copy[0].from, "build"), "preserved multi-stage --from=build")
+}
+
+fn test_vm_aws_ami_recipe_and_provision_script() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  src := "name = desk-worker\ntarget = aws_ami\nvm { base_image = ami-0c55b159cbfafe1f0, region = us-east-1, instance_type = t3.small }\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent, version = \"0.1.0\" }\n  { kind = shell, name = harden, inline = [\"sysctl -w net.ipv4.ip_forward=1\"] }\n]\n"
+  loaded := parse_recipe_source(arena, src, "ami.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  script := render_vm_provision_script(arena, &loaded.recipe)
+  testing.expect(has_substr(script, "apt-get install -y podman"), "podman provisioner rendered")
+  testing.expect(has_substr(script, "desk-agent.service"), "desk_agent systemd unit rendered")
+  testing.expect(has_substr(script, "net.ipv4.ip_forward=1"), "shell provisioner rendered")
+}
+
+fn test_context_hash_excludes_output_dcf() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  dir := "/tmp/draw-hash-exclude-test"
+  _ = fs.make_directory_all("/tmp/draw-hash-exclude-test/generated") catch {}
+  defer {
+    _ = fs.remove("/tmp/draw-hash-exclude-test/generated/image.dcf") catch {}
+    _ = fs.remove("/tmp/draw-hash-exclude-test/msg.txt") catch {}
+    _ = fs.remove_directory("/tmp/draw-hash-exclude-test/generated") catch {}
+    _ = fs.remove_directory(dir) catch {}
+  }
+
+  _ = fs.write_all("/tmp/draw-hash-exclude-test/msg.txt", "hello v1\n") catch {}
+  _ = fs.write_all("/tmp/draw-hash-exclude-test/generated/image.dcf", "ARTIFACT_ID = \"aaa\"\n") catch {}
+  h1 := hash_context_dir_excluding(arena, dir, "./generated/image.dcf")
+
+  // Rewriting generated/image.dcf must NOT change context hash
+  _ = fs.write_all("/tmp/draw-hash-exclude-test/generated/image.dcf", "ARTIFACT_ID = \"bbb\"\n") catch {}
+  h2 := hash_context_dir_excluding(arena, dir, "./generated/image.dcf")
+  testing.expect(bytes.equal(h1, h2), "output_dcf excluded from context hash")
+
+  // Editing msg.txt MUST change context hash
+  _ = fs.write_all("/tmp/draw-hash-exclude-test/msg.txt", "hello v2\n") catch {}
+  h3 := hash_context_dir_excluding(arena, dir, "./generated/image.dcf")
+  testing.expect(!bytes.equal(h1, h3), "source file edit changes context hash")
+}
