@@ -10,9 +10,10 @@ use "std/fs"
 use "std/process"
 use "std/time"
 use core "../core"
+use dcf "../deps/dcf"
 use schemas "../schemas"
 
-pub const Version: str = "0.2.2"
+pub const Version: str = "0.3.0"
 
 pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if args.len < 2 {
@@ -30,6 +31,7 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
     console.println("draw {}", Version)
     return 0
   }
+  ensure_draw_schemas(arena)
   if bytes.equal(cmd, "init") { return cmd_init(arena, rest) }
   if bytes.equal(cmd, "import") { return cmd_import(arena, rest) }
   if bytes.equal(cmd, "schemas") { return cmd_schemas(arena, rest) }
@@ -135,19 +137,74 @@ fn collect_cli_secrets(arena: *mem.Arena, args: [][]const u8) []str {
   return list.items
 }
 
-fn install_draw_schemas(arena: *mem.Arena) str {
+fn register_dcf_prefix(arena: *mem.Arena, prefix_name: str, schema_dir: str) {
+  empty_e: []u8
+  xdg := process.environment(arena, "XDG_CONFIG_HOME") catch empty_e
+  reg_dir: str = ""
+  if xdg.len > 0 {
+    reg_dir = strings.format(arena, "{}/dcf", xdg)
+  } else {
+    home := process.environment(arena, "HOME") catch empty_e
+    if home.len == 0 { return }
+    reg_dir = strings.format(arena, "{}/.config/dcf", home)
+  }
+  _ = fs.make_directory_all(reg_dir) catch {}
+  reg := strings.format(arena, "{}/prefixes.dcf", reg_dir)
+  b := strings.Builder{}
+  strings.append(arena, &b, "// Schema prefixes for dcf check & dcf lsp (usage: //@schema $<name>/<schema>)\n")
+  wrote := false
+  if fs.exists(reg) {
+    src := fs.read_all(arena, reg, 256 * mem.KiB) catch empty_e
+    if src.len > 0 {
+      problem: dcf.Problem
+      tree := dcf.parse_tree(arena, src, &problem) catch nil
+      if tree != nil && dcf.kind(tree) == .Table {
+        m := tree.first
+        for m != nil {
+          if dcf.kind(m) == .String && m.key.len > 0 {
+            if bytes.equal(m.key, prefix_name) {
+              strings.append(arena, &b, strings.format(arena, "{} = \"{}\"\n", prefix_name, schema_dir))
+              wrote = true
+            } else {
+              strings.append(arena, &b, strings.format(arena, "{} = \"{}\"\n", m.key, m.text))
+            }
+          }
+          m = m.next
+        }
+      }
+    }
+  }
+  if !wrote {
+    strings.append(arena, &b, strings.format(arena, "{} = \"{}\"\n", prefix_name, schema_dir))
+  }
+  _ = fs.write_all(reg, strings.bytes(&b)) catch {}
+}
+
+fn draw_schemas_dir(arena: *mem.Arena) str {
   empty_h: []u8
   home := process.environment(arena, "HOME") catch empty_h
-  dir := ".draw/schemas"
-  if home.len > 0 {
-    dir = strings.format(arena, "{}/.draw/schemas", home)
-  }
+  if home.len > 0 { return strings.format(arena, "{}/.draw/schemas", home) }
+  return ".draw/schemas"
+}
+
+fn ensure_draw_schemas(arena: *mem.Arena) {
+  dir := draw_schemas_dir(arena)
+  stamp := strings.format(arena, "{}/.version", dir)
+  empty_b: []u8
+  cur := fs.read_all(arena, stamp, 64) catch empty_b
+  if bytes.equal(cur, Version) { return }
+  _ = install_draw_schemas(arena)
+}
+
+fn install_draw_schemas(arena: *mem.Arena) str {
+  dir := draw_schemas_dir(arena)
   _ = fs.make_directory_all(dir) catch {}
   _ = fs.write_all(strings.format(arena, "{}/stage.schema.dcf", dir), schemas.StageSchemaSrc) catch {}
   _ = fs.write_all(strings.format(arena, "{}/provisioner.schema.dcf", dir), schemas.ProvisionerSchemaSrc) catch {}
   _ = fs.write_all(strings.format(arena, "{}/recipe.schema.dcf", dir), schemas.RecipeSchemaSrc) catch {}
-  if home.len > 0 { return "~/.draw/schemas/recipe.schema.dcf" }
-  return strings.format(arena, "{}/recipe.schema.dcf", dir)
+  _ = fs.write_all(strings.format(arena, "{}/.version", dir), Version) catch {}
+  register_dcf_prefix(arena, "draw", dir)
+  return "$draw/recipe"
 }
 
 fn cmd_schemas(arena: *mem.Arena, _args: [][]const u8) i32 {
