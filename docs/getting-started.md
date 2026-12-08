@@ -11,6 +11,8 @@ mise use -g github:17robots/dcf@latest github:17robots/draw@latest
 draw --version
 ```
 
+Prebuilt releases cover Linux x86_64, Linux arm64 and macOS on Apple Silicon. On Linux it needs glibc 2.34+ (Debian 12, Ubuntu 22.04, Raspberry Pi OS bookworm or newer). Upgrade later with `draw self-update`.
+
 On first run (and automatically after every upgrade), Draw installs its DCF schemas into `~/.draw/schemas` and registers the `$draw` prefix in `~/.config/dcf/prefixes.dcf` so `dcf check` and `dcf lsp` work immediately.
 
 ## Quickstart

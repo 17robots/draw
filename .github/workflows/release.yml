@@ -44,7 +44,13 @@ jobs:
           dyn build . --release --output build/draw
           ./scripts/smoke.sh ./build/draw
 
-      - name: Package release archives (linux-x86_64 + macos-aarch64)
+      - name: Prepare linux-aarch64 cross sysroot
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user
+          echo "ARM_LIBRARY_PATH=$(./scripts/arm64_sysroot.sh "$RUNNER_TEMP/arm64-sysroot")" >> "$GITHUB_ENV"
+
+      - name: Package release archives (linux-x86_64, linux-aarch64, macos-aarch64)
         run: |
           # core/VERSION is the single source of truth (embedded into the binary).
           VERSION="$(tr -d '[:space:]' < core/VERSION)"
@@ -64,12 +70,21 @@ jobs:
           mkdir -p dist
           for pair in \
             "native:linux-x86_64" \
+            "aarch64-linux:linux-aarch64" \
             "aarch64-macos:macos-aarch64"; do
             IFS=':' read -r target label <<< "$pair"
             stage="dist/draw-${VERSION}-${label}"
             mkdir -p "$stage/bin" "$stage/docs"
             if [ "$target" = "native" ]; then
               cp build/draw "$stage/bin/draw"
+            elif [ "$target" = "aarch64-linux" ]; then
+              # Cross-compiled against a Debian 12 arm64 sysroot, then checked under qemu.
+              DYN_LIBRARY_PATH="$ARM_LIBRARY_PATH" dyn build . --release --target "$target" --output "$stage/bin/draw"
+              got="$(qemu-aarch64 -L "$RUNNER_TEMP/arm64-sysroot" "$stage/bin/draw" version | awk '{print $2}')"
+              if [ "$got" != "$VERSION" ]; then
+                echo "::error::linux-aarch64 draw reports '$got', expected $VERSION"
+                exit 1
+              fi
             else
               dyn build . --release --target "$target" --output "$stage/bin/draw"
             fi
