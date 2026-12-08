@@ -646,7 +646,7 @@ fn cmd_inspect(arena: *mem.Arena, args: [][]const u8) i32 {
   if bytes.equal(r.target, "oci") {
     cli := core.detect_oci_builder(arena)
     if cli.len > 0 {
-      cid := core.check_oci_cache(arena, cli, primary_tag, r.recipe_hash, ctx_h)
+      cid := core.check_oci_cache(arena, cli, primary_tag, r.recipe_hash, ctx_h, core.containerfile_render_hash(arena, r, ctx_h))
       if cid.len > 0 {
         console.println("Cache Status: HIT ({})", cid)
       } else {

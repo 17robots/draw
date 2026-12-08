@@ -29,6 +29,24 @@ fn test_parse_multistage_oci_recipe_and_render() {
   testing.expect(has_substr(cf, "LABEL draw.context_hash=\"abcdef0123456789\""), "context hash label stamped")
 }
 
+fn test_render_hash_label_tracks_rendered_output() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  loaded := parse_recipe_source(arena, "name = rh\ntarget = oci\nfrom = \"alpine:3.20\"\nrun = [\"echo one\"]\n", "rh.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  cf := render_containerfile(arena, &loaded.recipe, "00112233aabbccdd")
+  want := containerfile_render_hash(arena, &loaded.recipe, "00112233aabbccdd")
+  label := strings.format(arena, "LABEL draw.render_hash=\"{}\"\n", want)
+  testing.expect(bytes.ends_with(cf, label), "render hash label is stamped last")
+  testing.expect(bytes.equal(want, containerfile_render_hash(arena, &loaded.recipe, "00112233aabbccdd")), "render hash is deterministic")
+  testing.expect(!bytes.equal(want, containerfile_render_hash(arena, &loaded.recipe, "ffeeddccbbaa9988")), "render hash covers the context label")
+
+  other := parse_recipe_source(arena, "name = rh\ntarget = oci\nfrom = \"alpine:3.20\"\nrun = [\"echo two\"]\n", "rh.dcf")
+  testing.expect(other.ok, other.error)
+  testing.expect(!bytes.equal(want, containerfile_render_hash(arena, &other.recipe, "00112233aabbccdd")), "different rendered steps give a different render hash")
+}
+
 fn test_semantic_error_on_bad_copy_from_stage() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
