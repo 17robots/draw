@@ -429,6 +429,8 @@ pub fn build_oci_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *con
         context_hash: ctx_hash,
         platforms: plats,
       }
+      gate := enforce_recipe_sbom_policy(arena, recipe, primary_tag)
+      if gate.len > 0 { return BuildResult{ ok: false, target: "oci", primary_tag: primary_tag, error: gate } }
       if recipe.push || opts.force_push {
         if !push_oci_tags(arena, cli, recipe, tags, false, &res.error) {
           res.ok = false
@@ -531,6 +533,12 @@ pub fn build_oci_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *con
     if !run_verify_checks(arena, cli, primary_tag, recipe.verify, &ver_err) {
       return BuildResult{ ok: false, target: "oci", primary_tag: primary_tag, error: ver_err }
     }
+  }
+
+  // Supply-chain gate: scan the image and stop before pushing or signing when it fails.
+  if !is_multi_arch {
+    gate := enforce_recipe_sbom_policy(arena, recipe, primary_tag)
+    if gate.len > 0 { return BuildResult{ ok: false, target: "oci", primary_tag: primary_tag, error: gate } }
   }
 
   res := BuildResult{

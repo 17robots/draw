@@ -80,6 +80,21 @@ pub struct VmConfigSpec {
   from_oci: str,
 }
 
+/// Recipe-level supply-chain gate (`sbom { ... }`). `draw build` enforces it against the
+/// built image before pushing; `draw sbom` enforces it against the generated SBOM.
+pub struct SbomPolicySpec {
+  /// Substring patterns matched against "<name>=<version> <purl>" of every package.
+  deny: []str,
+  /// Maximum number of packages (0 = unlimited).
+  max_components: u32,
+  /// Fail when no OS package database is found, so a deny list cannot pass vacuously.
+  require_packages: bool,
+}
+
+pub fn sbom_policy_active(p: *const SbomPolicySpec) bool {
+  return p.deny.len > 0 || p.max_components > 0 || p.require_packages
+}
+
 pub struct VerifyCheckSpec {
   cmd: str,
   expect: str,
@@ -104,6 +119,7 @@ pub struct RecipeSpec {
   output_dcf: str,
   stages: []StageSpec,
   verify: []VerifyCheckSpec,
+  sbom_policy: SbomPolicySpec,
   vm: VmConfigSpec,
   provisioners: []ProvisionerSpec,
   canonical_dcf: str,
@@ -579,6 +595,16 @@ fn decode_recipe(arena: *mem.Arena, root: *const dcf.Value) LoadRecipeResult {
     }
   }
   rec.verify = ver_list.items
+
+  // Decode the supply-chain gate
+  sb_node := dcf.get(root, "sbom")
+  if dcf.kind(sb_node) == .Table {
+    rec.sbom_policy = SbomPolicySpec{
+      deny: decode_str_list(arena, dcf.get(sb_node, "deny")),
+      max_components: val_u32(dcf.get(sb_node, "max_components"), 0),
+      require_packages: val_bool(dcf.get(sb_node, "require_packages"), false),
+    }
+  }
 
   // Decode VM config
   vm_node := dcf.get(root, "vm")

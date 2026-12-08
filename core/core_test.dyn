@@ -502,3 +502,36 @@ fn test_spdx_sbom_lists_scanned_packages_and_stays_signed() {
   vr := verify_signature_file(arena, sig, pub_path)
   testing.expect(vr.ok && vr.sbom_verified, vr.error)
 }
+
+fn test_recipe_sbom_gate() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  _ = fs.make_directory_all(".draw/test") catch {}
+  path := ".draw/test/gated.dcf"
+  _ = fs.write_all(
+    path,
+    "name = \"gated\"\nfrom = \"alpine:3.20\"\nsbom = {\n  deny = [\"busybox\", \"pkg:apk/alpine/openssl@1.\"]\n  max_components = 3\n  require_packages = true\n}\n",
+  ) catch {}
+  loaded := load_recipe_file(arena, path)
+  testing.expect(loaded.ok, loaded.error)
+  pol := &loaded.recipe.sbom_policy
+  testing.expect(sbom_policy_active(pol), "sbom block activates the gate")
+  testing.expect(pol.deny.len == 2 && pol.max_components == 3 && pol.require_packages, "sbom block decoded")
+
+  scan := parse_package_scan(arena, "os|alpine|3.20.3\napk|musl|1.2.5-r0|x86_64|\napk|busybox|1.36.1-r29|x86_64|\napk|openssl|1.1.1w-r1|x86_64|\napk|zlib|1.3.1-r1|x86_64|\n")
+  res := check_package_policy(arena, &scan, pol)
+  testing.expect(!res.ok, "denied packages and size cap fail the gate")
+  testing.expect(res.violations.len == 3, "busybox, openssl@1.x and the size cap")
+
+  clean := parse_package_scan(arena, "os|alpine|3.20.3\napk|musl|1.2.5-r0|x86_64|\napk|openssl|3.3.2-r0|x86_64|\n")
+  testing.expect(check_package_policy(arena, &clean, pol).ok, "openssl 3 and musl pass")
+
+  empty_scan := PackageScan{}
+  none := check_package_policy(arena, &empty_scan, pol)
+  testing.expect(!none.ok && none.violations.len == 1, "require_packages fails an unscannable image")
+
+  plain := SbomPolicySpec{}
+  testing.expect(!sbom_policy_active(&plain), "no sbom block, no gate")
+  testing.expect(enforce_recipe_sbom_policy(arena, &RecipeSpec{}, "localhost/none:latest").len == 0, "no gate never scans")
+}

@@ -122,6 +122,28 @@ For OCI images, `draw build` (SPDX) and `draw sbom` (CycloneDX) run a shell in t
 
 Vulnerability scanners such as Grype, Trivy and Dependency-Track match these purls against distro advisories. Images without a shell (distroless, `scratch`) and `--dry-run` builds list only the base images. `draw sbom --no-inspect` skips the scan.
 
+### Package gates in the recipe
+
+An `sbom` block makes package rules part of the recipe, so every build enforces them:
+
+```dcf
+name = "api"
+from = "debian:12-slim"
+push = true
+tag  = "ghcr.io/acme/api:prod"
+
+sbom = {
+  deny = ["openssl=1.1", "pkg:deb/debian/curl@"]  // substrings of "<name>=<version> <purl>"
+  max_components = 400                             // most packages allowed (0 = unlimited)
+  require_packages = true                          // fail if no package database is found
+}
+```
+
+- `draw build` scans the built image and fails **before pushing or signing** when a rule is broken, listing every offending package.
+- `draw sbom` applies the same rules to the CycloneDX SBOM. `--deny-pkg`, `--max-components` and `--require-packages` add to the recipe's rules.
+- `require_packages` stops a deny list from passing silently on an image without a package database (`scratch`, distroless).
+- The build-time check covers single-architecture local builds. For multi-arch or `ssh://` remote builds, run `draw sbom` on the result.
+
 ```bash
 draw sign api.dcf --key ci.key
 draw verify .draw/pulse-api.sig.json --pub ci.key.pub

@@ -46,6 +46,16 @@ type StageStep = {
   run?: string min 1
 }
 
+type SbomPolicy = {
+  /// Packages that fail the gate: substring patterns matched against "<name>=<version> <purl>"
+  /// (e.g. "openssl=1.1", "busybox", "pkg:deb/debian/curl@").
+  deny?: [string min 1]
+  /// Fail when the image contains more than this many packages (0 = unlimited).
+  max_components: u32 = 0
+  /// Fail when no OS package database is found (scratch/distroless images), so a deny list cannot pass vacuously.
+  require_packages: bool = false
+}
+
 type VerifyCheck = {
   /// Shell command executed inside the built image (`sh -c <cmd>`).
   cmd: string min 1
@@ -152,6 +162,11 @@ healthcheck?: string min 1 | StageHealthcheck
 
 /// Post-build smoke tests executed against the built OCI image before pushing or signing.
 verify?: [string min 1 | VerifyCheck]
+
+/// Supply-chain gate over the image's OS packages. `draw build` scans the built image and fails before
+/// pushing or signing when it is violated; `draw sbom` applies it (plus any CLI flags) to the SBOM.
+/// Single-arch local OCI builds only; for multi-arch or remote builds run `draw sbom` after the build.
+sbom?: SbomPolicy
 
 /// VM builder configuration (required when `target = aws_ami | gcp_image | qemu`).
 vm?: VmTargetConfig

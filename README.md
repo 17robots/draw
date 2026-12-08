@@ -45,7 +45,7 @@ draw history
 ## Enterprise Supply Chain (v0.9+)
 
 - **DSSE SLSA v1.0 Provenance**: `draw sign` emits standard DSSE (`application/vnd.in-toto+json`) SLSA v1.0 provenance (`.draw/<name>.slsa.intoto.json`), pushes OCI 1.1 `<tag>.att` referrers (`--push`), and verifies via `draw verify --provenance`.
-- **SPDX 2.3 & CycloneDX 1.5 SBOM Policy Gates**: `draw sbom app.dcf --deny-pkg openssl=1.0 --max-components 50`.
+- **SPDX 2.3 & CycloneDX 1.5 SBOM Policy Gates**: an `sbom { deny = [...] }` block in the recipe blocks bad packages before push; `draw sbom app.dcf --deny-pkg openssl=1.0 --max-components 50` checks ad hoc.
 - **Quick Install**: `curl -fsSL https://raw.githubusercontent.com/17robots/draw/main/scripts/install.sh | bash`
 
 ## Documentation

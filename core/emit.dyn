@@ -510,6 +510,11 @@ pub struct SbomPolicyResult {
 // - `deny_pkgs`: list of forbidden package name/version substrings (e.g., "openssl=1.0", "curl", "busybox")
 // - `max_components`: fail if total SBOM components exceed this cap (0 = unlimited)
 pub fn check_sbom_policy(arena: *mem.Arena, sbom_path: str, deny_pkgs: []str, max_components: usize) SbomPolicyResult {
+  return check_sbom_policy_ext(arena, sbom_path, deny_pkgs, max_components, false)
+}
+
+// Like check_sbom_policy; `require_packages` also fails when the SBOM lists no apk/deb/rpm packages.
+pub fn check_sbom_policy_ext(arena: *mem.Arena, sbom_path: str, deny_pkgs: []str, max_components: usize, require_packages: bool) SbomPolicyResult {
   vlist := array.make<str>(arena)
   raw := fs.read_all(arena, sbom_path, 16 * mem.MiB) catch {
     array.push(&vlist, strings.format(arena, "cannot read SBOM '{}'", sbom_path))
@@ -521,6 +526,7 @@ pub fn check_sbom_policy(arena: *mem.Arena, sbom_path: str, deny_pkgs: []str, ma
   }
   comps := json.object_get(doc, "components")
   total: usize = 0
+  os_pkgs: usize = 0
   if json.is_array(comps) {
     total = json.count(comps)
     if max_components > 0 && total > max_components {
@@ -531,6 +537,7 @@ pub fn check_sbom_policy(arena: *mem.Arena, sbom_path: str, deny_pkgs: []str, ma
       cname := json.get<str>(item, "name") catch ""
       cver := json.get<str>(item, "version") catch ""
       cpurl := json.get<str>(item, "purl") catch ""
+      if bytes.starts_with(cpurl, "pkg:apk/") || bytes.starts_with(cpurl, "pkg:deb/") || bytes.starts_with(cpurl, "pkg:rpm/") { os_pkgs += 1 }
       full_id := strings.format(arena, "{}={} {}", cname, cver, cpurl)
       for pat in deny_pkgs {
         if pat.len > 0 && bytes.contains(full_id, pat) {
@@ -540,11 +547,46 @@ pub fn check_sbom_policy(arena: *mem.Arena, sbom_path: str, deny_pkgs: []str, ma
       item = item.next
     }
   }
+  if require_packages && os_pkgs == 0 {
+    array.push(&vlist, "no OS packages found in the SBOM (policy require_packages = true)")
+  }
   return SbomPolicyResult{
     ok: vlist.items.len == 0,
     components: total,
     violations: vlist.items,
   }
+}
+
+/// Applies a recipe's `sbom { ... }` gate to a live package scan of the built image.
+pub fn check_package_policy(arena: *mem.Arena, scan: *const PackageScan, policy: *const SbomPolicySpec) SbomPolicyResult {
+  vlist := array.make<str>(arena)
+  total := scan.packages.len
+  if policy.require_packages && total == 0 {
+    array.push(&vlist, "no OS package database found in the image (policy require_packages = true)")
+  }
+  if policy.max_components > 0 && total > policy.max_components {
+    array.push(&vlist, strings.format(arena, "image has {} packages, more than policy max_components {}", total, policy.max_components))
+  }
+  for i in 0..scan.packages.len {
+    p := &scan.packages[i]
+    full_id := strings.format(arena, "{}={} {}", p.name, p.version, os_package_purl(arena, scan, p))
+    for pat in policy.deny {
+      if pat.len > 0 && bytes.contains(full_id, pat) {
+        array.push(&vlist, strings.format(arena, "denied package '{}' (version '{}') matches policy pattern '{}'", p.name, p.version, pat))
+      }
+    }
+  }
+  return SbomPolicyResult{ ok: vlist.items.len == 0, components: total, violations: vlist.items }
+}
+
+/// Scans the locally built `image_tag` and enforces the recipe's `sbom { ... }` gate.
+/// Returns "" when the recipe has no gate or it passes, otherwise the joined violations.
+pub fn enforce_recipe_sbom_policy(arena: *mem.Arena, recipe: *const RecipeSpec, image_tag: str) str {
+  if !sbom_policy_active(&recipe.sbom_policy) { return "" }
+  scan := scan_live_oci_packages(arena, image_tag)
+  pol := check_package_policy(arena, &scan, &recipe.sbom_policy)
+  if pol.ok { return "" }
+  return strings.format(arena, "SBOM policy violated: {}", strings.join(arena, pol.violations, "; "))
 }
 
 pub struct PruneResult {

@@ -673,7 +673,7 @@ fn cmd_history(arena: *mem.Arena, _args: [][]const u8) i32 {
 fn cmd_sbom(arena: *mem.Arena, args: [][]const u8) i32 {
   path := first_positional(args)
   if path.len == 0 {
-    console.eprintln("usage: draw sbom <image.dcf> [--out FILE] [--push] [--no-inspect] [--no-tls-verify]")
+    console.eprintln("usage: draw sbom <image.dcf> [--out FILE] [--push] [--no-inspect] [--no-tls-verify] [--deny-pkg PAT]... [--max-components N] [--require-packages]")
     return 2
   }
   loaded := core.load_recipe_file(arena, path)
@@ -700,20 +700,18 @@ fn cmd_sbom(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("error: {}", sb.error)
     return 1
   }
-  if has_flag(args, "--push") {
-    tls_v := r.tls_verify && !has_flag(args, "--no-tls-verify")
-    if !core.push_oci_sbom(arena, tag, sb.path, tls_v) {
-      console.eprintln("error: failed to push CycloneDX SBOM for '{}'", tag)
-      return 1
-    }
-    console.println("pushed OCI CycloneDX SBOM -> {}.sbom", tag)
-  }
   console.println("wrote CycloneDX 1.5 SBOM -> {} ({} component(s), sha256={})", sb.path, sb.components, sb.sha256)
-  deny_pkgs := collect_multi_flag(arena, args, "--deny-pkg")
+  // The recipe's `sbom { ... }` gate always applies; CLI flags add to it.
+  deny_list := array.make<str>(arena)
+  for d in r.sbom_policy.deny { array.push(&deny_list, d) }
+  for d in collect_multi_flag(arena, args, "--deny-pkg") { array.push(&deny_list, d) }
+  deny_pkgs := deny_list.items
   max_c_str := find_flag(args, "--max-components", "0")
   max_c := parse.value<usize>(max_c_str) catch 0
-  if deny_pkgs.len > 0 || max_c > 0 {
-    pol := core.check_sbom_policy(arena, sb.path, deny_pkgs, max_c)
+  if max_c == 0 { max_c = r.sbom_policy.max_components }
+  require_pkgs := r.sbom_policy.require_packages || has_flag(args, "--require-packages")
+  if deny_pkgs.len > 0 || max_c > 0 || require_pkgs {
+    pol := core.check_sbom_policy_ext(arena, sb.path, deny_pkgs, max_c, require_pkgs)
     if !pol.ok {
       for v in pol.violations {
         console.eprintln("SBOM POLICY VIOLATION: {}", v)
@@ -721,6 +719,14 @@ fn cmd_sbom(arena: *mem.Arena, args: [][]const u8) i32 {
       return 1
     }
     console.println("SBOM policy check PASSED ({} component(s))", pol.components)
+  }
+  if has_flag(args, "--push") {
+    tls_v := r.tls_verify && !has_flag(args, "--no-tls-verify")
+    if !core.push_oci_sbom(arena, tag, sb.path, tls_v) {
+      console.eprintln("error: failed to push CycloneDX SBOM for '{}'", tag)
+      return 1
+    }
+    console.println("pushed OCI CycloneDX SBOM -> {}.sbom", tag)
   }
   return 0
 }
