@@ -112,6 +112,16 @@ draw bake bake.dcf --push --sign
 
 Every build writes a standard **SPDX 2.3 JSON SBOM** to `.draw/<name>.sbom.json`, emits a typed `output_dcf` file, and (when `sign = true` or `draw sign` is run) produces a pure-Dyn RFC 8032 **Ed25519 attestation** (`.draw/<name>.sig.json`) verifiable offline with `draw verify`:
 
+### What the SBOMs list
+
+For OCI images, `draw build` (SPDX) and `draw sbom` (CycloneDX) run a shell in the built image and read its package database (`apk`, `dpkg` or `rpm`) and `/etc/os-release`. Each SBOM then lists:
+
+- the base image of every stage,
+- the operating system, for example `debian 12`,
+- every installed package with its own name and version, and a distro [purl](https://github.com/package-url/purl-spec) such as `pkg:deb/debian/bsdutils@1%3A2.38.1-5%2Bdeb12u3?arch=amd64&distro=debian-12`.
+
+Vulnerability scanners such as Grype, Trivy and Dependency-Track match these purls against distro advisories. Images without a shell (distroless, `scratch`) and `--dry-run` builds list only the base images. `draw sbom --no-inspect` skips the scan.
+
 ```bash
 draw sign api.dcf --key ci.key
 draw verify .draw/pulse-api.sig.json --pub ci.key.pub

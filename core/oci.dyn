@@ -743,7 +743,11 @@ pub fn finalize_build(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const
     }
     res.emitted_dcf_path = emit_path
   }
-  res.sbom_path = write_sbom(arena, recipe, &res)
+  scan := PackageScan{}
+  if bytes.equal(res.target, "oci") && !opts.dry_run && res.primary_tag.len > 0 {
+    scan = scan_live_oci_packages(arena, res.primary_tag)
+  }
+  res.sbom_path = write_sbom(arena, recipe, &res, &scan)
   if recipe.sign || opts.force_sign || opts.sign_key.len > 0 {
     kpath := opts.sign_key
     if kpath.len == 0 { kpath = recipe.signing_key }

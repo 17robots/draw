@@ -13,7 +13,8 @@ use core "../core"
 use dcf "../deps/dcf"
 use schemas "../schemas"
 
-pub const Version: str = "0.10.0"
+// Single source of truth lives in core so SBOMs and provenance match `draw version`.
+pub const Version: str = core.DrawVersion
 
 pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if args.len < 2 {
@@ -461,7 +462,9 @@ fn cmd_sign(arena: *mem.Arena, args: [][]const u8) i32 {
     sbom_path: sbom_path,
   }
   if !fs.exists(sbom_path) {
-    res.sbom_path = core.write_sbom(arena, r, &res)
+    scan := core.PackageScan{}
+    if bytes.equal(r.target, "oci") { scan = core.scan_live_oci_packages(arena, tag) }
+    res.sbom_path = core.write_sbom(arena, r, &res, &scan)
   }
   kpath := find_flag(args, "--key", r.signing_key)
   sig_path := core.sign_build_result(arena, r.name, &res, kpath) catch {

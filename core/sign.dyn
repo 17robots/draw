@@ -203,7 +203,7 @@ pub fn write_slsa_provenance(arena: *mem.Arena, recipe_name: str, res: *const Bu
 
   stmt := strings.format(
     arena,
-    "{{\"_type\":\"https://in-toto.io/Statement/v1\",\"subject\":[{{\"name\":{},\"digest\":{{\"sha256\":{}}}}}],\"predicateType\":\"https://slsa.dev/provenance/v1\",\"predicate\":{{\"buildDefinition\":{{\"buildType\":\"https://draw.17robots.com/recipe/v1\",\"externalParameters\":{{\"recipe\":{},\"target\":{},\"recipe_hash\":{},\"context_hash\":{}}},\"resolvedDependencies\":{}}},\"runDetails\":{{\"builder\":{{\"id\":\"https://17robots.com/draw/v0.9.0\"}},\"metadata\":{{\"invocationId\":{},\"finishedOn\":{}}}}}}}}}",
+    "{{\"_type\":\"https://in-toto.io/Statement/v1\",\"subject\":[{{\"name\":{},\"digest\":{{\"sha256\":{}}}}}],\"predicateType\":\"https://slsa.dev/provenance/v1\",\"predicate\":{{\"buildDefinition\":{{\"buildType\":\"https://draw.17robots.com/recipe/v1\",\"externalParameters\":{{\"recipe\":{},\"target\":{},\"recipe_hash\":{},\"context_hash\":{}}},\"resolvedDependencies\":{}}},\"runDetails\":{{\"builder\":{{\"id\":{}}},\"metadata\":{{\"invocationId\":{},\"finishedOn\":{}}}}}}}}}",
     json.write_string(arena, subj_name),
     json.write_string(arena, subj_sha),
     json.write_string(arena, recipe_name),
@@ -211,6 +211,7 @@ pub fn write_slsa_provenance(arena: *mem.Arena, recipe_name: str, res: *const Bu
     json.write_string(arena, res.recipe_hash),
     json.write_string(arena, res.context_hash),
     deps_json,
+    json.write_string(arena, strings.format(arena, "https://17robots.com/draw/v{}", DrawVersion)),
     json.write_string(arena, inv_id),
     json.write_string(arena, ts_iso),
   )
