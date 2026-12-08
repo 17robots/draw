@@ -30,6 +30,9 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
     console.println("draw {}", core.draw_version())
     return 0
   }
+  if bytes.equal(cmd, "self-update") {
+    return core.run_self_update(arena, "17robots/draw", "draw", core.draw_version(), rest, "")
+  }
   ensure_draw_schemas(arena)
   if bytes.equal(cmd, "init") { return cmd_init(arena, rest) }
   if bytes.equal(cmd, "import") { return cmd_import(arena, rest) }
@@ -70,6 +73,7 @@ fn print_usage() {
   console.println("  draw inspect  <image.dcf>                                        Show hashes & cache status")
   console.println("  draw history                                                     Show past builds (.draw/history.log)")
   console.println("  draw version                                                     Print version")
+  console.println("  draw self-update [VERSION] [--check] [--force]                   Upgrade draw to the latest release")
 }
 
 fn has_flag(args: [][]const u8, name: str) bool {

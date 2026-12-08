@@ -24,6 +24,9 @@ Single native binary replacing both **Dockerfiles** and **HashiCorp Packer** wit
 # Build & install to ~/.local/bin/draw (+ install schemas for dcf lsp)
 just install
 
+# Upgrade later to the newest release (SHA-256 verified; mise installs use `mise upgrade`)
+draw self-update            # or: draw self-update --check, draw self-update 1.2.3
+
 # Scaffold a starter recipe (oci | aws_ami | gcp_image | qemu)
 draw init image.dcf
 # or convert an existing Dockerfile:
