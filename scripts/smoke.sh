@@ -73,7 +73,7 @@ stages = [
 ]
 EOF
 
-(cd "$TMP/app" && "$DRAW" render image.dcf | grep -q "COPY --from=builder")
+(cd "$TMP/app" && "$DRAW" render image.dcf | grep "COPY --from=builder" >/dev/null)
 (cd "$TMP/app" && "$DRAW" build image.dcf)
 OUT=$("$OCI_CLI" run --rm "$IMG_TAG")
 echo "Container output: $OUT"
@@ -86,7 +86,7 @@ grep -q "IMAGE = \"$IMG_TAG\"" "$TMP/generated/image.dcf"
 # Verify 2nd build hits content-addressed cache immediately!
 CACHE_OUT=$(cd "$TMP/app" && "$DRAW" build image.dcf)
 echo "$CACHE_OUT"
-echo "$CACHE_OUT" | grep -q "cached (up-to-date)"
+echo "$CACHE_OUT" | grep "cached (up-to-date)" >/dev/null
 
 echo "==> 4. Packer-style AWS AMI (SigV4 + polling) & GCP Image (builder VM + startup-script) baking"
 python3 - "$TMP/mock.log" <<'PY' &
@@ -188,7 +188,7 @@ grep -q "DELETE /compute/v1/projects/demo-proj/zones/us-central1-a/instances/" "
 echo "==> 5. SPDX 2.3 SBOM + Pure-Dyn Ed25519 sign/verify + parallel draw bake"
 grep -q '"spdxVersion":"SPDX-2.3"' "$TMP/app/.draw/smoke-oci.sbom.json"
 (cd "$TMP/app" && "$DRAW" sign image.dcf --key "$TMP/ci.key")
-(cd "$TMP/app" && "$DRAW" verify .draw/smoke-oci.sig.json --pub "$TMP/ci.key.pub" | grep -q "VERIFIED:")
+(cd "$TMP/app" && "$DRAW" verify .draw/smoke-oci.sig.json --pub "$TMP/ci.key.pub" | grep "VERIFIED:" >/dev/null)
 
 cat <<EOF > "$TMP/bake.dcf"
 name = smoke-bake
@@ -203,7 +203,7 @@ targets {
   }
 }
 EOF
-(cd "$TMP" && "$DRAW" bake bake.dcf --dry-run --sign --key "$TMP/ci.key" | grep -q "bake 'smoke-bake' complete (2 target(s))")
+(cd "$TMP" && "$DRAW" bake bake.dcf --dry-run --sign --key "$TMP/ci.key" | grep "bake 'smoke-bake' complete (2 target(s))" >/dev/null)
 
 echo "==> 6. History"
 (cd "$TMP/app" && "$DRAW" history)
