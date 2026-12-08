@@ -23,6 +23,18 @@ jobs:
             -C "$RUNNER_TEMP/dyn" --strip-components 1
           echo "$RUNNER_TEMP/dyn/bin" >> "$GITHUB_PATH"
 
+      - name: Install DCF
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DCF_VERSION: 0.12.1
+        run: |
+          gh release download "v$DCF_VERSION" -R 17robots/dcf \
+            -p "dcf-$DCF_VERSION-linux-x86_64.tar.gz" -D "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/dcf"
+          tar -xzf "$RUNNER_TEMP/dcf-$DCF_VERSION-linux-x86_64.tar.gz" \
+            -C "$RUNNER_TEMP/dcf" --strip-components 1
+          echo "$RUNNER_TEMP/dcf/bin" >> "$GITHUB_PATH"
+
       - name: Check, test and build
         run: |
           dyn vet .
@@ -62,6 +74,18 @@ jobs:
           tar -xzf "$RUNNER_TEMP/dyn-$DYN_VERSION-macos-aarch64.tar.gz" \
             -C "$RUNNER_TEMP/dyn" --strip-components 1
           echo "$RUNNER_TEMP/dyn/bin" >> "$GITHUB_PATH"
+
+      - name: Install DCF
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DCF_VERSION: 0.12.1
+        run: |
+          gh release download "v$DCF_VERSION" -R 17robots/dcf \
+            -p "dcf-$DCF_VERSION-macos-aarch64.tar.gz" -D "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/dcf"
+          tar -xzf "$RUNNER_TEMP/dcf-$DCF_VERSION-macos-aarch64.tar.gz" \
+            -C "$RUNNER_TEMP/dcf" --strip-components 1
+          echo "$RUNNER_TEMP/dcf/bin" >> "$GITHUB_PATH"
 
       - name: Test and build
         run: |

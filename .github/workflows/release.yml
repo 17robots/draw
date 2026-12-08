@@ -113,6 +113,18 @@ jobs:
           name: draw-dist
           path: dist
 
+      - name: Install DCF
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DCF_VERSION: 0.12.1
+        run: |
+          gh release download "v$DCF_VERSION" -R 17robots/dcf \
+            -p "dcf-$DCF_VERSION-linux-aarch64.tar.gz" -D "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/dcf"
+          tar -xzf "$RUNNER_TEMP/dcf-$DCF_VERSION-linux-aarch64.tar.gz" \
+            -C "$RUNNER_TEMP/dcf" --strip-components 1
+          echo "$RUNNER_TEMP/dcf/bin" >> "$GITHUB_PATH"
+
       - name: Run smoke suite natively on arm64
         run: |
           (cd dist && sha256sum -c SHA256SUMS.txt)
