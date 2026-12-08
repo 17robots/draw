@@ -211,7 +211,7 @@ pub fn write_slsa_provenance(arena: *mem.Arena, recipe_name: str, res: *const Bu
     json.write_string(arena, res.recipe_hash),
     json.write_string(arena, res.context_hash),
     deps_json,
-    json.write_string(arena, strings.format(arena, "https://17robots.com/draw/v{}", DrawVersion)),
+    json.write_string(arena, strings.format(arena, "https://17robots.com/draw/v{}", draw_version())),
     json.write_string(arena, inv_id),
     json.write_string(arena, ts_iso),
   )

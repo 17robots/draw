@@ -495,7 +495,7 @@ fn test_spdx_sbom_lists_scanned_packages_and_stays_signed() {
   testing.expect(has_substr(txt, "\"SPDXRef-OS\""), "SPDX has OS package")
   testing.expect(has_substr(txt, "\"referenceLocator\":\"pkg:apk/alpine/musl@1.2.5-r0?arch=x86_64&distro=alpine-3.20.3\""), "SPDX package carries purl")
   testing.expect(has_substr(txt, "\"relatedSpdxElement\":\"SPDXRef-Package-0\""), "artifact CONTAINS package")
-  testing.expect(has_substr(txt, strings.format(arena, "Tool: draw-{}", DrawVersion)), "SPDX creator uses current version")
+  testing.expect(has_substr(txt, strings.format(arena, "Tool: draw-{}", draw_version())), "SPDX creator uses current version")
 
   sig := sign_build_result(arena, "spdx-pkgs", &res, key_path) catch ""
   testing.expect(sig.len > 0, "signing succeeds")
