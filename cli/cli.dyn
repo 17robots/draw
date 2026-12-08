@@ -63,14 +63,14 @@ fn print_usage() {
   console.println("  draw schemas  [install]                                          Install DCF schemas for dcf lsp")
   console.println("  draw validate <image.dcf>                                        Validate recipe & stage graph")
   console.println("  draw render   <image.dcf>                                        Print compiled Containerfile / cloud-init")
-  console.println("  draw build    <image.dcf> [--platform P] [--cache-from C] [--cache-to C] [--sign] [--key K] [--push] [--no-cache] [--dry-run]")
+  console.println("  draw build    <image.dcf> [--arg K=V] [--platform P] [--cache-from C] [--cache-to C] [--sign] [--key K] [--push] [--no-cache] [--dry-run] [--allow-unenforced-policy]")
   console.println("  draw bake     [bake.dcf] [--target NAME] [--push] [--sign] [--dry-run]  Build multiple recipes in parallel waves")
-  console.println("  draw sign     <image.dcf> [--key PATH] [--push]                  Sign artifact & DSSE SLSA v1.0 provenance")
-  console.println("  draw verify   <sig|slsa.intoto.json|image> [--provenance] [--pub KEY]  Verify Ed25519 signature / DSSE SLSA v1.0")
+  console.println("  draw sign     <image.dcf> [--key PATH] [--push]                  Sign the built image's digest & DSSE SLSA v1.0 provenance")
+  console.println("  draw verify   <sig|slsa.intoto.json|image> --pub KEY [--provenance] [--skip-sbom]  Verify Ed25519 signature / DSSE SLSA v1.0")
   console.println("  draw sbom     <image.dcf> [--out FILE] [--push] [--deny-pkg P] [--max-components N]  CycloneDX 1.5 SBOM & policy gate")
   console.println("  draw prune    [--keep 20] [--images]                             Clean stale .draw scratch files & history")
   console.println("  draw watch    <image.dcf> [--interval MS] [--push] [--emit-dcf PATH] [--once]")
-  console.println("  draw inspect  <image.dcf>                                        Show hashes & cache status")
+  console.println("  draw inspect  <image.dcf> [build flags]                          Show hashes & cache status")
   console.println("  draw history                                                     Show past builds (.draw/history.log)")
   console.println("  draw version                                                     Print version")
   console.println("  draw self-update [VERSION] [--check] [--force]                   Upgrade draw to the latest release")
@@ -174,6 +174,32 @@ fn collect_cli_secrets(arena: *mem.Arena, args: [][]const u8) []str {
     i += 1
   }
   return list.items
+}
+
+// Build options from the command line. `draw build`, `bake`, `render`, `inspect` and `watch` share
+// them so the cache key `inspect` reports matches the one `build` uses for the same flags.
+fn build_opts_from_args(arena: *mem.Arena, args: [][]const u8) core.BuildOptions {
+  return core.BuildOptions{
+    cli_args: collect_cli_args(arena, args),
+    cli_secrets: collect_cli_secrets(arena, args),
+    cli_platforms: collect_multi_flag(arena, args, "--platform"),
+    cli_cache_from: collect_multi_flag(arena, args, "--cache-from"),
+    cli_cache_to: collect_multi_flag(arena, args, "--cache-to"),
+    remote_builder: find_flag(args, "--builder", ""),
+    force_push: has_flag(args, "--push"),
+    force_sign: has_flag(args, "--sign"),
+    sign_key: find_flag(args, "--key", ""),
+    no_cache: has_flag(args, "--no-cache"),
+    dry_run: has_flag(args, "--dry-run"),
+    emit_dcf_override: find_flag(args, "--emit-dcf", ""),
+    allow_unenforced_policy: has_flag(args, "--allow-unenforced-policy"),
+  }
+}
+
+// The output DCF path a build with these options excludes from the context hash.
+fn effective_emit_path(r: *const core.RecipeSpec, opts: *const core.BuildOptions) str {
+  if opts.emit_dcf_override.len > 0 { return opts.emit_dcf_override }
+  return r.output_dcf
 }
 
 fn register_dcf_prefix(arena: *mem.Arena, prefix_name: str, schema_dir: str) {
@@ -340,8 +366,9 @@ fn cmd_render(arena: *mem.Arena, args: [][]const u8) i32 {
     return 1
   }
   if bytes.equal(loaded.recipe.target, "oci") {
-    ctx_h := core.hash_context_dir_with_ignores(arena, loaded.recipe.context, loaded.recipe.output_dcf, loaded.recipe.ignore)
-    console.print("{}", core.render_containerfile(arena, &loaded.recipe, ctx_h))
+    opts := build_opts_from_args(arena, args)
+    ctx_h := core.hash_context_dir_with_ignores(arena, loaded.recipe.context, effective_emit_path(&loaded.recipe, &opts), loaded.recipe.ignore)
+    console.print("{}", core.render_containerfile(arena, &loaded.recipe, ctx_h, &opts))
   } else {
     console.print("{}", core.render_vm_provision_script(arena, &loaded.recipe))
   }
@@ -359,25 +386,15 @@ fn cmd_build(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("error: {}", loaded.error)
     return 1
   }
-  opts := core.BuildOptions{
-    cli_args: collect_cli_args(arena, args),
-    cli_secrets: collect_cli_secrets(arena, args),
-    cli_platforms: collect_multi_flag(arena, args, "--platform"),
-    cli_cache_from: collect_multi_flag(arena, args, "--cache-from"),
-    cli_cache_to: collect_multi_flag(arena, args, "--cache-to"),
-    remote_builder: find_flag(args, "--builder", ""),
-    force_push: has_flag(args, "--push"),
-    force_sign: has_flag(args, "--sign"),
-    sign_key: find_flag(args, "--key", ""),
-    no_cache: has_flag(args, "--no-cache"),
-    dry_run: has_flag(args, "--dry-run"),
-    emit_dcf_override: find_flag(args, "--emit-dcf", ""),
-  }
+  opts := build_opts_from_args(arena, args)
   res := core.BuildResult{}
   if bytes.equal(loaded.recipe.target, "oci") {
     res = core.build_oci_recipe(arena, &loaded.recipe, &opts)
   } else {
     res = core.build_vm_recipe(arena, &loaded.recipe, &opts)
+  }
+  if res.warning.len > 0 {
+    console.eprintln("warning: {}", res.warning)
   }
   if !res.ok {
     console.eprintln("build failed: {}", res.error)
@@ -408,22 +425,12 @@ fn cmd_bake(arena: *mem.Arena, args: [][]const u8) i32 {
     return 1
   }
   selected := collect_multi_flag(arena, args, "--target")
-  opts := core.BuildOptions{
-    cli_args: collect_cli_args(arena, args),
-    cli_secrets: collect_cli_secrets(arena, args),
-    cli_platforms: collect_multi_flag(arena, args, "--platform"),
-    cli_cache_from: collect_multi_flag(arena, args, "--cache-from"),
-    cli_cache_to: collect_multi_flag(arena, args, "--cache-to"),
-    remote_builder: find_flag(args, "--builder", ""),
-    force_push: has_flag(args, "--push"),
-    force_sign: has_flag(args, "--sign"),
-    sign_key: find_flag(args, "--key", ""),
-    no_cache: has_flag(args, "--no-cache"),
-    dry_run: has_flag(args, "--dry-run"),
-    emit_dcf_override: find_flag(args, "--emit-dcf", ""),
-  }
+  opts := build_opts_from_args(arena, args)
   run_res := core.run_bake(arena, &loaded.bake, selected, &opts)
   for tr in run_res.results {
+    if tr.result.warning.len > 0 {
+      console.eprintln("  [warn] {}: {}", tr.target_name, tr.result.warning)
+    }
     if tr.result.ok {
       console.println("  [ok] {} -> {} ({})", tr.target_name, tr.result.primary_tag, tr.result.artifact_id)
     } else {
@@ -441,7 +448,7 @@ fn cmd_bake(arena: *mem.Arena, args: [][]const u8) i32 {
 fn cmd_sign(arena: *mem.Arena, args: [][]const u8) i32 {
   path := first_positional(args)
   if path.len == 0 {
-    console.eprintln("usage: draw sign <image.dcf> [--key PATH]")
+    console.eprintln("usage: draw sign <image.dcf> [--key PATH] [--push] [--no-tls-verify]")
     return 2
   }
   loaded := core.load_recipe_file(arena, path)
@@ -450,22 +457,48 @@ fn cmd_sign(arena: *mem.Arena, args: [][]const u8) i32 {
     return 1
   }
   r := &loaded.recipe
+  if !bytes.equal(r.target, "oci") {
+    console.eprintln("error: draw sign signs OCI images; sign '{}' ({}) with `draw build --sign`", r.name, r.target)
+    return 1
+  }
   ctx_h := core.hash_context_dir_with_ignores(arena, r.context, r.output_dcf, r.ignore)
   tag: str = strings.format(arena, "localhost/{}:latest", r.name)
   if r.tags.len > 0 { tag = r.tags[0] }
+  push := has_flag(args, "--push")
+  tls_v := r.tls_verify && !has_flag(args, "--no-tls-verify")
+
+  // Sign the image's content digest: the registry manifest digest when attaching to a registry
+  // (what `draw verify <image>` checks against), else the local image's.
+  digest: str = ""
+  if push {
+    digest = core.oci_resolve_manifest_digest(arena, tag, tls_v)
+    if digest.len == 0 {
+      console.eprintln("error: cannot resolve the registry digest of '{}'; push the image first (draw build --push)", tag)
+      return 1
+    }
+  } else {
+    cli := core.detect_oci_builder(arena)
+    digest = core.resolve_local_image_digest(arena, cli, tag)
+    if digest.len == 0 {
+      console.eprintln("error: cannot resolve the digest of image '{}'; build it first (draw build {}) — draw signs the image digest, never a tag or recipe hash", tag, path)
+      return 1
+    }
+  }
+
   sbom_path := strings.format(arena, ".draw/{}.sbom.json", r.name)
   res := core.BuildResult{
     ok: true,
     target: r.target,
     primary_tag: tag,
-    artifact_id: r.recipe_hash,
+    image_digest: digest,
+    artifact_id: digest,
     recipe_hash: r.recipe_hash,
     context_hash: ctx_h,
     sbom_path: sbom_path,
+    pushed: push,
   }
   if !fs.exists(sbom_path) {
-    scan := core.PackageScan{}
-    if bytes.equal(r.target, "oci") { scan = core.scan_live_oci_packages(arena, tag) }
+    scan := core.scan_live_oci_packages(arena, tag, "")
     res.sbom_path = core.write_sbom(arena, r, &res, &scan)
   }
   kpath := find_flag(args, "--key", r.signing_key)
@@ -476,23 +509,26 @@ fn cmd_sign(arena: *mem.Arena, args: [][]const u8) i32 {
   empty_kp := core.SigningKeypair{}
   kp := core.ensure_signing_key(arena, kpath) catch empty_kp
   prov_path := strings.format(arena, ".draw/{}.slsa.intoto.json", r.name)
-  if has_flag(args, "--push") {
-    tls_v := r.tls_verify && !has_flag(args, "--no-tls-verify")
-    if !core.push_oci_attestation(arena, tag, sig_path, tls_v) {
-      console.eprintln("error: failed to push OCI attestation for '{}'", tag)
+  if push {
+    perr := core.push_oci_attestation(arena, tag, digest, sig_path, tls_v)
+    if perr.len > 0 {
+      console.eprintln("error: failed to push OCI attestation for '{}': {}", tag, perr)
       return 1
     }
     console.println("pushed OCI attestation -> {}.sig", tag)
     if fs.exists(prov_path) {
-      if core.push_oci_provenance(arena, tag, prov_path, tls_v) {
-        console.println("pushed OCI DSSE SLSA v1.0 provenance -> {}.att", tag)
+      prerr := core.push_oci_provenance(arena, tag, digest, prov_path, tls_v)
+      if prerr.len > 0 {
+        console.eprintln("error: failed to push OCI provenance for '{}': {}", tag, prerr)
+        return 1
       }
+      console.println("pushed OCI DSSE SLSA v1.0 provenance -> {}.att", tag)
     }
   }
   if fs.exists(prov_path) {
-    console.println("signed '{}' -> {} + {} (pubkey={})", r.name, sig_path, prov_path, kp.pub_path)
+    console.println("signed '{}' {} -> {} + {} (pubkey={})", r.name, digest, sig_path, prov_path, kp.pub_path)
   } else {
-    console.println("signed '{}' -> {} (pubkey={})", r.name, sig_path, kp.pub_path)
+    console.println("signed '{}' {} -> {} (pubkey={})", r.name, digest, sig_path, kp.pub_path)
   }
   return 0
 }
@@ -500,23 +536,33 @@ fn cmd_sign(arena: *mem.Arena, args: [][]const u8) i32 {
 fn cmd_verify(arena: *mem.Arena, args: [][]const u8) i32 {
   sig_path := first_positional(args)
   if sig_path.len == 0 {
-    console.eprintln("usage: draw verify <sig.json|slsa.intoto.json|registry/repo:tag> [--provenance] [--pub KEY_PATH_OR_B64] [--no-tls-verify]")
+    console.eprintln("usage: draw verify <sig.json|slsa.intoto.json|registry/repo:tag> --pub KEY_PATH_OR_B64 [--provenance] [--skip-sbom] [--no-tls-verify]")
     return 2
   }
+  // The trust root comes from the caller: --pub, else $DRAW_PUB_KEY. Never from the signature itself.
   pub_arg := find_flag(args, "--pub", "")
+  if pub_arg.len == 0 {
+    empty_e: []u8
+    pub_arg = process.environment(arena, core.TrustedKeyEnv) catch empty_e
+  }
+  if pub_arg.len == 0 {
+    console.eprintln("VERIFY FAILED: no trusted public key given: pass --pub <key.pub|base64> (or set {}); draw never trusts the key embedded in a signature", core.TrustedKeyEnv)
+    return 1
+  }
   want_prov := has_flag(args, "--provenance")
+  require_sbom := !has_flag(args, "--skip-sbom")
   vr := core.VerifyResult{}
   if !fs.exists(sig_path) && (bytes.contains(sig_path, "/") || bytes.contains(sig_path, ":")) {
     tls_v := !has_flag(args, "--no-tls-verify")
     if want_prov {
-      vr = core.verify_oci_provenance(arena, sig_path, pub_arg, tls_v)
+      vr = core.verify_oci_provenance(arena, sig_path, pub_arg, tls_v, require_sbom)
     } else {
-      vr = core.verify_oci_attestation(arena, sig_path, pub_arg, tls_v)
+      vr = core.verify_oci_attestation(arena, sig_path, pub_arg, tls_v, require_sbom)
     }
   } else if want_prov {
-    vr = core.verify_slsa_provenance_file(arena, sig_path, pub_arg)
+    vr = core.verify_slsa_provenance_file(arena, sig_path, pub_arg, require_sbom)
   } else {
-    vr = core.verify_signature_file(arena, sig_path, pub_arg)
+    vr = core.verify_signature_file(arena, sig_path, pub_arg, require_sbom)
   }
   if !vr.ok {
     console.eprintln("VERIFY FAILED: {}", vr.error)
@@ -524,6 +570,7 @@ fn cmd_verify(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   sbom_s: str = "not checked"
   if vr.sbom_verified { sbom_s = "SPDX SHA-256 verified" }
+  if vr.sbom_skipped { sbom_s = "skipped (--skip-sbom)" }
   if vr.slsa_verified {
     console.println("VERIFIED (DSSE SLSA v1.0): {} [{}] digest={} (ed25519 ok, sbom={})", vr.artifact, vr.primary_tag, vr.digest, sbom_s)
   } else {
@@ -541,14 +588,7 @@ fn cmd_watch(arena: *mem.Arena, args: [][]const u8) i32 {
   interval_ms := parse.value<i64>(find_flag(args, "--interval", "500")) catch 500
   if interval_ms < 100 { interval_ms = 100 }
   once := has_flag(args, "--once")
-  opts := core.BuildOptions{
-    cli_args: collect_cli_args(arena, args),
-    cli_secrets: collect_cli_secrets(arena, args),
-    force_push: has_flag(args, "--push"),
-    no_cache: false,
-    dry_run: has_flag(args, "--dry-run"),
-    emit_dcf_override: find_flag(args, "--emit-dcf", ""),
-  }
+  opts := build_opts_from_args(arena, args)
 
   state_arena := mem.arena_alloc(0)
   defer mem.arena_release(state_arena)
@@ -591,6 +631,9 @@ fn cmd_watch(arena: *mem.Arena, args: [][]const u8) i32 {
       } else {
         res = core.build_vm_recipe(tick_arena, r, &opts)
       }
+      if res.warning.len > 0 {
+        console.eprintln("draw watch: warning: {}", res.warning)
+      }
       if !res.ok {
         console.eprintln("draw watch: build failed: {}", res.error)
         if once {
@@ -632,9 +675,11 @@ fn cmd_inspect(arena: *mem.Arena, args: [][]const u8) i32 {
     return 1
   }
   r := &loaded.recipe
-  ctx_h := core.hash_context_dir_with_ignores(arena, r.context, r.output_dcf, r.ignore)
-  primary_tag: str = strings.format(arena, "localhost/{}:latest", r.name)
-  if r.tags.len > 0 { primary_tag = r.tags[0] }
+  // The same build flags as `draw build` (--arg, --platform, --cache-from, --cache-to, --emit-dcf, ...)
+  // give the same cache key, so pass the flags the image was built with.
+  opts := build_opts_from_args(arena, args)
+  ctx_h := core.hash_context_dir_with_ignores(arena, r.context, effective_emit_path(r, &opts), r.ignore)
+  primary_tag := core.effective_tags(arena, r, &opts)[0]
   console.println("Recipe:       {}", r.name)
   console.println("Target:       {}", r.target)
   console.println("Primary Tag:  {}", primary_tag)
@@ -646,7 +691,7 @@ fn cmd_inspect(arena: *mem.Arena, args: [][]const u8) i32 {
   if bytes.equal(r.target, "oci") {
     cli := core.detect_oci_builder(arena)
     if cli.len > 0 {
-      cid := core.check_oci_cache(arena, cli, primary_tag, r.recipe_hash, ctx_h, core.containerfile_render_hash(arena, r, ctx_h))
+      cid := core.check_oci_cache(arena, cli, primary_tag, r.recipe_hash, ctx_h, core.containerfile_render_hash(arena, r, ctx_h, &opts))
       if cid.len > 0 {
         console.println("Cache Status: HIT ({})", cid)
       } else {
@@ -711,6 +756,11 @@ fn cmd_sbom(arena: *mem.Arena, args: [][]const u8) i32 {
   if max_c == 0 { max_c = r.sbom_policy.max_components }
   require_pkgs := r.sbom_policy.require_packages || has_flag(args, "--require-packages")
   if deny_pkgs.len > 0 || max_c > 0 || require_pkgs {
+    // A policy is never judged on a partial package list.
+    if sb.scan_error.len > 0 {
+      console.eprintln("SBOM POLICY VIOLATION: package scan of '{}' did not complete, so the policy cannot be enforced: {}", tag, sb.scan_error)
+      return 1
+    }
     pol := core.check_sbom_policy_ext(arena, sb.path, deny_pkgs, max_c, require_pkgs)
     if !pol.ok {
       for v in pol.violations {
@@ -722,8 +772,9 @@ fn cmd_sbom(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   if has_flag(args, "--push") {
     tls_v := r.tls_verify && !has_flag(args, "--no-tls-verify")
-    if !core.push_oci_sbom(arena, tag, sb.path, tls_v) {
-      console.eprintln("error: failed to push CycloneDX SBOM for '{}'", tag)
+    perr := core.push_oci_sbom(arena, tag, core.oci_resolve_manifest_digest(arena, tag, tls_v), sb.path, tls_v)
+    if perr.len > 0 {
+      console.eprintln("error: failed to push CycloneDX SBOM for '{}': {}", tag, perr)
       return 1
     }
     console.println("pushed OCI CycloneDX SBOM -> {}.sbom", tag)

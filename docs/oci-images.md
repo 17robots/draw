@@ -71,9 +71,19 @@ push = true
 args { APP_ENV = "prod" }
 ```
 
-## Context Hashing, `.drawignore` & Cache Hits
+## Context Hashing, Ignore Files & Cache Hits
 
-Draw hashes both the canonical recipe (`recipe_hash`) and the build context directory (`context_hash`) while excluding `.drawignore` patterns, `ignore = [...]`, and the recipe's own `output_dcf`. When an image with matching labels already exists locally, `draw build` reports a cache HIT in milliseconds and immediately refreshes `output_dcf`.
+Draw hashes the canonical recipe (`recipe_hash`) and the build context directory (`context_hash`). The context hash covers exactly what the builder receives, because draw hands the builder the same ignore list it hashes with (`--ignorefile` for podman/buildah, `<Containerfile>.dockerignore` for docker). That list is, in order:
+
+1. draw's built-in excludes: `.git`, `.draw`, `.desk`, `.dam`;
+2. the recipe's own `output_dcf`;
+3. `.containerignore` (or `.dockerignore` when there is none) in the context root;
+4. `.drawignore` in the context root;
+5. the recipe's `ignore = [...]` list.
+
+Patterns follow `.dockerignore` rules: they are anchored at the context root (`*.log` matches only top-level `.log` files; use `**/*.log` for any depth), `*` and `?` stop at `/`, `**` spans directories, a pattern that matches a directory covers everything below it, and `!pattern` re-includes a path an earlier pattern excluded. Nothing else is skipped: `build/`, `node_modules/` and editor temp files are hashed when the builder would copy them, there is no depth limit, and a symbolic link is hashed by its target text, so retargeting it invalidates the cache.
+
+The image also carries a `draw.render_hash` label: a hash of the rendered Containerfile plus the build inputs that are not in it (`--arg` values, the effective platforms, `cache_from`/`cache_to` and `--secret` specs). When an image with matching `recipe_hash`, `context_hash` and `render_hash` labels already exists locally, `draw build` reports a cache HIT in milliseconds and refreshes `output_dcf`. `draw build --arg X=y` after a plain build is therefore a rebuild, and so is the reverse. `draw inspect` accepts the same build flags, so pass the flags the image was built with to see its cache status.
 
 ## Multi-Arch Builds, Remote Registry Cache & Parallel `draw bake`
 
@@ -110,7 +120,16 @@ draw bake bake.dcf --push --sign
 
 ## Artifact DCF Output, SPDX 2.3 SBOM & Ed25519 Signing
 
-Every build writes a standard **SPDX 2.3 JSON SBOM** to `.draw/<name>.sbom.json`, emits a typed `output_dcf` file, and (when `sign = true` or `draw sign` is run) produces a pure-Dyn RFC 8032 **Ed25519 attestation** (`.draw/<name>.sig.json`) verifiable offline with `draw verify`:
+Every build writes a standard **SPDX 2.3 JSON SBOM** to `.draw/<name>.sbom.json`, emits a typed `output_dcf` file, and (when `sign = true` or `draw sign` is run) produces a pure-Dyn RFC 8032 **Ed25519 attestation** (`.draw/<name>.sig.json`) verifiable offline with `draw verify`.
+
+### What is signed, and how it is verified
+
+- The attestation and the SLSA provenance subject are the **image's content digest** (`sha256:<hex>`): the registry manifest digest once the image is pushed, otherwise the local image's digest. draw never signs a tag, recipe hash or a hash of a tag string. `draw sign` refuses to sign an image it cannot find (build it first), and with `--push` it signs the registry digest (push the image first).
+- `draw verify` needs a **trusted public key**: `--pub <key.pub|base64>`, or the `DRAW_PUB_KEY` environment variable. It never trusts the key embedded in the signature file, since anyone can make a self-consistent one.
+- When the signed payload references an SBOM, the SBOM must exist and match its signed SHA-256. Pass `--skip-sbom` to verify the signature without it.
+- `draw verify <registry/repo:tag>` resolves the reference to its manifest digest, fetches the attachment, checks the blob against its descriptor's digest and size, and requires the signed digest to equal the resolved one. A signature copied from another image fails with "signature belongs to a different image".
+- `--push` attaches the signature, provenance and SBOM as OCI 1.1 artifact manifests under `sha256-<image digest>.sig|.att|.sbom` (the cosign convention, which follows the image content) and `<tag>.sig|.att|.sbom`. Blobs are uploaded with the standard `POST /v2/<repo>/blobs/uploads/` and `PUT <Location>?digest=` sequence, and a failed push fails the build or command.
+- `<key>.pub` is always regenerated from the private key, so a stale public key file next to a signing key is corrected.
 
 ### What the SBOMs list
 
@@ -142,11 +161,16 @@ sbom = {
 - `draw build` scans the built image and fails **before pushing or signing** when a rule is broken, listing every offending package.
 - `draw sbom` applies the same rules to the CycloneDX SBOM. `--deny-pkg`, `--max-components` and `--require-packages` add to the recipe's rules.
 - `require_packages` stops a deny list from passing silently on an image without a package database (`scratch`, distroless).
-- The build-time check covers single-architecture local builds. For multi-arch or `ssh://` remote builds, run `draw sbom` on the result.
+- Deny patterns match case-insensitively, and every package is checked (there is no package-count cap).
+- A scan that fails or is cut short (no shell in the image, the package manager errors, output truncated) fails the gate: a policy is never judged on a partial package list.
+- Multi-arch podman builds run the `verify` checks and the gate once per platform image (`podman run --platform`). A platform this host cannot run (no qemu-user binfmt support) fails the build.
+- `ssh://` remote builds and docker buildx multi-arch builds leave no local image to check, so a recipe with `verify` checks or an `sbom` policy fails there.
+- `--allow-unenforced-policy` builds anyway in all of these cases and prints a `warning:` naming what was skipped.
 
 ```bash
 draw sign api.dcf --key ci.key
 draw verify .draw/pulse-api.sig.json --pub ci.key.pub
+draw verify ghcr.io/acme/pulse-api:prod --pub ci.key.pub   # remote, bound to the image digest
 ```
 
 ```dcf

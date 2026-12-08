@@ -30,9 +30,14 @@ pub struct VerifyResult {
   digest: str,
   public_key: str,
   sbom_verified: bool,
+  /// The signed payload references an SBOM, but the caller opted out of checking it.
+  sbom_skipped: bool,
   slsa_verified: bool,
   error: str,
 }
+
+/// Environment variable naming the trusted public key when `--pub` is not given.
+pub const TrustedKeyEnv: str = "DRAW_PUB_KEY"
 
 pub const DsseInTotoType: str = "application/vnd.in-toto+json"
 
@@ -54,12 +59,27 @@ fn is_hex64(s: []const u8) bool {
   return true
 }
 
-fn normalize_subject_sha256(arena: *mem.Arena, digest: str, fallback: str) str {
-  s := digest
+/// Normalizes an image content digest to `sha256:<lowercase hex>`. Accepts `sha256:<hex>`, a bare
+/// 64-hex id, or a `<repo>@sha256:<hex>` reference (as in `RepoDigests`). Returns "" for anything
+/// else: a tag or other string is never hashed into a stand-in digest.
+pub fn normalize_image_digest(arena: *mem.Arena, raw: str) str {
+  s := trim_ascii(raw)
+  at := bytes.find_last_byte(s, '@') catch s.len
+  if at < s.len { s = s[at + 1..] }
   if bytes.starts_with(s, "sha256:") { s = s[7..] }
-  if is_hex64(s) { return s }
-  if fallback.len > 0 { return sha256_hex(arena, fallback) }
-  return sha256_hex(arena, digest)
+  if !is_hex64(s) { return "" }
+  out := mem.push_bytes(arena, 71)
+  prefix: str = "sha256:"
+  for i in 0..7 { out[i] = prefix[i] }
+  for i in 0..64 { out[7 + i] = bytes.ascii_lower(s[i]) }
+  return out
+}
+
+// The hex part of `digest` for an in-toto subject, or "" when it is not a sha256 image digest.
+fn normalize_subject_sha256(arena: *mem.Arena, digest: str) str {
+  d := normalize_image_digest(arena, digest)
+  if d.len == 0 { return "" }
+  return d[7..]
 }
 
 pub fn generate_ed25519_keypair(arena: *mem.Arena) SigningKeypair!io.IoErr {
@@ -87,8 +107,12 @@ pub fn ensure_signing_key(arena: *mem.Arena, key_path: str) SigningKeypair!io.Io
     pub_raw: [32]u8
     ed25519.public_key(pub_raw[..], seed) catch { fail .InvalidInput }
     pub_b64 := base64.encode(arena, pub_raw[..])
-    if !fs.exists(pub_path) {
-      _ = fs.write_all(pub_path, strings.format(arena, "{}\n", pub_b64)) catch {}
+    // `<key>.pub` is derived from the private key: rewrite it when missing or stale so the key
+    // draw reports (and users distribute) is always the one that verifies its signatures.
+    empty_p: []u8
+    cur_pub := fs.read_all(arena, pub_path, 4096) catch empty_p
+    if !bytes.equal(trim_ascii(cur_pub), pub_b64) {
+      try fs.write_all(pub_path, strings.format(arena, "{}\n", pub_b64))
     }
     return SigningKeypair{
       private_b64: trimmed,
@@ -128,8 +152,9 @@ pub fn sign_build_result(arena: *mem.Arena, recipe_name: str, res: *const BuildR
   if seed.len != 32 { fail .InvalidInput }
 
   sbom_sha := sha256_file_hex(arena, res.sbom_path)
-  digest := res.image_digest
-  if digest.len == 0 { digest = res.artifact_id }
+  // Sign the image's content digest only; without one there is nothing to attest to.
+  digest := normalize_image_digest(arena, res.image_digest)
+  if digest.len == 0 { fail .InvalidInput }
 
   ts := now_unix_secs()
   payload := strings.format(
@@ -168,7 +193,7 @@ pub fn sign_build_result(arena: *mem.Arena, recipe_name: str, res: *const BuildR
     payload,
   )
   try fs.write_all(out_path, envelope)
-  _ = write_slsa_provenance(arena, recipe_name, res, &kp) catch ""
+  _ = try write_slsa_provenance(arena, recipe_name, res, &kp)
   return out_path
 }
 
@@ -180,9 +205,8 @@ pub fn write_slsa_provenance(arena: *mem.Arena, recipe_name: str, res: *const Bu
   pub_raw := base64.decode(arena, kp.public_b64) catch { fail .InvalidInput }
   key_id := strings.format(arena, "sha256:{}", sha256_hex(arena, pub_raw))
 
-  digest := res.image_digest
-  if digest.len == 0 { digest = res.artifact_id }
-  subj_sha := normalize_subject_sha256(arena, digest, res.primary_tag)
+  subj_sha := normalize_subject_sha256(arena, res.image_digest)
+  if subj_sha.len == 0 { fail .InvalidInput }
   subj_name := res.primary_tag
   if subj_name.len == 0 { subj_name = recipe_name }
 
@@ -237,12 +261,78 @@ pub fn write_slsa_provenance(arena: *mem.Arena, recipe_name: str, res: *const Bu
   return out_path
 }
 
+// Resolves the trusted Ed25519 public key (a key file path or raw base64) into `out_b64`.
+// Returns "" on success, otherwise why it failed. The key embedded in a signature envelope is never
+// used: anyone can produce a self-consistent envelope, so trust has to come from the caller.
+fn resolve_trusted_pub_key(arena: *mem.Arena, pub_key_arg: str, out_b64: *str) str {
+  arg := trim_ascii(pub_key_arg)
+  if arg.len == 0 {
+    return strings.format(arena, "no trusted public key given: pass --pub <key.pub|base64> (or set {}); draw never trusts the key embedded in a signature", TrustedKeyEnv)
+  }
+  if fs.exists(arg) {
+    pk_raw := fs.read_all(arena, arg, 4096) catch {
+      return strings.format(arena, "cannot read public key '{}'", arg)
+    }
+    out_b64.* = trim_ascii(pk_raw)
+    return ""
+  }
+  if bytes.contains(arg, "/") || bytes.ends_with(arg, ".pub") {
+    return strings.format(arena, "public key file '{}' not found", arg)
+  }
+  out_b64.* = arg
+  return ""
+}
+
+fn decode_trusted_pub_key(arena: *mem.Arena, pub_key_arg: str, b64_out: *str, err_out: *str) []u8 {
+  empty: []u8
+  use_b64: str = ""
+  kerr := resolve_trusted_pub_key(arena, pub_key_arg, &use_b64)
+  if kerr.len > 0 {
+    err_out.* = kerr
+    return empty
+  }
+  pub_bytes := base64.decode(arena, use_b64) catch {
+    err_out.* = "invalid base64 Ed25519 public key"
+    return empty
+  }
+  if pub_bytes.len != 32 || !ed25519.valid_public_key(pub_bytes) {
+    err_out.* = "malformed Ed25519 public key"
+    return empty
+  }
+  b64_out.* = use_b64
+  return pub_bytes
+}
+
+// Checks a signed SBOM reference: the file must exist and match `expect_sha`, unless the caller opted
+// out (`require_sbom == false`), in which case it is skipped. Returns "" when fine.
+fn check_signed_sbom(arena: *mem.Arena, path: str, expect_sha: str, require_sbom: bool, verified: *bool, skipped: *bool) str {
+  if path.len == 0 || expect_sha.len == 0 { return "" }
+  if !require_sbom {
+    skipped.* = true
+    return ""
+  }
+  if !fs.exists(path) {
+    return strings.format(arena, "signed payload references SBOM '{}', which was not found (pass --skip-sbom to verify the signature without it)", path)
+  }
+  actual_sha := sha256_file_hex(arena, path)
+  if !bytes.equal(actual_sha, expect_sha) {
+    return strings.format(arena, "SBOM '{}' digest mismatch (expected {}, got {})", path, expect_sha, actual_sha)
+  }
+  verified.* = true
+  return ""
+}
+
 // Verifies a standards-compliant DSSE (`application/vnd.in-toto+json`) SLSA v1.0 Provenance file
-// using Ed25519 over the DSSE PAE message and checks referenced SBOM digest if present.
-pub fn verify_slsa_provenance_file(arena: *mem.Arena, prov_path: str, pub_key_arg: str) VerifyResult {
+// using Ed25519 over the DSSE PAE message against the trusted key `pub_key_arg`, and checks the
+// referenced SBOM digest (required unless `require_sbom` is false).
+pub fn verify_slsa_provenance_file(arena: *mem.Arena, prov_path: str, pub_key_arg: str, require_sbom: bool) VerifyResult {
   raw := fs.read_all(arena, prov_path, 4 * mem.MiB) catch {
     return VerifyResult{ ok: false, error: strings.format(arena, "cannot read provenance file '{}'", prov_path) }
   }
+  return verify_slsa_provenance_bytes(arena, raw, prov_path, pub_key_arg, require_sbom)
+}
+
+fn verify_slsa_provenance_bytes(arena: *mem.Arena, raw: []const u8, prov_path: str, pub_key_arg: str, require_sbom: bool) VerifyResult {
   parsed := json.parse(arena, raw) catch {
     return VerifyResult{ ok: false, error: strings.format(arena, "invalid JSON in provenance file '{}'", prov_path) }
   }
@@ -260,25 +350,11 @@ pub fn verify_slsa_provenance_file(arena: *mem.Arena, prov_path: str, pub_key_ar
   }
   sig0 := json.at(sigs, 0)
   sig_b64 := json.get<str>(sig0, "sig") catch ""
-  env_pub_b64 := json.get<str>(sig0, "public_key") catch ""
 
-  use_pub_b64 := env_pub_b64
-  if pub_key_arg.len > 0 {
-    if fs.exists(pub_key_arg) {
-      pk_raw := fs.read_all(arena, pub_key_arg, 4096) catch {
-        return VerifyResult{ ok: false, error: strings.format(arena, "cannot read public key '{}'", pub_key_arg) }
-      }
-      use_pub_b64 = trim_ascii(pk_raw)
-    } else {
-      use_pub_b64 = trim_ascii(pub_key_arg)
-    }
-  }
-  pub_bytes := base64.decode(arena, use_pub_b64) catch {
-    return VerifyResult{ ok: false, error: "invalid base64 Ed25519 public key" }
-  }
-  if pub_bytes.len != 32 || !ed25519.valid_public_key(pub_bytes) {
-    return VerifyResult{ ok: false, error: "malformed Ed25519 public key" }
-  }
+  use_pub_b64: str = ""
+  kerr: str = ""
+  pub_bytes := decode_trusted_pub_key(arena, pub_key_arg, &use_pub_b64, &kerr)
+  if kerr.len > 0 { return VerifyResult{ ok: false, error: kerr } }
   sig_bytes := base64.decode(arena, sig_b64) catch {
     return VerifyResult{ ok: false, error: "invalid base64 DSSE signature" }
   }
@@ -323,6 +399,7 @@ pub fn verify_slsa_provenance_file(arena: *mem.Arena, prov_path: str, pub_key_ar
 
   recipe_name := subj_name
   sbom_ok := false
+  sbom_skipped := false
   pred := json.object_get(stmt, "predicate")
   if json.is_object(pred) {
     bd := json.object_get(pred, "buildDefinition")
@@ -339,19 +416,16 @@ pub fn verify_slsa_provenance_file(arena: *mem.Arena, prov_path: str, pub_key_ar
         ddig := json.object_get(d0, "digest")
         exp_sha := ""
         if json.is_object(ddig) { exp_sha = json.get<str>(ddig, "sha256") catch "" }
-        if uri.len > 0 && exp_sha.len > 0 && fs.exists(uri) {
-          actual_sha := sha256_file_hex(arena, uri)
-          if !bytes.equal(actual_sha, exp_sha) {
-            return VerifyResult{
-              ok: false,
-              artifact: recipe_name,
-              primary_tag: subj_name,
-              digest: strings.format(arena, "sha256:{}", subj_sha),
-              public_key: use_pub_b64,
-              error: strings.format(arena, "SLSA resolvedDependency '{}' sha256 mismatch (expected {}, got {})", uri, exp_sha, actual_sha),
-            }
+        serr := check_signed_sbom(arena, uri, exp_sha, require_sbom, &sbom_ok, &sbom_skipped)
+        if serr.len > 0 {
+          return VerifyResult{
+            ok: false,
+            artifact: recipe_name,
+            primary_tag: subj_name,
+            digest: strings.format(arena, "sha256:{}", subj_sha),
+            public_key: use_pub_b64,
+            error: strings.format(arena, "SLSA resolvedDependency: {}", serr),
           }
-          sbom_ok = true
         }
       }
     }
@@ -364,16 +438,22 @@ pub fn verify_slsa_provenance_file(arena: *mem.Arena, prov_path: str, pub_key_ar
     digest: strings.format(arena, "sha256:{}", subj_sha),
     public_key: use_pub_b64,
     sbom_verified: sbom_ok,
+    sbom_skipped: sbom_skipped,
     slsa_verified: true,
   }
 }
 
-// Verifies an Ed25519 `.sig.json` attestation envelope against an explicit public key (file path or base64)
-// and validates the referenced SPDX SBOM file hash if present.
-pub fn verify_signature_file(arena: *mem.Arena, sig_path: str, pub_key_arg: str) VerifyResult {
+// Verifies an Ed25519 `.sig.json` attestation envelope against the trusted public key `pub_key_arg`
+// (file path or base64) and validates the referenced SPDX SBOM file hash (required unless
+// `require_sbom` is false).
+pub fn verify_signature_file(arena: *mem.Arena, sig_path: str, pub_key_arg: str, require_sbom: bool) VerifyResult {
   raw := fs.read_all(arena, sig_path, 4 * mem.MiB) catch {
     return VerifyResult{ ok: false, error: strings.format(arena, "cannot read signature file '{}'", sig_path) }
   }
+  return verify_signature_bytes(arena, raw, sig_path, pub_key_arg, require_sbom)
+}
+
+fn verify_signature_bytes(arena: *mem.Arena, raw: []const u8, sig_path: str, pub_key_arg: str, require_sbom: bool) VerifyResult {
   parsed := json.parse(arena, raw) catch {
     return VerifyResult{ ok: false, error: strings.format(arena, "invalid JSON in signature file '{}'", sig_path) }
   }
@@ -381,7 +461,7 @@ pub fn verify_signature_file(arena: *mem.Arena, sig_path: str, pub_key_arg: str)
   // Auto-detect standards-compliant DSSE SLSA v1.0 provenance envelopes
   dsse_pt := json.get<str>(parsed, "payloadType") catch ""
   if bytes.equal(dsse_pt, DsseInTotoType) {
-    return verify_slsa_provenance_file(arena, sig_path, pub_key_arg)
+    return verify_slsa_provenance_bytes(arena, raw, sig_path, pub_key_arg, require_sbom)
   }
 
   alg := json.get<str>(parsed, "algorithm") catch ""
@@ -390,27 +470,11 @@ pub fn verify_signature_file(arena: *mem.Arena, sig_path: str, pub_key_arg: str)
   }
   sig_b64 := json.get<str>(parsed, "signature") catch ""
   payload_b64 := json.get<str>(parsed, "payload_b64") catch ""
-  env_pub_b64 := json.get<str>(parsed, "public_key") catch ""
 
-  // Resolve expected public key: file path, raw base64, or embedded envelope key when omitted.
-  use_pub_b64 := env_pub_b64
-  if pub_key_arg.len > 0 {
-    if fs.exists(pub_key_arg) {
-      pk_raw := fs.read_all(arena, pub_key_arg, 4096) catch {
-        return VerifyResult{ ok: false, error: strings.format(arena, "cannot read public key '{}'", pub_key_arg) }
-      }
-      use_pub_b64 = trim_ascii(pk_raw)
-    } else {
-      use_pub_b64 = trim_ascii(pub_key_arg)
-    }
-  }
-
-  pub_bytes := base64.decode(arena, use_pub_b64) catch {
-    return VerifyResult{ ok: false, error: "invalid base64 Ed25519 public key" }
-  }
-  if pub_bytes.len != 32 || !ed25519.valid_public_key(pub_bytes) {
-    return VerifyResult{ ok: false, error: "malformed Ed25519 public key" }
-  }
+  use_pub_b64: str = ""
+  kerr: str = ""
+  pub_bytes := decode_trusted_pub_key(arena, pub_key_arg, &use_pub_b64, &kerr)
+  if kerr.len > 0 { return VerifyResult{ ok: false, error: kerr } }
   sig_bytes := base64.decode(arena, sig_b64) catch {
     return VerifyResult{ ok: false, error: "invalid base64 Ed25519 signature" }
   }
@@ -435,19 +499,17 @@ pub fn verify_signature_file(arena: *mem.Arena, sig_path: str, pub_key_arg: str)
   sbom_sha := json.get<str>(pl, "sbom_sha256") catch ""
 
   sbom_ok := false
-  if sbom_path.len > 0 && sbom_sha.len > 0 && fs.exists(sbom_path) {
-    actual_sha := sha256_file_hex(arena, sbom_path)
-    if !bytes.equal(actual_sha, sbom_sha) {
-      return VerifyResult{
-        ok: false,
-        artifact: name,
-        primary_tag: tag,
-        digest: digest,
-        public_key: use_pub_b64,
-        error: strings.format(arena, "SBOM '{}' digest mismatch (expected {}, got {})", sbom_path, sbom_sha, actual_sha),
-      }
+  sbom_skipped := false
+  serr := check_signed_sbom(arena, sbom_path, sbom_sha, require_sbom, &sbom_ok, &sbom_skipped)
+  if serr.len > 0 {
+    return VerifyResult{
+      ok: false,
+      artifact: name,
+      primary_tag: tag,
+      digest: digest,
+      public_key: use_pub_b64,
+      error: serr,
     }
-    sbom_ok = true
   }
 
   return VerifyResult{
@@ -457,6 +519,7 @@ pub fn verify_signature_file(arena: *mem.Arena, sig_path: str, pub_key_arg: str)
     digest: digest,
     public_key: use_pub_b64,
     sbom_verified: sbom_ok,
+    sbom_skipped: sbom_skipped,
   }
 }
 
@@ -624,7 +687,7 @@ pub fn oci_resolve_registry_auth(arena: *mem.Arena, parts: *const OciRefParts, a
   return ""
 }
 
-fn oci_reg_curl(arena: *mem.Arena, method: str, url: str, content_type: str, body: []const u8, tls_verify: bool, accept: str, auth_hdr: str) process.Captured!io.IoErr {
+fn oci_http(arena: *mem.Arena, method: str, url: str, content_type: str, body: []const u8, tls_verify: bool, accept: str, auth_hdr: str) NativeHttpResp!io.IoErr {
   hdrs := array.make<http.Header>(arena)
   if auth_hdr.len > 0 {
     array.push(&hdrs, http.Header{ name: "Authorization", value: auth_hdr })
@@ -635,189 +698,261 @@ fn oci_reg_curl(arena: *mem.Arena, method: str, url: str, content_type: str, bod
   if accept.len > 0 {
     array.push(&hdrs, http.Header{ name: "Accept", value: accept })
   }
-  resp := try native_http_do(arena, method, url, hdrs.items, body, tls_verify, 30)
-  if !resp.ok { fail .PermissionDenied }
-  return process.Captured{
-    output: resp.body,
-    exit: process.Exit{ finished: true, code: 0 },
+  return try native_http_do(arena, method, url, hdrs.items, body, tls_verify, 60)
+}
+
+fn http_fail(arena: *mem.Arena, what: str, resp: *const NativeHttpResp) str {
+  detail := trim_ascii(resp.body)
+  if detail.len > 200 { detail = detail[..200] }
+  return strings.format(arena, "{}: HTTP {} {}", what, resp.status, detail)
+}
+
+const ManifestAccept: str = "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json"
+
+struct OciFetched {
+  ok: bool,
+  body: []u8,
+  /// `sha256:<hex>` of `body`.
+  digest: str,
+  error: str,
+}
+
+// GETs the manifest `reference` (a tag or `sha256:` digest) and returns it with its digest, computed
+// from the bytes received. A digest reference must match those bytes, and so must the registry's
+// `Docker-Content-Digest` header when it sends one.
+fn oci_fetch_manifest(arena: *mem.Arena, parts: *const OciRefParts, reference: str, accept: str, auth_hdr: str, tls_verify: bool) OciFetched {
+  url := strings.format(arena, "{}://{}/v2/{}/manifests/{}", parts.scheme, parts.registry, parts.repo, reference)
+  resp := oci_http(arena, "GET", url, "", "", tls_verify, accept, auth_hdr) catch {
+    return OciFetched{ ok: false, error: strings.format(arena, "cannot reach registry for {}", url) }
   }
-}
-
-// Attaches a draw Ed25519 `.sig.json` attestation envelope to an OCI registry as an OCI 1.1 artifact manifest
-// (`<registry>/<repo>:<tag>.sig`) so remote `desk` nodes or `draw verify <image>` can verify it at pull time.
-pub fn push_oci_attestation(arena: *mem.Arena, image_ref: str, sig_path: str, tls_verify: bool) bool {
-  parts := parse_oci_ref(arena, image_ref, tls_verify)
-  if !parts.ok { return false }
-  sig_bytes := fs.read_all(arena, sig_path, 4 * mem.MiB) catch { return false }
-  if sig_bytes.len == 0 { return false }
-
-  auth_hdr := oci_resolve_registry_auth(arena, &parts, "pull,push", tls_verify)
-  sig_sha := sha256_hex(arena, sig_bytes)
-  empty_cfg := "{}"
-  cfg_sha := sha256_hex(arena, empty_cfg)
-
-  base := strings.format(arena, "{}://{}/v2/{}", parts.scheme, parts.registry, parts.repo)
-  // 1. Upload empty OCI config blob and signature attestation blob (monolithic PUT with digest)
-  cfg_url := strings.format(arena, "{}/blobs/uploads/?digest=sha256:{}", base, cfg_sha)
-  _ = oci_reg_curl(arena, "PUT", cfg_url, "application/octet-stream", empty_cfg, tls_verify, "", auth_hdr) catch { return false }
-  blob_url := strings.format(arena, "{}/blobs/uploads/?digest=sha256:{}", base, sig_sha)
-  _ = oci_reg_curl(arena, "PUT", blob_url, "application/octet-stream", sig_bytes, tls_verify, "", auth_hdr) catch { return false }
-
-  // 2. Upload OCI 1.1 image manifest pointing to the Ed25519 attestation layer
-  manifest := strings.format(
-    arena,
-    "{{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"artifactType\":\"application/vnd.draw.attestation+json\",\"config\":{{\"mediaType\":\"application/vnd.oci.empty.v1+json\",\"digest\":\"sha256:{}\",\"size\":{}}},\"layers\":[{{\"mediaType\":\"application/vnd.draw.attestation+json\",\"digest\":\"sha256:{}\",\"size\":{}}}]}}",
-    cfg_sha,
-    empty_cfg.len,
-    sig_sha,
-    sig_bytes.len,
-  )
-  man_url := strings.format(arena, "{}/manifests/{}", base, parts.sig_tag)
-  _ = oci_reg_curl(arena, "PUT", man_url, "application/vnd.oci.image.manifest.v1+json", manifest, tls_verify, "", auth_hdr) catch { return false }
-  return true
-}
-
-// Attaches a CycloneDX 1.5 SBOM JSON file to an OCI registry as an OCI 1.1 artifact manifest
-// (`<registry>/<repo>:<tag>.sbom`) using OCI Registry Bearer/Basic auth.
-pub fn push_oci_sbom(arena: *mem.Arena, image_ref: str, sbom_path: str, tls_verify: bool) bool {
-  parts := parse_oci_ref(arena, image_ref, tls_verify)
-  if !parts.ok { return false }
-  sbom_bytes := fs.read_all(arena, sbom_path, 16 * mem.MiB) catch { return false }
-  if sbom_bytes.len == 0 { return false }
-
-  auth_hdr := oci_resolve_registry_auth(arena, &parts, "pull,push", tls_verify)
-  sbom_sha := sha256_hex(arena, sbom_bytes)
-  empty_cfg := "{}"
-  cfg_sha := sha256_hex(arena, empty_cfg)
-
-  base := strings.format(arena, "{}://{}/v2/{}", parts.scheme, parts.registry, parts.repo)
-  cfg_url := strings.format(arena, "{}/blobs/uploads/?digest=sha256:{}", base, cfg_sha)
-  _ = oci_reg_curl(arena, "PUT", cfg_url, "application/octet-stream", empty_cfg, tls_verify, "", auth_hdr) catch { return false }
-  blob_url := strings.format(arena, "{}/blobs/uploads/?digest=sha256:{}", base, sbom_sha)
-  _ = oci_reg_curl(arena, "PUT", blob_url, "application/octet-stream", sbom_bytes, tls_verify, "", auth_hdr) catch { return false }
-
-  sbom_tag := strings.format(arena, "{}.sbom", parts.sig_tag[..parts.sig_tag.len - 4])
-  manifest := strings.format(
-    arena,
-    "{{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"artifactType\":\"application/vnd.cyclonedx+json\",\"config\":{{\"mediaType\":\"application/vnd.oci.empty.v1+json\",\"digest\":\"sha256:{}\",\"size\":{}}},\"layers\":[{{\"mediaType\":\"application/vnd.cyclonedx+json\",\"digest\":\"sha256:{}\",\"size\":{}}}]}}",
-    cfg_sha,
-    empty_cfg.len,
-    sbom_sha,
-    sbom_bytes.len,
-  )
-  man_url := strings.format(arena, "{}/manifests/{}", base, sbom_tag)
-  _ = oci_reg_curl(arena, "PUT", man_url, "application/vnd.oci.image.manifest.v1+json", manifest, tls_verify, "", auth_hdr) catch { return false }
-  return true
-}
-
-// Fetches an attached Ed25519 attestation manifest from an OCI registry (`<registry>/<repo>:<tag>.sig`)
-// and cryptographically verifies it against `pub_key_arg`.
-pub fn verify_oci_attestation(arena: *mem.Arena, image_ref: str, pub_key_arg: str, tls_verify: bool) VerifyResult {
-  parts := parse_oci_ref(arena, image_ref, tls_verify)
-  if !parts.ok {
-    return VerifyResult{ ok: false, error: strings.format(arena, "invalid OCI image reference '{}'", image_ref) }
+  if resp.status != 200 {
+    return OciFetched{ ok: false, error: http_fail(arena, strings.format(arena, "manifest {}", url), &resp) }
   }
+  digest := strings.format(arena, "sha256:{}", sha256_hex(arena, resp.body))
+  if bytes.starts_with(reference, "sha256:") && !bytes.equal(normalize_image_digest(arena, reference), digest) {
+    return OciFetched{ ok: false, error: strings.format(arena, "registry returned manifest {} for {}", digest, reference) }
+  }
+  hdr := normalize_image_digest(arena, native_header(&resp, "Docker-Content-Digest"))
+  if hdr.len > 0 && !bytes.equal(hdr, digest) {
+    return OciFetched{ ok: false, error: strings.format(arena, "registry Docker-Content-Digest {} does not match the manifest it served ({})", hdr, digest) }
+  }
+  return OciFetched{ ok: true, body: resp.body, digest: digest }
+}
+
+/// Resolves `image_ref` (`registry/repo:tag` or `registry/repo@sha256:...`) to the digest of its
+/// manifest (or manifest list) in the registry, `sha256:<hex>`; "" when it cannot be resolved.
+pub fn oci_resolve_manifest_digest(arena: *mem.Arena, image_ref: str, tls_verify: bool) str {
+  parts := parse_oci_ref(arena, image_ref, tls_verify)
+  if !parts.ok { return "" }
   auth_hdr := oci_resolve_registry_auth(arena, &parts, "pull", tls_verify)
-  base := strings.format(arena, "{}://{}/v2/{}", parts.scheme, parts.registry, parts.repo)
-  man_url := strings.format(arena, "{}/manifests/{}", base, parts.sig_tag)
-  mcap := oci_reg_curl(arena, "GET", man_url, "", "", tls_verify, "application/vnd.oci.image.manifest.v1+json", auth_hdr) catch {
-    return VerifyResult{ ok: false, error: strings.format(arena, "no attestation manifest found at {}", man_url) }
+  m := oci_fetch_manifest(arena, &parts, parts.tag, ManifestAccept, auth_hdr, tls_verify)
+  if !m.ok { return "" }
+  return m.digest
+}
+
+// Rewrites an upload `Location` into a URL on the registry we talk to: relative locations are
+// resolved against it, and an absolute one for the same host that dropped the port gets it back.
+fn upload_location_url(arena: *mem.Arena, parts: *const OciRefParts, loc: str) str {
+  if loc.len > 0 && loc[0] == '/' { return strings.format(arena, "{}://{}{}", parts.scheme, parts.registry, loc) }
+  sep := bytes.find(loc, "://") catch loc.len
+  if sep >= loc.len { return strings.format(arena, "{}://{}/v2/{}/blobs/uploads/{}", parts.scheme, parts.registry, parts.repo, loc) }
+  rest := loc[sep + 3..]
+  slash := bytes.find_byte(rest, '/') catch rest.len
+  host := rest[..slash]
+  if !bytes.equal(host, parts.registry) && bytes.starts_with(parts.registry, host) && parts.registry[host.len] == ':' {
+    return strings.format(arena, "{}://{}{}", loc[..sep], parts.registry, rest[slash..])
   }
-  mparsed := json.parse(arena, mcap.output) catch {
-    return VerifyResult{ ok: false, error: "invalid JSON in remote OCI attestation manifest" }
+  return loc
+}
+
+// Uploads one blob with the OCI distribution protocol: `POST /blobs/uploads/` opens a session, then
+// a `PUT` to its `Location` with `?digest=` sends the bytes and commits them. Returns "" on success.
+fn oci_upload_blob(arena: *mem.Arena, parts: *const OciRefParts, data: []const u8, auth_hdr: str, tls_verify: bool) str {
+  digest := strings.format(arena, "sha256:{}", sha256_hex(arena, data))
+  start_url := strings.format(arena, "{}://{}/v2/{}/blobs/uploads/", parts.scheme, parts.registry, parts.repo)
+  r1 := oci_http(arena, "POST", start_url, "", "", tls_verify, "", auth_hdr) catch {
+    return strings.format(arena, "cannot reach registry to upload blob {}", digest)
+  }
+  if r1.status != 202 {
+    return http_fail(arena, strings.format(arena, "starting upload of blob {}", digest), &r1)
+  }
+  loc := native_header(&r1, "Location")
+  if loc.len == 0 { return strings.format(arena, "registry gave no upload Location for blob {}", digest) }
+  put_url := upload_location_url(arena, parts, loc)
+  sep: str = "?"
+  if bytes.contains(put_url, "?") { sep = "&" }
+  r2 := oci_http(arena, "PUT", strings.format(arena, "{}{}digest={}", put_url, sep, digest), "application/octet-stream", data, tls_verify, "", auth_hdr) catch {
+    return strings.format(arena, "cannot reach registry to finish uploading blob {}", digest)
+  }
+  if r2.status != 201 {
+    return http_fail(arena, strings.format(arena, "uploading blob {}", digest), &r2)
+  }
+  return ""
+}
+
+// Tags an attachment is stored under: `sha256-<hex>.<suffix>` for the image digest (the cosign
+// convention, so it follows the image content), then `<tag>.<suffix>` for the reference itself.
+fn attachment_tags(arena: *mem.Arena, parts: *const OciRefParts, image_digest: str, suffix: str) []str {
+  out := array.make<str>(arena)
+  d := normalize_image_digest(arena, image_digest)
+  if d.len > 0 { array.push(&out, strings.format(arena, "sha256-{}.{}", d[7..], suffix)) }
+  by_ref := strings.format(arena, "{}.{}", parts.sig_tag[..parts.sig_tag.len - 4], suffix)
+  if out.items.len == 0 || !bytes.equal(out.items[0], by_ref) { array.push(&out, by_ref) }
+  return out.items
+}
+
+// Pushes `data` as a single-layer OCI 1.1 artifact manifest under each of `tags`. Returns "" on success.
+fn push_oci_artifact(arena: *mem.Arena, image_ref: str, image_digest: str, data_path: str, max_size: usize, suffix: str, artifact_type: str, layer_type: str, tls_verify: bool) str {
+  parts := parse_oci_ref(arena, image_ref, tls_verify)
+  if !parts.ok { return strings.format(arena, "invalid OCI image reference '{}'", image_ref) }
+  data := fs.read_all(arena, data_path, max_size) catch {
+    return strings.format(arena, "cannot read '{}'", data_path)
+  }
+  if data.len == 0 { return strings.format(arena, "'{}' is empty", data_path) }
+
+  auth_hdr := oci_resolve_registry_auth(arena, &parts, "pull,push", tls_verify)
+  empty_cfg := "{}"
+  cerr := oci_upload_blob(arena, &parts, empty_cfg, auth_hdr, tls_verify)
+  if cerr.len > 0 { return strings.format(arena, "push {} attachment for '{}': {}", suffix, image_ref, cerr) }
+  berr := oci_upload_blob(arena, &parts, data, auth_hdr, tls_verify)
+  if berr.len > 0 { return strings.format(arena, "push {} attachment for '{}': {}", suffix, image_ref, berr) }
+
+  manifest := strings.format(
+    arena,
+    "{{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"artifactType\":{},\"config\":{{\"mediaType\":\"application/vnd.oci.empty.v1+json\",\"digest\":\"sha256:{}\",\"size\":{}}},\"layers\":[{{\"mediaType\":{},\"digest\":\"sha256:{}\",\"size\":{}}}]}}",
+    json.write_string(arena, artifact_type),
+    sha256_hex(arena, empty_cfg),
+    empty_cfg.len,
+    json.write_string(arena, layer_type),
+    sha256_hex(arena, data),
+    data.len,
+  )
+  for t in attachment_tags(arena, &parts, image_digest, suffix) {
+    man_url := strings.format(arena, "{}://{}/v2/{}/manifests/{}", parts.scheme, parts.registry, parts.repo, t)
+    r := oci_http(arena, "PUT", man_url, "application/vnd.oci.image.manifest.v1+json", manifest, tls_verify, "", auth_hdr) catch {
+      return strings.format(arena, "cannot reach registry to push manifest {}", man_url)
+    }
+    if r.status != 201 && r.status != 200 {
+      return http_fail(arena, strings.format(arena, "pushing manifest {}", man_url), &r)
+    }
+  }
+  return ""
+}
+
+/// Attaches a draw Ed25519 `.sig.json` attestation envelope to an OCI registry as an OCI 1.1 artifact
+/// manifest (`sha256-<image digest hex>.sig` and `<tag>.sig`) so `draw verify <image>` can verify it
+/// at pull time. Returns "" on success, otherwise why the push failed.
+pub fn push_oci_attestation(arena: *mem.Arena, image_ref: str, image_digest: str, sig_path: str, tls_verify: bool) str {
+  return push_oci_artifact(arena, image_ref, image_digest, sig_path, 4 * mem.MiB, "sig", "application/vnd.draw.attestation+json", "application/vnd.draw.attestation+json", tls_verify)
+}
+
+/// Attaches a CycloneDX 1.5 SBOM JSON file to an OCI registry as an OCI 1.1 artifact manifest
+/// (`<tag>.sbom`, plus `sha256-<hex>.sbom` when `image_digest` is known). Returns "" on success.
+pub fn push_oci_sbom(arena: *mem.Arena, image_ref: str, image_digest: str, sbom_path: str, tls_verify: bool) str {
+  return push_oci_artifact(arena, image_ref, image_digest, sbom_path, 16 * mem.MiB, "sbom", "application/vnd.cyclonedx+json", "application/vnd.cyclonedx+json", tls_verify)
+}
+
+/// Attaches a DSSE SLSA v1.0 Provenance file (`.slsa.intoto.json`) to an OCI registry as an OCI 1.1
+/// artifact manifest (`sha256-<hex>.att` and `<tag>.att`, layer `application/vnd.dsse.envelope.v1+json`).
+/// Returns "" on success.
+pub fn push_oci_provenance(arena: *mem.Arena, image_ref: str, image_digest: str, prov_path: str, tls_verify: bool) str {
+  return push_oci_artifact(arena, image_ref, image_digest, prov_path, 4 * mem.MiB, "att", "application/vnd.in-toto+json", "application/vnd.dsse.envelope.v1+json", tls_verify)
+}
+
+// Fetches the single-layer artifact stored under `tag` and returns its blob, after checking the blob
+// against the layer descriptor's digest and size.
+fn oci_fetch_attachment(arena: *mem.Arena, parts: *const OciRefParts, tag: str, auth_hdr: str, tls_verify: bool) OciFetched {
+  m := oci_fetch_manifest(arena, parts, tag, "application/vnd.oci.image.manifest.v1+json", auth_hdr, tls_verify)
+  if !m.ok { return m }
+  mparsed := json.parse(arena, m.body) catch {
+    return OciFetched{ ok: false, error: strings.format(arena, "invalid JSON in attachment manifest '{}'", tag) }
   }
   layers := json.object_get(mparsed, "layers")
   if !json.is_array(layers) || json.count(layers) == 0 {
-    return VerifyResult{ ok: false, error: "remote OCI attestation manifest has no layers" }
+    return OciFetched{ ok: false, error: strings.format(arena, "attachment manifest '{}' has no layers", tag) }
   }
-  layer_digest := json.get<str>(json.at(layers, 0), "digest") catch ""
+  layer0 := json.at(layers, 0)
+  layer_digest := normalize_image_digest(arena, json.get<str>(layer0, "digest") catch "")
   if layer_digest.len == 0 {
-    return VerifyResult{ ok: false, error: "remote OCI attestation layer missing digest" }
+    return OciFetched{ ok: false, error: strings.format(arena, "attachment manifest '{}' has no sha256 layer digest", tag) }
   }
-  blob_url := strings.format(arena, "{}/blobs/{}", base, layer_digest)
-  bcap := oci_reg_curl(arena, "GET", blob_url, "", "", tls_verify, "", auth_hdr) catch {
-    return VerifyResult{ ok: false, error: strings.format(arena, "failed to fetch attestation blob {}", layer_digest) }
+  layer_size := json.get<i64>(layer0, "size") catch -1
+  blob_url := strings.format(arena, "{}://{}/v2/{}/blobs/{}", parts.scheme, parts.registry, parts.repo, layer_digest)
+  resp := oci_http(arena, "GET", blob_url, "", "", tls_verify, "", auth_hdr) catch {
+    return OciFetched{ ok: false, error: strings.format(arena, "cannot fetch attachment blob {}", layer_digest) }
   }
-  _ = fs.make_directory_all(".draw") catch {}
-  tmp_sig := strings.format(arena, ".draw/.verify-{}.sig.json", sha256_short_hex(arena, image_ref))
-  fs.write_all(tmp_sig, bcap.output) catch {
-    return VerifyResult{ ok: false, error: "failed to write temporary remote signature" }
+  if resp.status != 200 {
+    return OciFetched{ ok: false, error: http_fail(arena, strings.format(arena, "attachment blob {}", layer_digest), &resp) }
   }
-  defer {
-    _ = fs.remove(tmp_sig) catch {}
+  got := strings.format(arena, "sha256:{}", sha256_hex(arena, resp.body))
+  if !bytes.equal(got, layer_digest) {
+    return OciFetched{ ok: false, error: strings.format(arena, "attachment blob does not match its descriptor (expected {}, got {})", layer_digest, got) }
   }
-  return verify_signature_file(arena, tmp_sig, pub_key_arg)
+  if layer_size >= 0 && #cast(usize, layer_size) != resp.body.len {
+    return OciFetched{ ok: false, error: strings.format(arena, "attachment blob size {} does not match its descriptor size {}", resp.body.len, layer_size) }
+  }
+  return OciFetched{ ok: true, body: resp.body, digest: got }
 }
 
-// Attaches a DSSE SLSA v1.0 Provenance file (`.slsa.intoto.json`) to an OCI registry as an OCI 1.1
-// artifact manifest (`<registry>/<repo>:<tag>.att`, mediaType `application/vnd.dsse.envelope.v1+json`).
-pub fn push_oci_provenance(arena: *mem.Arena, image_ref: str, prov_path: str, tls_verify: bool) bool {
-  parts := parse_oci_ref(arena, image_ref, tls_verify)
-  if !parts.ok { return false }
-  prov_bytes := fs.read_all(arena, prov_path, 4 * mem.MiB) catch { return false }
-  if prov_bytes.len == 0 { return false }
-
-  auth_hdr := oci_resolve_registry_auth(arena, &parts, "pull,push", tls_verify)
-  prov_sha := sha256_hex(arena, prov_bytes)
-  empty_cfg := "{}"
-  cfg_sha := sha256_hex(arena, empty_cfg)
-
-  base := strings.format(arena, "{}://{}/v2/{}", parts.scheme, parts.registry, parts.repo)
-  cfg_url := strings.format(arena, "{}/blobs/uploads/?digest=sha256:{}", base, cfg_sha)
-  _ = oci_reg_curl(arena, "PUT", cfg_url, "application/octet-stream", empty_cfg, tls_verify, "", auth_hdr) catch { return false }
-  blob_url := strings.format(arena, "{}/blobs/uploads/?digest=sha256:{}", base, prov_sha)
-  _ = oci_reg_curl(arena, "PUT", blob_url, "application/octet-stream", prov_bytes, tls_verify, "", auth_hdr) catch { return false }
-
-  att_tag := strings.format(arena, "{}.att", parts.sig_tag[..parts.sig_tag.len - 4])
-  manifest := strings.format(
-    arena,
-    "{{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"artifactType\":\"application/vnd.in-toto+json\",\"config\":{{\"mediaType\":\"application/vnd.oci.empty.v1+json\",\"digest\":\"sha256:{}\",\"size\":{}}},\"layers\":[{{\"mediaType\":\"application/vnd.dsse.envelope.v1+json\",\"digest\":\"sha256:{}\",\"size\":{}}}]}}",
-    cfg_sha,
-    empty_cfg.len,
-    prov_sha,
-    prov_bytes.len,
-  )
-  man_url := strings.format(arena, "{}/manifests/{}", base, att_tag)
-  _ = oci_reg_curl(arena, "PUT", man_url, "application/vnd.oci.image.manifest.v1+json", manifest, tls_verify, "", auth_hdr) catch { return false }
-  return true
-}
-
-// Fetches an attached DSSE SLSA v1.0 Provenance manifest (`<registry>/<repo>:<tag>.att`)
-// from an OCI registry and verifies its Ed25519 DSSE signature + in-toto SLSA v1.0 statement.
-pub fn verify_oci_provenance(arena: *mem.Arena, image_ref: str, pub_key_arg: str, tls_verify: bool) VerifyResult {
+// Resolves `image_ref` to its manifest digest, fetches the `suffix` attachment for it, and returns the
+// attachment bytes. `image_digest_out` receives the resolved digest.
+fn fetch_bound_attachment(arena: *mem.Arena, image_ref: str, suffix: str, tls_verify: bool, image_digest_out: *str, err_out: *str) []u8 {
+  empty: []u8
   parts := parse_oci_ref(arena, image_ref, tls_verify)
   if !parts.ok {
-    return VerifyResult{ ok: false, error: strings.format(arena, "invalid OCI image reference '{}'", image_ref) }
+    err_out.* = strings.format(arena, "invalid OCI image reference '{}'", image_ref)
+    return empty
   }
   auth_hdr := oci_resolve_registry_auth(arena, &parts, "pull", tls_verify)
-  base := strings.format(arena, "{}://{}/v2/{}", parts.scheme, parts.registry, parts.repo)
-  att_tag := strings.format(arena, "{}.att", parts.sig_tag[..parts.sig_tag.len - 4])
-  man_url := strings.format(arena, "{}/manifests/{}", base, att_tag)
-  mcap := oci_reg_curl(arena, "GET", man_url, "", "", tls_verify, "application/vnd.oci.image.manifest.v1+json", auth_hdr) catch {
-    return VerifyResult{ ok: false, error: strings.format(arena, "no SLSA provenance manifest found at {}", man_url) }
+  img := oci_fetch_manifest(arena, &parts, parts.tag, ManifestAccept, auth_hdr, tls_verify)
+  if !img.ok {
+    err_out.* = strings.format(arena, "cannot resolve the image digest of '{}': {}", image_ref, img.error)
+    return empty
   }
-  mparsed := json.parse(arena, mcap.output) catch {
-    return VerifyResult{ ok: false, error: "invalid JSON in remote OCI provenance manifest" }
+  image_digest_out.* = img.digest
+  last_err: str = ""
+  for t in attachment_tags(arena, &parts, img.digest, suffix) {
+    a := oci_fetch_attachment(arena, &parts, t, auth_hdr, tls_verify)
+    if a.ok { return a.body }
+    if last_err.len == 0 { last_err = a.error }
   }
-  layers := json.object_get(mparsed, "layers")
-  if !json.is_array(layers) || json.count(layers) == 0 {
-    return VerifyResult{ ok: false, error: "remote OCI provenance manifest has no layers" }
+  err_out.* = strings.format(arena, "no usable .{} attachment for '{}' ({}): {}", suffix, image_ref, img.digest, last_err)
+  return empty
+}
+
+/// Fetches the Ed25519 attestation attached to `image_ref` and verifies it against the trusted key
+/// `pub_key_arg`. The attestation must sign the digest `image_ref` resolves to in the registry, so a
+/// signature copied from another image does not verify.
+pub fn verify_oci_attestation(arena: *mem.Arena, image_ref: str, pub_key_arg: str, tls_verify: bool, require_sbom: bool) VerifyResult {
+  img_digest: str = ""
+  ferr: str = ""
+  blob := fetch_bound_attachment(arena, image_ref, "sig", tls_verify, &img_digest, &ferr)
+  if ferr.len > 0 { return VerifyResult{ ok: false, error: ferr } }
+  vr := verify_signature_bytes(arena, blob, strings.format(arena, "{}.sig", image_ref), pub_key_arg, require_sbom)
+  if !vr.ok { return vr }
+  return bind_to_image(arena, vr, image_ref, img_digest)
+}
+
+/// Fetches the DSSE SLSA v1.0 provenance attached to `image_ref` and verifies its Ed25519 DSSE signature
+/// against `pub_key_arg`; its subject digest must be the digest `image_ref` resolves to.
+pub fn verify_oci_provenance(arena: *mem.Arena, image_ref: str, pub_key_arg: str, tls_verify: bool, require_sbom: bool) VerifyResult {
+  img_digest: str = ""
+  ferr: str = ""
+  blob := fetch_bound_attachment(arena, image_ref, "att", tls_verify, &img_digest, &ferr)
+  if ferr.len > 0 { return VerifyResult{ ok: false, error: ferr } }
+  vr := verify_slsa_provenance_bytes(arena, blob, strings.format(arena, "{}.att", image_ref), pub_key_arg, require_sbom)
+  if !vr.ok { return vr }
+  return bind_to_image(arena, vr, image_ref, img_digest)
+}
+
+fn bind_to_image(arena: *mem.Arena, vr_in: VerifyResult, image_ref: str, image_digest: str) VerifyResult {
+  vr := vr_in
+  signed := normalize_image_digest(arena, vr.digest)
+  if signed.len == 0 || !bytes.equal(signed, image_digest) {
+    vr.ok = false
+    vr.error = strings.format(arena, "signature is valid but covers image digest '{}', while '{}' resolves to {} (signature belongs to a different image)", vr.digest, image_ref, image_digest)
+    return vr
   }
-  layer_digest := json.get<str>(json.at(layers, 0), "digest") catch ""
-  if layer_digest.len == 0 {
-    return VerifyResult{ ok: false, error: "remote OCI provenance layer missing digest" }
-  }
-  blob_url := strings.format(arena, "{}/blobs/{}", base, layer_digest)
-  bcap := oci_reg_curl(arena, "GET", blob_url, "", "", tls_verify, "", auth_hdr) catch {
-    return VerifyResult{ ok: false, error: strings.format(arena, "failed to fetch provenance blob {}", layer_digest) }
-  }
-  _ = fs.make_directory_all(".draw") catch {}
-  tmp_prov := strings.format(arena, ".draw/.verify-{}.slsa.intoto.json", sha256_short_hex(arena, image_ref))
-  fs.write_all(tmp_prov, bcap.output) catch {
-    return VerifyResult{ ok: false, error: "failed to write temporary remote provenance" }
-  }
-  defer {
-    _ = fs.remove(tmp_prov) catch {}
-  }
-  return verify_slsa_provenance_file(arena, tmp_prov, pub_key_arg)
+  vr.digest = signed
+  return vr
 }

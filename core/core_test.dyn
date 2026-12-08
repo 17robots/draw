@@ -6,6 +6,8 @@ use "heap/strings"
 use "std/fs"
 use "std/testing"
 
+const TestDigest: str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
 fn has_substr(hay: []const u8, needle: []const u8) bool {
   _ = bytes.find(hay, needle) catch { return false }
   return true
@@ -22,7 +24,7 @@ fn test_parse_multistage_oci_recipe_and_render() {
   testing.expect(bytes.equal(loaded.recipe.name, "demo-api"), "name decoded")
   testing.expect(loaded.recipe.stages.len == 2, "two stages decoded")
 
-  cf := render_containerfile(arena, &loaded.recipe, "abcdef0123456789")
+  cf := render_containerfile(arena, &loaded.recipe, "abcdef0123456789", &BuildOptions{})
   testing.expect(has_substr(cf, "FROM docker.io/library/alpine:3.20 AS builder"), "builder stage rendered")
   testing.expect(has_substr(cf, "COPY --from=builder /src/out.txt /app/out.txt"), "multi-stage COPY rendered")
   testing.expect(has_substr(cf, "EXPOSE 8080"), "EXPOSE rendered")
@@ -35,16 +37,16 @@ fn test_render_hash_label_tracks_rendered_output() {
 
   loaded := parse_recipe_source(arena, "name = rh\ntarget = oci\nfrom = \"alpine:3.20\"\nrun = [\"echo one\"]\n", "rh.dcf")
   testing.expect(loaded.ok, loaded.error)
-  cf := render_containerfile(arena, &loaded.recipe, "00112233aabbccdd")
-  want := containerfile_render_hash(arena, &loaded.recipe, "00112233aabbccdd")
+  cf := render_containerfile(arena, &loaded.recipe, "00112233aabbccdd", &BuildOptions{})
+  want := containerfile_render_hash(arena, &loaded.recipe, "00112233aabbccdd", &BuildOptions{})
   label := strings.format(arena, "LABEL draw.render_hash=\"{}\"\n", want)
   testing.expect(bytes.ends_with(cf, label), "render hash label is stamped last")
-  testing.expect(bytes.equal(want, containerfile_render_hash(arena, &loaded.recipe, "00112233aabbccdd")), "render hash is deterministic")
-  testing.expect(!bytes.equal(want, containerfile_render_hash(arena, &loaded.recipe, "ffeeddccbbaa9988")), "render hash covers the context label")
+  testing.expect(bytes.equal(want, containerfile_render_hash(arena, &loaded.recipe, "00112233aabbccdd", &BuildOptions{})), "render hash is deterministic")
+  testing.expect(!bytes.equal(want, containerfile_render_hash(arena, &loaded.recipe, "ffeeddccbbaa9988", &BuildOptions{})), "render hash covers the context label")
 
   other := parse_recipe_source(arena, "name = rh\ntarget = oci\nfrom = \"alpine:3.20\"\nrun = [\"echo two\"]\n", "rh.dcf")
   testing.expect(other.ok, other.error)
-  testing.expect(!bytes.equal(want, containerfile_render_hash(arena, &other.recipe, "00112233aabbccdd")), "different rendered steps give a different render hash")
+  testing.expect(!bytes.equal(want, containerfile_render_hash(arena, &other.recipe, "00112233aabbccdd", &BuildOptions{})), "different rendered steps give a different render hash")
 }
 
 fn test_semantic_error_on_bad_copy_from_stage() {
@@ -116,7 +118,7 @@ fn test_drawignore_cache_mounts_secrets_and_digest() {
   src := "name = hardened\ntarget = oci\nignore = [\"*.log\", \"target/\"]\nstages = [\n  {\n    name = build\n    from = \"docker.io/library/alpine:3.20\"\n    cache_mounts = [\"/root/.cargo/registry\"]\n    secrets = [\"npmrc\"]\n    run = [\"echo ok\"]\n  }\n]\n"
   loaded := parse_recipe_source(arena, src, "hardened.dcf")
   testing.expect(loaded.ok, loaded.error)
-  cf := render_containerfile(arena, &loaded.recipe, "1122334455667788")
+  cf := render_containerfile(arena, &loaded.recipe, "1122334455667788", &BuildOptions{})
   testing.expect(has_substr(cf, "RUN --mount=type=cache,target=/root/.cargo/registry --mount=type=secret,id=npmrc echo ok"), "cache + secret mounts rendered")
 
   dir := "/tmp/draw-ignore-test"
@@ -147,7 +149,7 @@ fn test_ordered_steps_and_relative_output_dcf() {
   src := "name = step-app\ntarget = oci\noutput_dcf = \"../generated/image.dcf\"\nstages = [\n  {\n    name = app\n    from = \"docker.io/library/alpine:3.20\"\n    steps = [\n      { copy { src = pkg.json, dst = /app/pkg.json } }\n      { run = \"echo install\" }\n      { copy { src = main.ts, dst = /app/main.ts } }\n    ]\n  }\n]\n"
   loaded := parse_recipe_source(arena, src, "app/image.dcf")
   testing.expect(loaded.ok, loaded.error)
-  cf := render_containerfile(arena, &loaded.recipe, "1234567890abcdef")
+  cf := render_containerfile(arena, &loaded.recipe, "1234567890abcdef", &BuildOptions{})
   i1 := bytes.find(cf, "COPY pkg.json /app/pkg.json") catch 999999
   i2 := bytes.find(cf, "RUN echo install") catch 999999
   i3 := bytes.find(cf, "COPY main.ts /app/main.ts") catch 999999
@@ -180,7 +182,7 @@ fn test_concise_shorthands_and_keyed_stages() {
   testing.expect(s2.recipe.stages.len == 2, "keyed stages count")
   testing.expect(bytes.equal(s2.recipe.stages[0].name, "builder") && bytes.equal(s2.recipe.stages[1].name, "runtime"), "keyed stage names preserved in order")
   testing.expect(bytes.equal(s2.recipe.stages[1].copy[0].from, "builder") && bytes.equal(s2.recipe.stages[1].copy[0].src, "/out/app") && bytes.equal(s2.recipe.stages[1].copy[0].dst, "/usr/local/bin/app"), "stage:src dst copy shorthand")
-  cf := render_containerfile(arena, &s2.recipe, "abcdef0123456789")
+  cf := render_containerfile(arena, &s2.recipe, "abcdef0123456789", &BuildOptions{})
   testing.expect(has_substr(cf, "COPY --from=builder /out/app /usr/local/bin/app"), "rendered multi-stage copy")
   testing.expect(has_substr(cf, "RUN go build -o /out/app ."), "rendered string step")
 
@@ -253,6 +255,11 @@ fn test_spdx_sbom_and_ed25519_sign_verify_tamper() {
   res := build_oci_recipe(arena, &loaded.recipe, &opts)
   testing.expect(res.ok, res.error)
   testing.expect(res.sbom_path.len > 0 && fs.exists(res.sbom_path), "SPDX SBOM written")
+  testing.expect(res.signature_path.len == 0, "a dry run has no image digest, so it is not signed")
+
+  // Sign a result with a real image digest.
+  res.image_digest = TestDigest
+  res.signature_path = sign_build_result(arena, loaded.recipe.name, &res, key_path) catch ""
   testing.expect(res.signature_path.len > 0 && fs.exists(res.signature_path), "Ed25519 signature written")
 
   empty_b: []u8
@@ -262,18 +269,18 @@ fn test_spdx_sbom_and_ed25519_sign_verify_tamper() {
   testing.expect(has_substr(sbom_txt, "\"SPDXRef-Artifact\""), "SPDX artifact package")
 
   // Verify valid signature + SBOM hash
-  vr := verify_signature_file(arena, res.signature_path, pub_path)
+  vr := verify_signature_file(arena, res.signature_path, pub_path, true)
   testing.expect(vr.ok && vr.sbom_verified, vr.error)
 
   // Verify wrong key is cryptographically rejected
   empty_kp := SigningKeypair{}
   other_kp := generate_ed25519_keypair(arena) catch empty_kp
-  bad_key_vr := verify_signature_file(arena, res.signature_path, other_kp.public_b64)
+  bad_key_vr := verify_signature_file(arena, res.signature_path, other_kp.public_b64, true)
   testing.expect(!bad_key_vr.ok, "wrong Ed25519 public key must fail verification")
 
   // Tamper 1 byte in SBOM -> must be detected!
   _ = fs.write_all(res.sbom_path, strings.format(arena, "{} ", sbom_txt)) catch {}
-  tamper_vr := verify_signature_file(arena, res.signature_path, pub_path)
+  tamper_vr := verify_signature_file(arena, res.signature_path, pub_path, true)
   testing.expect(!tamper_vr.ok, "tampered SBOM must fail digest verification")
 }
 
@@ -416,7 +423,10 @@ fn test_dsse_slsa_provenance_and_sbom_policy() {
   opts := BuildOptions{ dry_run: true }
   res := build_oci_recipe(arena, &loaded.recipe, &opts)
   testing.expect(res.ok, res.error)
-  testing.expect(res.provenance_path.len > 0 && fs.exists(res.provenance_path), "DSSE SLSA v1.0 provenance file written")
+  res.image_digest = strings.format(arena, "ghcr.io/17robots/slsa-unit@{}", TestDigest)
+  _ = sign_build_result(arena, loaded.recipe.name, &res, key_path) catch ""
+  res.provenance_path = ".draw/slsa-unit.slsa.intoto.json"
+  testing.expect(fs.exists(res.provenance_path), "DSSE SLSA v1.0 provenance file written")
 
   empty_b: []u8
   prov_raw := fs.read_all(arena, res.provenance_path, 256 * 1024) catch empty_b
@@ -424,21 +434,23 @@ fn test_dsse_slsa_provenance_and_sbom_policy() {
   testing.expect(has_substr(prov_raw, "\"signatures\":[{\"keyid\":\"sha256:"), "DSSE keyid signature present")
 
   // Verify via verify_slsa_provenance_file AND auto-detect via verify_signature_file
-  vr := verify_slsa_provenance_file(arena, res.provenance_path, pub_path)
+  vr := verify_slsa_provenance_file(arena, res.provenance_path, pub_path, true)
   testing.expect(vr.ok && vr.slsa_verified && vr.sbom_verified, vr.error)
-  vr_auto := verify_signature_file(arena, res.provenance_path, pub_path)
+  // A RepoDigests-style `repo@sha256:<hex>` digest becomes the subject digest itself.
+  testing.expect(bytes.equal(vr.digest, TestDigest), "SLSA subject is the image digest, not a hash of the tag")
+  vr_auto := verify_signature_file(arena, res.provenance_path, pub_path, true)
   testing.expect(vr_auto.ok && vr_auto.slsa_verified, vr_auto.error)
 
   // Wrong key rejected
   empty_kp := SigningKeypair{}
   other := generate_ed25519_keypair(arena) catch empty_kp
-  bad_vr := verify_slsa_provenance_file(arena, res.provenance_path, other.public_b64)
+  bad_vr := verify_slsa_provenance_file(arena, res.provenance_path, other.public_b64, true)
   testing.expect(!bad_vr.ok, "wrong public key must fail DSSE SLSA verification")
 
   // Tampered SBOM detected via resolvedDependencies digest
   sbom_txt := fs.read_all(arena, res.sbom_path, 256 * 1024) catch empty_b
   _ = fs.write_all(res.sbom_path, strings.format(arena, "{} ", sbom_txt)) catch {}
-  t_vr := verify_slsa_provenance_file(arena, res.provenance_path, pub_path)
+  t_vr := verify_slsa_provenance_file(arena, res.provenance_path, pub_path, true)
   testing.expect(!t_vr.ok, "tampered resolvedDependency SBOM must fail SLSA verification")
 
   // CycloneDX SBOM policy gate (--deny-pkg & --max-components)
@@ -504,7 +516,7 @@ fn test_spdx_sbom_lists_scanned_packages_and_stays_signed() {
 
   loaded := parse_recipe_source(arena, "name = spdx-pkgs\ntag = \"localhost/spdx-pkgs:v1\"\nfrom = \"docker.io/library/alpine:3.20\"\n", "spdx.dcf")
   testing.expect(loaded.ok, loaded.error)
-  res := BuildResult{ ok: true, target: "oci", primary_tag: "localhost/spdx-pkgs:v1", artifact_id: "abc", recipe_hash: "r1", context_hash: "c1" }
+  res := BuildResult{ ok: true, target: "oci", primary_tag: "localhost/spdx-pkgs:v1", image_digest: TestDigest, artifact_id: "abc", recipe_hash: "r1", context_hash: "c1" }
   scan := parse_package_scan(arena, "os|alpine|3.20.3\napk|musl|1.2.5-r0|x86_64|\n")
   res.sbom_path = write_sbom(arena, &loaded.recipe, &res, &scan)
 
@@ -517,7 +529,7 @@ fn test_spdx_sbom_lists_scanned_packages_and_stays_signed() {
 
   sig := sign_build_result(arena, "spdx-pkgs", &res, key_path) catch ""
   testing.expect(sig.len > 0, "signing succeeds")
-  vr := verify_signature_file(arena, sig, pub_path)
+  vr := verify_signature_file(arena, sig, pub_path, true)
   testing.expect(vr.ok && vr.sbom_verified, vr.error)
 }
 
@@ -550,6 +562,7 @@ fn test_recipe_sbom_gate() {
   testing.expect(!none.ok && none.violations.len == 1, "require_packages fails an unscannable image")
 
   plain := SbomPolicySpec{}
+  no_warn: str = ""
   testing.expect(!sbom_policy_active(&plain), "no sbom block, no gate")
-  testing.expect(enforce_recipe_sbom_policy(arena, &RecipeSpec{}, "localhost/none:latest").len == 0, "no gate never scans")
+  testing.expect(enforce_recipe_sbom_policy(arena, &RecipeSpec{}, "localhost/none:latest", "", false, &no_warn).len == 0, "no gate never scans")
 }

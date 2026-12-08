@@ -40,6 +40,8 @@ pub struct BuildResult {
   signature_path: str,
   provenance_path: str,
   error: str,
+  /// Non-fatal problems to report, e.g. policy checks skipped under `--allow-unenforced-policy`.
+  warning: str,
 }
 
 pub fn now_unix_secs() i64 {
@@ -58,6 +60,15 @@ fn parent_dir(path: str) str {
   return "."
 }
 
+/// The pullable digest reference for `IMAGE_DIGEST`: `<repo>@sha256:<hex>` for an OCI image whose
+/// `image_digest` is a bare content digest (what draw signs), otherwise `image_digest` unchanged.
+pub fn image_digest_ref(arena: *mem.Arena, res: *const BuildResult) str {
+  if !bytes.equal(res.target, "oci") || res.primary_tag.len == 0 || bytes.contains(res.image_digest, "@") { return res.image_digest }
+  d := normalize_image_digest(arena, res.image_digest)
+  if d.len == 0 { return res.image_digest }
+  return strings.format(arena, "{}@{}", image_ref_repo(res.primary_tag), d)
+}
+
 // Writes an immutable `.dcf` output file consumable directly via DCF `use` in `dam` or `desk`.
 pub fn emit_artifact_dcf(arena: *mem.Arena, path: str, res: *const BuildResult) !io.IoErr {
   if path.len == 0 { return }
@@ -67,7 +78,7 @@ pub fn emit_artifact_dcf(arena: *mem.Arena, path: str, res: *const BuildResult) 
   }
   pushed_s: str = "false"
   if res.pushed { pushed_s = "true" }
-  digest_val := res.image_digest
+  digest_val := image_digest_ref(arena, res)
   if digest_val.len == 0 { digest_val = res.primary_tag }
   content := strings.format(
     arena,
@@ -232,6 +243,8 @@ pub struct CdxSbomResult {
   components: usize,
   sha256: str,
   error: str,
+  /// Set when the live package scan was requested but did not complete.
+  scan_error: str,
 }
 
 /// One OS package found inside an image.
@@ -252,11 +265,17 @@ pub struct PackageScan {
   /// os-release VERSION_ID, e.g. "3.20.3", "12".
   os_version: str,
   packages: []OsPackage,
+  /// True only when the scan ran to the end and its output was read in full (the `end|ok` line).
+  /// A policy is never judged on an incomplete scan.
+  complete: bool,
+  /// Why the scan is incomplete, when it is.
+  error: str,
 }
 
-// Prints `os|<ID>|<VERSION_ID>` then one `<kind>|<name>|<version>|<arch>|<epoch>` line per package.
+// Prints `os|<ID>|<VERSION_ID>` then one `<kind>|<name>|<version>|<arch>|<epoch>` line per package,
+// then `end|ok` only when the package listing succeeded, so a failed or cut-off scan is detectable.
 // apk is read from its database because `apk info -v` joins name and version ambiguously.
-const PackageScanScript: str = "if [ -r /etc/os-release ]; then . /etc/os-release; echo \"os|${ID:-}|${VERSION_ID:-}\"; fi; if [ -r /lib/apk/db/installed ]; then awk -F: '/^P:/{p=$2} /^V:/{v=$2} /^A:/{a=$2} /^$/{if(p!=\"\")print \"apk|\" p \"|\" v \"|\" a \"|\"; p=\"\"} END{if(p!=\"\")print \"apk|\" p \"|\" v \"|\" a \"|\"}' /lib/apk/db/installed; elif command -v dpkg-query >/dev/null 2>&1; then dpkg-query -W -f='deb|${Package}|${Version}|${Architecture}|\\n' 2>/dev/null; elif command -v rpm >/dev/null 2>&1; then rpm -qa --qf 'rpm|%{NAME}|%{VERSION}-%{RELEASE}|%{ARCH}|%{EPOCH}\\n' 2>/dev/null; fi"
+const PackageScanScript: str = "if [ -r /etc/os-release ]; then . /etc/os-release; echo \"os|${ID:-}|${VERSION_ID:-}\"; fi; { if [ -r /lib/apk/db/installed ]; then awk -F: '/^P:/{p=$2} /^V:/{v=$2} /^A:/{a=$2} /^$/{if(p!=\"\")print \"apk|\" p \"|\" v \"|\" a \"|\"; p=\"\"} END{if(p!=\"\")print \"apk|\" p \"|\" v \"|\" a \"|\"}' /lib/apk/db/installed; elif command -v dpkg-query >/dev/null 2>&1; then dpkg-query -W -f='deb|${Package}|${Version}|${Architecture}|\\n'; elif command -v rpm >/dev/null 2>&1; then rpm -qa --qf 'rpm|%{NAME}|%{VERSION}-%{RELEASE}|%{ARCH}|%{EPOCH}\\n'; fi; } && echo 'end|ok'"
 
 fn split_bar(arena: *mem.Arena, line: str) []str {
   parts := array.make<str>(arena)
@@ -288,14 +307,18 @@ pub fn parse_package_scan(arena: *mem.Arena, output: str) PackageScan {
       scan.os_version = f[2]
       continue
     }
+    if f.len == 2 && bytes.equal(f[0], "end") && bytes.equal(f[1], "ok") {
+      scan.complete = true
+      continue
+    }
     if f.len < 4 || f[1].len == 0 { continue }
     if !bytes.equal(f[0], "apk") && !bytes.equal(f[0], "deb") && !bytes.equal(f[0], "rpm") { continue }
     epoch: str = ""
     if f.len >= 5 && f[4].len > 0 && !bytes.equal(f[4], "(none)") { epoch = f[4] }
     array.push(&pkgs, OsPackage{ kind: f[0], name: f[1], version: f[2], arch: f[3], epoch: epoch })
-    if pkgs.items.len >= 5000 { break }
   }
   scan.packages = pkgs.items
+  if !scan.complete { scan.error = "package scan output ended early (truncated or the package manager failed)" }
   return scan
 }
 
@@ -341,25 +364,40 @@ pub fn os_package_purl(arena: *mem.Arena, scan: *const PackageScan, p: *const Os
   return strings.bytes(&b)
 }
 
-/// Lists the OS and packages inside a local OCI image by running a shell in it.
-/// Returns an empty scan when no builder is available or the image has no shell (distroless, scratch).
-pub fn scan_live_oci_packages(arena: *mem.Arena, image_tag: str) PackageScan {
-  empty := PackageScan{}
-  if image_tag.len == 0 { return empty }
+/// Lists the OS and packages inside a local OCI image (for `platform`, or the host's when "")
+/// by running a shell in it. The scan is incomplete (`complete == false`, `error` set) when no
+/// builder is available, the image cannot run here or has no shell (distroless, scratch), or the
+/// output was cut short.
+pub fn scan_live_oci_packages(arena: *mem.Arena, image_tag: str, platform: str) PackageScan {
+  if image_tag.len == 0 { return PackageScan{ error: "no image to scan" } }
   cli := detect_oci_builder(arena)
-  if cli.len == 0 { return empty }
-  args: [7][]const u8 = [cli, "run", "--rm", "--entrypoint", "sh", image_tag, "-c"]
+  if cli.len == 0 { return PackageScan{ error: "no OCI builder found in PATH to scan the image" } }
   full := array.make<[]const u8>(arena)
-  for a in args { array.push(&full, a) }
+  array.push(&full, cli)
+  array.push(&full, "run")
+  array.push(&full, "--rm")
+  array.push(&full, "--pull=never")
+  if platform.len > 0 {
+    array.push(&full, "--platform")
+    array.push(&full, platform)
+  }
+  array.push(&full, "--entrypoint")
+  array.push(&full, "sh")
+  array.push(&full, image_tag)
+  array.push(&full, "-c")
   array.push(&full, PackageScanScript)
   cap := process.capture(
     arena,
     cli,
     full.items,
     process.Options{ environment: inherit_env(arena), group: true },
-    process.CaptureOptions{ timeout: 60 * time.Second, output_limit: 4 * mem.MiB, error_limit: 16 * 1024 },
-  ) catch { return empty }
-  if !cap.exit.finished || cap.exit.code != 0 { return empty }
+    process.CaptureOptions{ timeout: 120 * time.Second, output_limit: 64 * mem.MiB, error_limit: 16 * 1024 },
+  ) catch {
+    return PackageScan{ error: strings.format(arena, "failed to run a package scan in '{}'", image_tag) }
+  }
+  if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
+    return PackageScan{ error: strings.format(arena, "package scan in '{}' failed (exit {}): {}", image_tag, cap.exit.code, trim_ascii(cap.errors)) }
+  }
   return parse_package_scan(arena, cap.output)
 }
 
@@ -483,8 +521,10 @@ pub fn write_cyclonedx_sbom(
     )
     comp_count += 1
   }
+  scan_err: str = ""
   if inspect_live && bytes.equal(recipe.target, "oci") {
-    scan := scan_live_oci_packages(arena, res.primary_tag)
+    scan := scan_live_oci_packages(arena, res.primary_tag, "")
+    if !scan.complete { scan_err = scan.error }
     comp_count = append_os_components(arena, &b, &scan, comp_count)
   }
   strings.append(arena, &b, "]}\n")
@@ -497,6 +537,7 @@ pub fn write_cyclonedx_sbom(
     path: out_path,
     components: comp_count,
     sha256: sha256_hex(arena, raw),
+    scan_error: scan_err,
   }
 }
 
@@ -540,7 +581,7 @@ pub fn check_sbom_policy_ext(arena: *mem.Arena, sbom_path: str, deny_pkgs: []str
       if bytes.starts_with(cpurl, "pkg:apk/") || bytes.starts_with(cpurl, "pkg:deb/") || bytes.starts_with(cpurl, "pkg:rpm/") { os_pkgs += 1 }
       full_id := strings.format(arena, "{}={} {}", cname, cver, cpurl)
       for pat in deny_pkgs {
-        if pat.len > 0 && bytes.contains(full_id, pat) {
+        if pat.len > 0 && contains_ascii_fold(full_id, pat) {
           array.push(&vlist, strings.format(arena, "denied component '{}' (version '{}') matches policy pattern '{}'", cname, cver, pat))
         }
       }
@@ -571,7 +612,7 @@ pub fn check_package_policy(arena: *mem.Arena, scan: *const PackageScan, policy:
     p := &scan.packages[i]
     full_id := strings.format(arena, "{}={} {}", p.name, p.version, os_package_purl(arena, scan, p))
     for pat in policy.deny {
-      if pat.len > 0 && bytes.contains(full_id, pat) {
+      if pat.len > 0 && contains_ascii_fold(full_id, pat) {
         array.push(&vlist, strings.format(arena, "denied package '{}' (version '{}') matches policy pattern '{}'", p.name, p.version, pat))
       }
     }
@@ -579,11 +620,29 @@ pub fn check_package_policy(arena: *mem.Arena, scan: *const PackageScan, policy:
   return SbomPolicyResult{ ok: vlist.items.len == 0, components: total, violations: vlist.items }
 }
 
-/// Scans the locally built `image_tag` and enforces the recipe's `sbom { ... }` gate.
-/// Returns "" when the recipe has no gate or it passes, otherwise the joined violations.
-pub fn enforce_recipe_sbom_policy(arena: *mem.Arena, recipe: *const RecipeSpec, image_tag: str) str {
+/// Whether `hay` contains `needle`, ignoring ASCII case (package names and purls are compared this way).
+pub fn contains_ascii_fold(hay: []const u8, needle: []const u8) bool {
+  if needle.len == 0 { return true }
+  if needle.len > hay.len { return false }
+  for i in 0..hay.len - needle.len + 1 {
+    if bytes.equal_ascii_fold(hay[i..i + needle.len], needle) { return true }
+  }
+  return false
+}
+
+/// Scans the locally built `image_tag` (for `platform`, or the host's when "") and enforces the
+/// recipe's `sbom { ... }` gate. Returns "" when the recipe has no gate or it passes, otherwise the
+/// joined violations. A scan that fails or is cut short fails the gate, unless `allow_unenforced`
+/// is set, in which case it is reported through `warn` instead.
+pub fn enforce_recipe_sbom_policy(arena: *mem.Arena, recipe: *const RecipeSpec, image_tag: str, platform: str, allow_unenforced: bool, warn: *str) str {
   if !sbom_policy_active(&recipe.sbom_policy) { return "" }
-  scan := scan_live_oci_packages(arena, image_tag)
+  scan := scan_live_oci_packages(arena, image_tag, platform)
+  if !scan.complete {
+    msg := strings.format(arena, "SBOM policy cannot be enforced: {}", scan.error)
+    if !allow_unenforced { return strings.format(arena, "{} (pass --allow-unenforced-policy to build anyway)", msg) }
+    warn.* = join_warning(arena, warn.*, msg)
+    return ""
+  }
   pol := check_package_policy(arena, &scan, &recipe.sbom_policy)
   if pol.ok { return "" }
   return strings.format(arena, "SBOM policy violated: {}", strings.join(arena, pol.violations, "; "))

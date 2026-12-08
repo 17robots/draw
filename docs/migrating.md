@@ -24,7 +24,7 @@ draw build image.dcf
 | `COPY --from=builder` | `copy = ["builder:/out/app /app"]` or `{ from = builder, src = "...", dst = "...", chown = "..." }` |
 | `RUN --mount=type=cache,target=...` | `cache_mounts = ["/root/.bun/install/cache"]` |
 | `RUN --mount=type=secret,id=...` + `--secret` | `secrets = ["npmrc"]` + `draw build --secret id=npmrc,src=...` |
-| `.dockerignore` | `.drawignore` and/or `ignore = ["node_modules", ".git"]` |
+| `.dockerignore` | Kept as is (same pattern rules), plus optional `.drawignore` and/or `ignore = ["node_modules", ".git"]` |
 | `ARG` / `ENV` / `EXPOSE` / `CMD` | `args { ... }` / `env { ... }` / `expose = 8080` / `cmd = "bun run server.ts"` (or argv list) |
 | `docker build --push --iidfile` + shell parsing | `push = true` + `output_dcf` (auto-emits `IMAGE`, `IMAGE_DIGEST`, `ARTIFACT_ID` + SBOM) |
 

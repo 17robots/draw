@@ -60,14 +60,135 @@ fn sort_names(names: [][]const u8) {
   }
 }
 
-fn should_skip_ctx_entry(name: []const u8) bool {
-  if bytes.equal(name, ".git") || bytes.equal(name, ".draw") || bytes.equal(name, ".desk") || bytes.equal(name, ".dam") || bytes.equal(name, "node_modules") || bytes.equal(name, "build") {
-    return true
+
+// Context ignore rules follow .dockerignore / .containerignore semantics, because the same
+// list is handed to the builder (`--ignorefile`, or `<Containerfile>.dockerignore` for docker):
+// patterns are anchored at the context root, `*` and `?` stop at `/`, `**` spans any number of
+// directories, a pattern that matches a directory covers everything under it, and a `!` pattern
+// re-includes what an earlier one excluded (the last matching pattern wins).
+
+/// Entries draw never sends to the builder: VCS metadata and the tools' own state directories.
+pub fn builtin_context_excludes() []const str {
+  return [".git", ".draw", ".desk", ".dam"]
+}
+
+struct IgnoreRule {
+  negate: bool,
+  segs: []str,
+}
+
+fn split_segments(arena: *mem.Arena, path: []const u8) []str {
+  out := array.make<str>(arena)
+  start: usize = 0
+  for i in 0..path.len + 1 {
+    if i == path.len || path[i] == '/' {
+      seg := path[start..i]
+      if seg.len > 0 && !bytes.equal(seg, ".") { array.push(&out, seg) }
+      start = i + 1
+    }
   }
-  if name.len > 0 && (name[name.len - 1] == '~' || bytes.ends_with(name, ".swp") || bytes.ends_with(name, ".swo") || bytes.ends_with(name, ".tmp")) {
-    return true
+  return out.items
+}
+
+fn compile_ignore_rules(arena: *mem.Arena, lines: []const str) []IgnoreRule {
+  rules := array.make<IgnoreRule>(arena)
+  for raw in lines {
+    pat := trim_ascii(raw)
+    if pat.len == 0 || pat[0] == '#' { continue }
+    negate := false
+    if pat[0] == '!' {
+      negate = true
+      pat = trim_ascii(pat[1..])
+    }
+    segs := split_segments(arena, pat)
+    if segs.len == 0 { continue }
+    array.push(&rules, IgnoreRule{ negate: negate, segs: segs })
+  }
+  return rules.items
+}
+
+// Matches one path segment against one pattern segment: `*`, `?`, `[a-z]`, `[^x]`/`[!x]`, `\` escape.
+fn glob_segment(pat: []const u8, text: []const u8) bool {
+  if pat.len == 0 { return text.len == 0 }
+  if pat[0] == '*' {
+    for k in 0..text.len + 1 {
+      if glob_segment(pat[1..], text[k..]) { return true }
+    }
+    return false
+  }
+  if text.len == 0 { return false }
+  if pat[0] == '?' { return glob_segment(pat[1..], text[1..]) }
+  if pat[0] == '[' {
+    i: usize = 1
+    neg := false
+    if i < pat.len && (pat[i] == '^' || pat[i] == '!') {
+      neg = true
+      i += 1
+    }
+    matched := false
+    first := true
+    for i < pat.len && (first || pat[i] != ']') {
+      first = false
+      lo := pat[i]
+      if lo == '\\' && i + 1 < pat.len {
+        i += 1
+        lo = pat[i]
+      }
+      hi := lo
+      if i + 2 < pat.len && pat[i + 1] == '-' && pat[i + 2] != ']' {
+        hi = pat[i + 2]
+        i += 2
+      }
+      if text[0] >= lo && text[0] <= hi { matched = true }
+      i += 1
+    }
+    if i >= pat.len { return false }
+    if matched == neg { return false }
+    return glob_segment(pat[i + 1..], text[1..])
+  }
+  c := pat[0]
+  rest := pat[1..]
+  if c == '\\' && pat.len > 1 {
+    c = pat[1]
+    rest = pat[2..]
+  }
+  if c != text[0] { return false }
+  return glob_segment(rest, text[1..])
+}
+
+fn match_segments(p: []const str, s: []const str) bool {
+  if p.len == 0 { return s.len == 0 }
+  if bytes.equal(p[0], "**") {
+    // A trailing `**` (as in `dir/**`) needs at least one segment, like Docker's `dir/.*`.
+    min: usize = 0
+    if p.len == 1 { min = 1 }
+    if s.len < min { return false }
+    for k in min..s.len + 1 {
+      if match_segments(p[1..], s[k..]) { return true }
+    }
+    return false
+  }
+  if s.len == 0 { return false }
+  if !glob_segment(p[0], s[0]) { return false }
+  return match_segments(p[1..], s[1..])
+}
+
+// A rule matches a path when it matches the path itself or any parent directory of it.
+fn rule_matches(rule: *const IgnoreRule, segs: []const str) bool {
+  for n in 1..segs.len + 1 {
+    if match_segments(rule.segs, segs[..n]) { return true }
   }
   return false
+}
+
+fn is_excluded(rules: []const IgnoreRule, segs: []const str) bool {
+  excluded := false
+  for i in 0..rules.len {
+    // Only an exclude rule can change an included path, and only a `!` rule an excluded one.
+    if rules[i].negate != excluded { continue }
+    if rule_matches(&rules[i], segs) { excluded = !rules[i].negate }
+  }
+  return excluded
 }
 
 fn normalize_rel_path(p: []const u8) []const u8 {
@@ -78,66 +199,75 @@ fn normalize_rel_path(p: []const u8) []const u8 {
   return out
 }
 
-fn glob_match(pat: []const u8, text: []const u8) bool {
-  pi: usize = 0
-  ti: usize = 0
-  star_p: usize = pat.len + 1
-  star_t: usize = 0
-  for ti < text.len {
-    if pi < pat.len && pat[pi] == '*' {
-      star_p = pi
-      star_t = ti
-      pi += 1
-    } else if pi < pat.len && (pat[pi] == '?' || pat[pi] == text[ti]) {
-      pi += 1
-      ti += 1
-    } else if star_p <= pat.len {
-      pi = star_p + 1
-      star_t += 1
-      ti = star_t
-    } else {
-      return false
+// Escapes glob metacharacters so a literal path can be used as an ignore pattern.
+fn escape_glob(arena: *mem.Arena, s: []const u8) str {
+  b := strings.Builder{}
+  for i in 0..s.len {
+    c := s[i]
+    if c == '*' || c == '?' || c == '[' || c == ']' || c == '\\' || (c == '!' && i == 0) {
+      strings.append_byte(arena, &b, '\\')
     }
+    strings.append_byte(arena, &b, c)
   }
-  for pi < pat.len && pat[pi] == '*' { pi += 1 }
-  return pi == pat.len
+  return strings.bytes(&b)
 }
 
-fn matches_ignore_pattern(pat_raw: []const u8, name: []const u8, rel: []const u8) bool {
-  pat := normalize_rel_path(trim_ascii(pat_raw))
-  if pat.len == 0 || pat[0] == '#' { return false }
-  if pat[pat.len - 1] == '/' { pat = pat[..pat.len - 1] }
-  if pat.len == 0 { return false }
-  // Match either the relative path or basename (e.g. "*.log", "target", "dist/**")
-  if glob_match(pat, rel) || glob_match(pat, name) { return true }
-  // Directory prefix match: "target" matches "target/debug/app"
-  if rel.len > pat.len && bytes.starts_with(rel, pat) && rel[pat.len] == '/' { return true }
-  return false
+fn read_pattern_file(arena: *mem.Arena, path: str, list: *array.Array<str>) bool {
+  if !fs.exists(path) { return false }
+  empty_b: []u8
+  raw := fs.read_all(arena, path, 256 * 1024) catch empty_b
+  pos: usize = 0
+  for pos < raw.len {
+    nl := pos
+    for nl < raw.len && raw[nl] != '\n' { nl += 1 }
+    line := trim_ascii(raw[pos..nl])
+    if line.len > 0 && line[0] != '#' {
+      array.push(list, line)
+    }
+    pos = nl + 1
+  }
+  return true
 }
 
+/// The user's ignore patterns for `context_dir`, in order: `.containerignore` (or `.dockerignore`),
+/// then `.drawignore`, then the recipe's `ignore` list.
 pub fn load_ignore_patterns(arena: *mem.Arena, context_dir: str, extra: []const str) []str {
   list := array.make<str>(arena)
-  ignore_file := strings.format(arena, "{}/.drawignore", context_dir)
-  if fs.exists(ignore_file) {
-    empty_b: []u8
-    raw := fs.read_all(arena, ignore_file, 256 * 1024) catch empty_b
-    pos: usize = 0
-    for pos < raw.len {
-      nl := pos
-      for nl < raw.len && raw[nl] != '\n' { nl += 1 }
-      line := trim_ascii(raw[pos..nl])
-      if line.len > 0 && line[0] != '#' {
-        array.push(&list, line)
-      }
-      pos = nl + 1
-    }
+  if !read_pattern_file(arena, strings.format(arena, "{}/.containerignore", context_dir), &list) {
+    _ = read_pattern_file(arena, strings.format(arena, "{}/.dockerignore", context_dir), &list)
   }
+  _ = read_pattern_file(arena, strings.format(arena, "{}/.drawignore", context_dir), &list)
   for p in extra {
     trimmed := trim_ascii(p)
     if trimmed.len > 0 && trimmed[0] != '#' {
       array.push(&list, trimmed)
     }
   }
+  return list.items
+}
+
+/// `exclude_path` (e.g. the emitted output DCF) relative to `context_dir`, or "" when it is not inside it.
+pub fn context_relative_exclude(arena: *mem.Arena, context_dir: str, exclude_path: str) str {
+  ex := normalize_rel_path(exclude_path)
+  if ex.len == 0 { return "" }
+  ctx_norm := normalize_rel_path(context_dir)
+  if ctx_norm.len > 0 && !bytes.equal(ctx_norm, ".") {
+    pref := strings.format(arena, "{}/", ctx_norm)
+    if bytes.starts_with(ex, pref) { return ex[pref.len..] }
+  }
+  if ex[0] == '/' || bytes.starts_with(ex, "../") { return "" }
+  return ex
+}
+
+/// The complete ignore list for a build context: draw's built-in excludes, the emitted output DCF,
+/// then the user's patterns. draw hashes the context with this list and hands the same list to the
+/// builder, so the context hash covers exactly the files the builder receives.
+pub fn context_ignore_lines(arena: *mem.Arena, context_dir: str, exclude_path: str, extra: []const str) []str {
+  list := array.make<str>(arena)
+  for b in builtin_context_excludes() { array.push(&list, b) }
+  ex := context_relative_exclude(arena, context_dir, exclude_path)
+  if ex.len > 0 { array.push(&list, escape_glob(arena, ex)) }
+  for p in load_ignore_patterns(arena, context_dir, extra) { array.push(&list, p) }
   return list.items
 }
 
@@ -148,7 +278,7 @@ fn sha256_file_short_hex(arena: *mem.Arena, path: str) str {
   sha256.init(&st)
   buf: [65536]u8
   for {
-    n := fs.read(&f, buf[..]) catch { break }
+    n := fs.read(&f, buf[..]) catch { return "" }
     if n == 0 { break }
     sha256.update(&st, buf[..n])
   }
@@ -160,57 +290,70 @@ fn sha256_file_short_hex(arena: *mem.Arena, path: str) str {
   return full
 }
 
-fn walk_context(arena: *mem.Arena, dir_path: str, prefix: str, exclude_rel: []const u8, ignores: []const str, b: *strings.Builder, depth: usize) {
-  if depth > 12 { return }
-  entries := fs.list(arena, dir_path) catch { return }
+// Records every entry the builder receives: directories, regular files (content + executable
+// bit), and symbolic links (their target text, since the builder copies the link itself).
+fn walk_context(arena: *mem.Arena, dir_path: str, prefix: str, rules: []const IgnoreRule, has_negations: bool, b: *strings.Builder) {
+  entries := fs.list(arena, dir_path) catch {
+    strings.append(arena, b, strings.format(arena, "{}/ unreadable\n", prefix))
+    return
+  }
   names := array.make<[]const u8>(arena)
   for e in entries {
-    if should_skip_ctx_entry(e.name) { continue }
-    array.push(&names, e.name)
+    if bytes.equal(e.name, ".") || bytes.equal(e.name, "..") { continue }
+    array.push(&names, strings.clone(arena, e.name))
   }
   sort_names(names.items)
   for name in names.items {
     full := strings.format(arena, "{}/{}", dir_path, name)
     rel := name
     if prefix.len > 0 { rel = strings.format(arena, "{}/{}", prefix, name) }
-    if exclude_rel.len > 0 && bytes.equal(rel, exclude_rel) { continue }
-    ignored := false
-    for pat in ignores {
-      if matches_ignore_pattern(pat, name, rel) {
-        ignored = true
-        break
-      }
+    excluded := is_excluded(rules, split_segments(arena, rel))
+    meta := fs.link_metadata(full) catch {
+      if !excluded { strings.append(arena, b, strings.format(arena, "{} unreadable\n", rel)) }
+      continue
     }
-    if ignored { continue }
-    meta := fs.link_metadata(full) catch { continue }
     if fs.is_directory(meta) {
-      walk_context(arena, full, rel, exclude_rel, ignores, b, depth + 1)
+      // An excluded directory can still hold files a later `!` pattern re-includes.
+      if excluded && !has_negations { continue }
+      if !excluded { strings.append(arena, b, strings.format(arena, "{}/\n", rel)) }
+      walk_context(arena, full, rel, rules, has_negations, b)
+    } else if excluded {
+      continue
+    } else if fs.is_symbolic_link(meta) {
+      empty_t: []u8
+      target := fs.read_link(arena, full) catch empty_t
+      strings.append(arena, b, strings.format(arena, "{} -> {}\n", rel, target))
     } else if fs.is_file(meta) {
       h := sha256_file_short_hex(arena, full)
-      if h.len == 0 { continue }
-      strings.append(arena, b, rel)
-      strings.append(arena, b, ":")
-      strings.append(arena, b, h)
-      strings.append(arena, b, "\n")
+      if h.len == 0 { h = "unreadable" }
+      x: str = "-"
+      if (meta.mode & 0o111) != 0 { x = "x" }
+      strings.append(arena, b, strings.format(arena, "{}:{}:{}\n", rel, h, x))
+    } else {
+      strings.append(arena, b, strings.format(arena, "{} special {}\n", rel, meta.mode))
     }
   }
 }
 
-// Computes a deterministic 16-hex SHA-256 digest of all non-ignored files in `context_dir`.
+/// Computes a deterministic 16-hex SHA-256 digest of everything in `context_dir` the builder receives:
+/// all entries except those matched by `context_ignore_lines` (which also excludes `exclude_path`).
 pub fn hash_context_dir_with_ignores(arena: *mem.Arena, context_dir: str, exclude_path: str, extra_ignores: []const str) str {
   if context_dir.len == 0 || !fs.exists(context_dir) { return "0000000000000000" }
-  ex := normalize_rel_path(exclude_path)
-  ctx_norm := normalize_rel_path(context_dir)
-  if ctx_norm.len > 0 && !bytes.equal(ctx_norm, ".") {
-    pref := strings.format(arena, "{}/", ctx_norm)
-    if bytes.starts_with(ex, pref) {
-      ex = ex[pref.len..]
-    }
+  scratch := mem.arena_alloc(0)
+  defer mem.arena_release(scratch)
+  rules := compile_ignore_rules(scratch, context_ignore_lines(scratch, context_dir, exclude_path, extra_ignores))
+  has_negations := false
+  for r in rules {
+    if r.negate { has_negations = true }
   }
-  ignores := load_ignore_patterns(arena, context_dir, extra_ignores)
   b := strings.Builder{}
-  walk_context(arena, context_dir, "", ex, ignores, &b, 0)
+  walk_context(scratch, context_dir, "", rules, has_negations, &b)
   return sha256_short_hex(arena, strings.bytes(&b))
+}
+
+/// Whether `rel` (a path relative to the context root) is excluded by the dockerignore-style `patterns`.
+pub fn context_path_ignored(arena: *mem.Arena, patterns: []const str, rel: str) bool {
+  return is_excluded(compile_ignore_rules(arena, patterns), split_segments(arena, normalize_rel_path(rel)))
 }
 
 // Computes a deterministic 16-hex SHA-256 digest of all files in `context_dir`,

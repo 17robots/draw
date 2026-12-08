@@ -62,3 +62,9 @@ pub fn native_http_do(
     ok: resp.status >= 200 && resp.status < 300,
   }
 }
+
+/// The value of response header `name` (case-insensitive), or "" when absent.
+pub fn native_header(resp: *const NativeHttpResp, name: str) str {
+  cr := http.ClientResponse{ raw: resp.raw, body: resp.body, status: resp.status }
+  return http.client_header(&cr, name) catch ""
+}

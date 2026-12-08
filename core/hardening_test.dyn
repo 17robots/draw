@@ -1,0 +1,382 @@
+// Regression tests for the signing trust root, image digests, registry attachments, the build cache
+// key, the context hash / ignore rules and the SBOM gates.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/testing"
+
+const OtherDigest: str = "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+
+fn contains(hay: []const u8, needle: []const u8) bool {
+  _ = bytes.find(hay, needle) catch { return false }
+  return true
+}
+
+fn read_text(arena: *mem.Arena, path: str) str {
+  empty: []u8
+  return fs.read_all(arena, path, 1024 * 1024) catch empty
+}
+
+// Bugs 1, 2 and 12: verify needs an explicit trusted key, signing needs a real image digest,
+// a missing signed SBOM fails, and a stale `<key>.pub` is regenerated.
+fn test_verify_trust_root_digest_and_signed_sbom() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  dir := "/tmp/draw-trust-test"
+  _ = fs.remove_tree_in(arena, dir) catch {}
+  _ = fs.make_directory_all(dir) catch {}
+  defer {
+    _ = fs.remove_tree_in(arena, dir) catch {}
+    _ = fs.remove(".draw/trust-unit.sbom.json") catch {}
+    _ = fs.remove(".draw/trust-unit.sig.json") catch {}
+    _ = fs.remove(".draw/trust-unit.slsa.intoto.json") catch {}
+  }
+  key_path := "/tmp/draw-trust-test/real.key"
+  pub_path := "/tmp/draw-trust-test/real.key.pub"
+  evil_key := "/tmp/draw-trust-test/evil.key"
+
+  // A stale `.pub` next to an existing private key is rewritten from the private key.
+  empty_kp := SigningKeypair{}
+  kp := ensure_signing_key(arena, key_path) catch empty_kp
+  testing.expect(kp.public_b64.len > 0, "signing key generated")
+  _ = fs.write_all(pub_path, "c3RhbGUtcHVibGljLWtleS1mcm9tLWFub3RoZXIta2V5IQ==\n") catch {}
+  _ = ensure_signing_key(arena, key_path) catch empty_kp
+  testing.expect(bytes.equal(trim_ascii(read_text(arena, pub_path)), kp.public_b64), "stale .pub regenerated from the private key")
+
+  loaded := parse_recipe_source(arena, "name = trust-unit\ntag = \"localhost/trust-unit:v1\"\nfrom = \"docker.io/library/alpine:3.20\"\n", "trust.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  res := BuildResult{ ok: true, target: "oci", primary_tag: "localhost/trust-unit:v1", artifact_id: "r1", recipe_hash: "r1", context_hash: "c1" }
+  scan := PackageScan{}
+  res.sbom_path = write_sbom(arena, &loaded.recipe, &res, &scan)
+
+  // Nothing to sign without an image content digest: never the recipe hash or a tag.
+  no_sig := sign_build_result(arena, "trust-unit", &res, key_path) catch ""
+  testing.expect(no_sig.len == 0, "signing without an image digest fails")
+  res.image_digest = "localhost/trust-unit:v1"
+  tag_sig := sign_build_result(arena, "trust-unit", &res, key_path) catch ""
+  testing.expect(tag_sig.len == 0, "a tag is not an image digest")
+
+  // An attacker signs with their own key; the envelope embeds that key.
+  res.image_digest = TestDigest
+  forged := sign_build_result(arena, "trust-unit", &res, evil_key) catch ""
+  testing.expect(forged.len > 0, "attacker envelope written")
+  no_pub := verify_signature_file(arena, forged, "", true)
+  testing.expect(!no_pub.ok && contains(no_pub.error, "--pub"), "verify without a trusted key fails, never trusting the embedded key")
+  testing.expect(!verify_signature_file(arena, forged, pub_path, true).ok, "forged envelope fails against the trusted key")
+  forged_prov := ".draw/trust-unit.slsa.intoto.json"
+  testing.expect(!verify_slsa_provenance_file(arena, forged_prov, "", true).ok, "DSSE verify without a trusted key fails")
+  testing.expect(!verify_signature_file(arena, forged_prov, "", true).ok, "auto-detected DSSE verify without a trusted key fails")
+  testing.expect(!verify_slsa_provenance_file(arena, forged_prov, pub_path, true).ok, "forged DSSE fails against the trusted key")
+  missing_key := verify_signature_file(arena, forged, "/tmp/draw-trust-test/missing.pub", true)
+  testing.expect(!missing_key.ok && contains(missing_key.error, "not found"), "a missing key file is reported, not treated as base64")
+
+  // The genuine signature verifies with the trusted key and signs the image digest.
+  sig := sign_build_result(arena, "trust-unit", &res, key_path) catch ""
+  testing.expect(sig.len > 0, "genuine signature written")
+  good := verify_signature_file(arena, sig, pub_path, true)
+  testing.expect(good.ok && good.sbom_verified, good.error)
+  testing.expect(bytes.equal(good.digest, TestDigest), "the signed digest is the image digest")
+  testing.expect(contains(read_text(arena, sig), TestDigest), "envelope payload carries the image digest")
+
+  // A signed SBOM that has gone missing fails, unless the caller opts out.
+  _ = fs.remove(res.sbom_path) catch {}
+  gone := verify_signature_file(arena, sig, pub_path, true)
+  testing.expect(!gone.ok && contains(gone.error, "not found"), "missing signed SBOM fails verify")
+  skipped := verify_signature_file(arena, sig, pub_path, false)
+  testing.expect(skipped.ok && skipped.sbom_skipped && !skipped.sbom_verified, "--skip-sbom verifies the signature alone")
+  prov_gone := verify_slsa_provenance_file(arena, forged_prov, pub_path, true)
+  testing.expect(!prov_gone.ok, "missing SBOM fails DSSE verify")
+  prov_skip := verify_slsa_provenance_file(arena, forged_prov, pub_path, false)
+  testing.expect(prov_skip.ok && prov_skip.sbom_skipped, prov_skip.error)
+}
+
+// Bug 3: digests are parsed from RepoDigests references and never synthesized from a tag.
+fn test_image_digest_normalization() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  hex := TestDigest[7..]
+  testing.expect(bytes.equal(normalize_image_digest(arena, TestDigest), TestDigest), "sha256:<hex> kept")
+  testing.expect(bytes.equal(normalize_image_digest(arena, hex), TestDigest), "bare hex gets the prefix")
+  testing.expect(bytes.equal(normalize_image_digest(arena, strings.format(arena, "localhost:5000/app@{}", TestDigest)), TestDigest), "RepoDigests entry parsed after '@'")
+  upper := strings.format(arena, "ghcr.io/org/app@sha256:{}", "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF")
+  testing.expect(bytes.equal(normalize_image_digest(arena, upper), TestDigest), "hex is lowercased")
+  testing.expect(normalize_image_digest(arena, "localhost/app:v1").len == 0, "a tag is not a digest")
+  testing.expect(normalize_image_digest(arena, "sha256:abc").len == 0, "short digest rejected")
+  testing.expect(normalize_subject_sha256(arena, "localhost/app:v1").len == 0, "no hashed stand-in for a tag")
+
+  empty_kp := SigningKeypair{}
+  kp := generate_ed25519_keypair(arena) catch empty_kp
+  res := BuildResult{ ok: true, target: "oci", primary_tag: "localhost/app:v1", image_digest: "localhost/app:v1" }
+  prov := write_slsa_provenance(arena, "digest-unit", &res, &kp) catch ""
+  testing.expect(prov.len == 0, "provenance refuses a subject without an image digest")
+}
+
+// Bug 4: a remote signature must cover the digest the reference resolves to.
+fn test_remote_verify_binds_to_image_digest() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  vr := VerifyResult{ ok: true, artifact: "app", digest: TestDigest }
+  bound := bind_to_image(arena, vr, "localhost:5000/app:v1", TestDigest)
+  testing.expect(bound.ok, bound.error)
+  replay := bind_to_image(arena, vr, "localhost:5000/app:v2", OtherDigest)
+  testing.expect(!replay.ok && contains(replay.error, "different image"), "a signature for another image is rejected")
+  undigested := bind_to_image(arena, VerifyResult{ ok: true, digest: "r1" }, "localhost:5000/app:v1", TestDigest)
+  testing.expect(!undigested.ok, "a signature over a non-digest is rejected")
+
+  parts := parse_oci_ref(arena, "localhost:5000/app:v1", false)
+  testing.expect(parts.ok && bytes.equal(parts.scheme, "http"), "insecure local registry ref")
+  tags := attachment_tags(arena, &parts, TestDigest, "sig")
+  testing.expect(tags.len == 2, "digest and tag attachment names")
+  testing.expect(bytes.equal(tags[0], strings.format(arena, "sha256-{}.sig", TestDigest[7..])), "digest-addressed attachment first")
+  testing.expect(bytes.equal(tags[1], "v1.sig"), "tag-addressed attachment second")
+  testing.expect(attachment_tags(arena, &parts, "", "sbom").len == 1, "no digest, tag attachment only")
+}
+
+// Bug 5: blob uploads follow the upload session `Location`, relative or absolute.
+fn test_blob_upload_location() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  parts := parse_oci_ref(arena, "localhost:5000/app:v1", false)
+  rel := upload_location_url(arena, &parts, "/v2/app/blobs/uploads/abc?_state=x")
+  testing.expect(bytes.equal(rel, "http://localhost:5000/v2/app/blobs/uploads/abc?_state=x"), rel)
+  abs := upload_location_url(arena, &parts, "http://localhost:5000/v2/app/blobs/uploads/abc")
+  testing.expect(bytes.equal(abs, "http://localhost:5000/v2/app/blobs/uploads/abc"), abs)
+  portless := upload_location_url(arena, &parts, "http://localhost/v2/app/blobs/uploads/abc")
+  testing.expect(bytes.equal(portless, "http://localhost:5000/v2/app/blobs/uploads/abc"), portless)
+  bare := upload_location_url(arena, &parts, "abc")
+  testing.expect(bytes.equal(bare, "http://localhost:5000/v2/app/blobs/uploads/abc"), bare)
+}
+
+// Bugs 6 and 10: no 5,000 package cap, incomplete scans are detected, deny is case-insensitive.
+fn test_package_scan_has_no_cap_and_fails_closed() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  b := strings.Builder{}
+  strings.append(arena, &b, "os|alpine|3.20.3\n")
+  for i in 0..6000 {
+    strings.append(arena, &b, strings.format(arena, "apk|pkg{}|1.0-r0|x86_64|\n", i))
+  }
+  strings.append(arena, &b, "apk|OpenSSL|1.1.1w-r1|x86_64|\n")
+  truncated := strings.bytes(&b)
+  strings.append(arena, &b, "end|ok\n")
+  full := strings.bytes(&b)
+
+  scan := parse_package_scan(arena, full)
+  testing.expect(scan.complete, "scan with end marker is complete")
+  testing.expect(scan.packages.len == 6001, "every package is kept")
+
+  deny_a := array.make<str>(arena)
+  array.push(&deny_a, "openssl@1.")
+  pol := SbomPolicySpec{ deny: deny_a.items, max_components: 5000 }
+  res := check_package_policy(arena, &scan, &pol)
+  testing.expect(!res.ok && res.violations.len == 2, "package 6001 is denied and the 5000 cap fails")
+
+  cut := parse_package_scan(arena, truncated)
+  testing.expect(!cut.complete && cut.error.len > 0, "scan without end marker is incomplete")
+
+  testing.expect(contains_ascii_fold("busybox=1.36 pkg:apk/alpine/busybox", "BusyBox"), "case-insensitive match")
+  testing.expect(!contains_ascii_fold("musl", "busybox"), "no false match")
+  deny_b := array.make<str>(arena)
+  array.push(&deny_b, "MUSL")
+  ci := SbomPolicySpec{ deny: deny_b.items }
+  small := parse_package_scan(arena, "os|alpine|3.20.3\napk|musl|1.2.5-r0|x86_64|\nend|ok\n")
+  testing.expect(!check_package_policy(arena, &small, &ci).ok, "deny pattern matches regardless of case")
+
+  // A scan that cannot run fails the gate, unless the caller allows unenforced policy.
+  deny_c := array.make<str>(arena)
+  array.push(&deny_c, "busybox")
+  gated := RecipeSpec{ sbom_policy: SbomPolicySpec{ deny: deny_c.items } }
+  warn: str = ""
+  gate := enforce_recipe_sbom_policy(arena, &gated, "localhost/draw-no-such-image:none", "", false, &warn)
+  testing.expect(contains(gate, "cannot be enforced"), "unscannable image fails the gate")
+  allowed := enforce_recipe_sbom_policy(arena, &gated, "localhost/draw-no-such-image:none", "", true, &warn)
+  testing.expect(allowed.len == 0 && warn.len > 0, "opt-out turns it into a warning")
+}
+
+// Bug 7: build inputs outside the Containerfile are part of the render hash cache key.
+fn test_render_hash_covers_build_inputs() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  loaded := parse_recipe_source(arena, "name = ck\ntarget = oci\nfrom = \"alpine:3.20\"\nrun = [\"echo hi\"]\n", "ck.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  r := &loaded.recipe
+  ctx := "0011223344556677"
+  plain := containerfile_render_hash(arena, r, ctx, &BuildOptions{})
+
+  args := array.make<KvPair>(arena)
+  array.push(&args, KvPair{ key: "X", value: "y" })
+  with_arg := containerfile_render_hash(arena, r, ctx, &BuildOptions{ cli_args: args.items })
+  testing.expect(!bytes.equal(plain, with_arg), "--arg changes the cache key")
+  args2 := array.make<KvPair>(arena)
+  array.push(&args2, KvPair{ key: "X", value: "z" })
+  testing.expect(!bytes.equal(with_arg, containerfile_render_hash(arena, r, ctx, &BuildOptions{ cli_args: args2.items })), "--arg value changes the cache key")
+
+  plats := array.make<str>(arena)
+  array.push(&plats, "linux/arm64")
+  testing.expect(!bytes.equal(plain, containerfile_render_hash(arena, r, ctx, &BuildOptions{ cli_platforms: plats.items })), "--platform changes the cache key")
+  testing.expect(!bytes.equal(plain, containerfile_render_hash(arena, r, ctx, &BuildOptions{ cli_cache_from: plats.items })), "--cache-from changes the cache key")
+  testing.expect(!bytes.equal(plain, containerfile_render_hash(arena, r, ctx, &BuildOptions{ cli_cache_to: plats.items })), "--cache-to changes the cache key")
+
+  // The stamped label and the cache check agree for the same options.
+  o := BuildOptions{ cli_args: args.items }
+  cf := render_containerfile(arena, r, ctx, &o)
+  testing.expect(bytes.ends_with(cf, strings.format(arena, "LABEL draw.render_hash=\"{}\"\n", with_arg)), "label matches the cache key")
+}
+
+fn write_file_in(arena: *mem.Arena, dir: str, rel: str, body: str) {
+  full := strings.format(arena, "{}/{}", dir, rel)
+  slash := bytes.find_last_byte(full, '/') catch 0
+  _ = fs.make_directory_all(full[..slash]) catch {}
+  _ = fs.write_all(full, body) catch {}
+}
+
+fn ctx_hash(arena: *mem.Arena, dir: str, extra: []const str) str {
+  return hash_context_dir_with_ignores(arena, dir, "", extra)
+}
+
+// Bug 8: everything the builder receives is hashed (build/, node_modules/, editor temp files).
+fn test_context_hash_covers_what_the_builder_receives() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  dir := "/tmp/draw-ctx-sent-test"
+  _ = fs.remove_tree_in(arena, dir) catch {}
+  defer { _ = fs.remove_tree_in(arena, dir) catch {} }
+  write_file_in(arena, dir, "app.txt", "v1")
+  none: []const str
+  h := ctx_hash(arena, dir, none)
+  for rel in ["build/out.bin", "node_modules/x/index.js", "a.tmp", "a.swp", "a.swo", "notes~"] {
+    write_file_in(arena, dir, rel, "data")
+    h2 := ctx_hash(arena, dir, none)
+    testing.expect(!bytes.equal(h, h2), strings.format(arena, "{} changes the context hash", rel))
+    h = h2
+  }
+  write_file_in(arena, dir, ".git/HEAD", "ref")
+  testing.expect(bytes.equal(h, ctx_hash(arena, dir, none)), ".git is never sent, so never hashed")
+}
+
+// Bug 9: .dockerignore semantics (root-anchored, `**`, `!`), no depth limit, symlink targets.
+fn test_context_ignore_semantics_depth_and_symlinks() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  testing.expect(context_path_ignored(arena, ["*.log"], "debug.log"), "*.log matches at the root")
+  testing.expect(!context_path_ignored(arena, ["*.log"], "sub/debug.log"), "*.log is root-anchored")
+  testing.expect(context_path_ignored(arena, ["**/*.log"], "a/b/debug.log"), "**/ matches at any depth")
+  testing.expect(context_path_ignored(arena, ["target"], "target/debug/app"), "a directory pattern covers its contents")
+  testing.expect(!context_path_ignored(arena, ["target"], "src/target"), "a bare name is root-anchored")
+  testing.expect(!context_path_ignored(arena, ["target", "!target/keep.txt"], "target/keep.txt"), "! re-includes")
+  testing.expect(context_path_ignored(arena, ["target", "!target/keep.txt"], "target/other.txt"), "! only re-includes its match")
+  testing.expect(context_path_ignored(arena, ["docs/**"], "docs/a/b.md"), "dir/** matches below dir")
+  testing.expect(!context_path_ignored(arena, ["docs/**"], "docs"), "dir/** leaves dir itself")
+  testing.expect(context_path_ignored(arena, ["f[0-9].txt"], "f7.txt"), "character class")
+
+  dir := "/tmp/draw-ctx-rules-test"
+  _ = fs.remove_tree_in(arena, dir) catch {}
+  defer { _ = fs.remove_tree_in(arena, dir) catch {} }
+  write_file_in(arena, dir, "app.txt", "v1")
+  write_file_in(arena, dir, "sub/debug.log", "v1")
+  write_file_in(arena, dir, "target/keep.txt", "v1")
+  write_file_in(arena, dir, "target/other.txt", "v1")
+  rules_a := ["*.log", "target", "!target/keep.txt"]
+  rules: []const str = rules_a[..]
+  h := ctx_hash(arena, dir, rules)
+
+  write_file_in(arena, dir, "sub/debug.log", "v2")
+  h2 := ctx_hash(arena, dir, rules)
+  testing.expect(!bytes.equal(h, h2), "a nested .log is sent, so it is hashed")
+  write_file_in(arena, dir, "target/other.txt", "v2")
+  testing.expect(bytes.equal(h2, ctx_hash(arena, dir, rules)), "an excluded file is not hashed")
+  write_file_in(arena, dir, "target/keep.txt", "v2")
+  h3 := ctx_hash(arena, dir, rules)
+  testing.expect(!bytes.equal(h2, h3), "a re-included file is hashed")
+
+  // .dockerignore in the context root is honoured, root-anchored.
+  write_file_in(arena, dir, ".dockerignore", "secret.env\n")
+  h4 := ctx_hash(arena, dir, rules)
+  write_file_in(arena, dir, "secret.env", "x")
+  testing.expect(bytes.equal(h4, ctx_hash(arena, dir, rules)), ".dockerignore patterns exclude")
+
+  // Deeply nested files are hashed (no depth limit).
+  deep := "a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/deep.txt"
+  write_file_in(arena, dir, deep, "v1")
+  h5 := ctx_hash(arena, dir, rules)
+  write_file_in(arena, dir, deep, "v2")
+  testing.expect(!bytes.equal(h5, ctx_hash(arena, dir, rules)), "a file 16 levels deep is hashed")
+
+  // A symlink is hashed by its target text.
+  link := strings.format(arena, "{}/current", dir)
+  _ = fs.symbolic_link("app.txt", link) catch {}
+  h6 := ctx_hash(arena, dir, rules)
+  _ = fs.remove(link) catch {}
+  _ = fs.symbolic_link("sub/debug.log", link) catch {}
+  testing.expect(!bytes.equal(h6, ctx_hash(arena, dir, rules)), "retargeting a symlink changes the context hash")
+
+  // The builder gets the same list draw hashed with.
+  lines := context_ignore_lines(arena, dir, "", rules)
+  testing.expect(lines.len == 8 && bytes.equal(lines[0], ".git") && bytes.equal(lines[4], "secret.env") && bytes.equal(lines[7], "!target/keep.txt"), "builtins, .dockerignore, then the recipe list")
+}
+
+// Bug 11: gates that cannot run fail the build unless explicitly allowed.
+fn test_unenforceable_gates_fail_closed() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  loaded := parse_recipe_source(arena, "name = gate-unit\ntag = \"localhost/draw-no-such-image:none\"\nfrom = \"alpine:3.20\"\nsbom = {\n  deny = [\"busybox\"]\n}\n", "gate.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  r := &loaded.recipe
+
+  // Multi-arch: a platform image that cannot run here fails the gate.
+  plats_a := ["linux/amd64", "linux/arm64"]
+  plats: []const str = plats_a[..]
+  cli := detect_oci_builder(arena)
+  warn: str = ""
+  err := enforce_image_gates(arena, cli, r, &BuildOptions{}, "localhost/draw-no-such-image:none", plats, true, &warn)
+  testing.expect(contains(err, "cannot be enforced") || contains(err, "cannot run"), "unrunnable platform fails the gate")
+  warn2: str = ""
+  ok_err := enforce_image_gates(arena, cli, r, &BuildOptions{ allow_unenforced_policy: true }, "localhost/draw-no-such-image:none", plats, true, &warn2)
+  testing.expect(ok_err.len == 0 && contains(warn2, "skipped"), "--allow-unenforced-policy warns instead")
+
+  // ssh:// remote builds cannot gate the image, so they refuse a policy without the opt-out.
+  if cli.len > 0 {
+    rres := build_oci_recipe(arena, r, &BuildOptions{ remote_builder: "ssh://nobody@127.0.0.1:1" })
+    testing.expect(!rres.ok && contains(rres.error, "--allow-unenforced-policy"), rres.error)
+  }
+}
+
+// Bug 5: a failed attachment push is reported, not swallowed.
+fn test_attachment_push_failure_is_reported() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  _ = fs.make_directory_all("/tmp/draw-push-fail-test") catch {}
+  defer { _ = fs.remove_tree_in(arena, "/tmp/draw-push-fail-test") catch {} }
+  _ = fs.write_all("/tmp/draw-push-fail-test/a.sig.json", "{}") catch {}
+  err := push_oci_attestation(arena, "127.0.0.1:1/app:v1", TestDigest, "/tmp/draw-push-fail-test/a.sig.json", false)
+  testing.expect(err.len > 0, "push to an unreachable registry fails")
+  testing.expect(push_oci_sbom(arena, "127.0.0.1:1/app:v1", TestDigest, "/tmp/draw-push-fail-test/missing.json", false).len > 0, "push of a missing file fails")
+}
+
+// IMAGE_DIGEST stays a pullable `<repo>@sha256:<hex>` reference for desk and dam.
+fn test_emitted_image_digest_is_a_pull_reference() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  res := BuildResult{ target: "oci", primary_tag: "localhost:5000/org/app:v1", image_digest: TestDigest }
+  testing.expect(bytes.equal(image_digest_ref(arena, &res), strings.format(arena, "localhost:5000/org/app@{}", TestDigest)), "repo@digest")
+  res.primary_tag = "ghcr.io/org/app"
+  testing.expect(bytes.equal(image_digest_ref(arena, &res), strings.format(arena, "ghcr.io/org/app@{}", TestDigest)), "untagged ref")
+  res.image_digest = strings.format(arena, "ghcr.io/org/app@{}", TestDigest)
+  testing.expect(bytes.equal(image_digest_ref(arena, &res), res.image_digest), "already a reference")
+  vm := BuildResult{ target: "aws_ami", primary_tag: "desk-worker", image_digest: "ami-123" }
+  testing.expect(bytes.equal(image_digest_ref(arena, &vm), "ami-123"), "VM ids unchanged")
+}

@@ -24,6 +24,9 @@ pub struct BuildOptions {
   no_cache: bool,
   dry_run: bool,
   emit_dcf_override: str,
+  /// Build anyway when a recipe's `sbom` policy or `verify` checks cannot be enforced
+  /// (multi-arch images this host cannot run, docker buildx pushes, `ssh://` builders).
+  allow_unenforced_policy: bool,
 }
 
 pub fn effective_platforms(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const BuildOptions) []str {
@@ -141,17 +144,18 @@ pub fn build_oci_command_args(
       array.push(&args, s)
     }
   }
-  ignores := load_ignore_patterns(arena, recipe.context, recipe.ignore)
-  if ignores.len > 0 && (bytes.ends_with(cli, "podman") || bytes.ends_with(cli, "buildah")) {
-    ig_buf := strings.Builder{}
-    strings.append(arena, &ig_buf, ".git\n.draw\n.desk\n.dam\n")
-    for p in ignores {
-      strings.append(arena, &ig_buf, p)
-      strings.append(arena, &ig_buf, "\n")
-    }
+  // The builder gets exactly the ignore list the context hash uses, so the hash covers what it sends.
+  emit_path := recipe.output_dcf
+  if opts.emit_dcf_override.len > 0 { emit_path = opts.emit_dcf_override }
+  ig_text := strings.format(arena, "{}\n", strings.join(arena, context_ignore_lines(arena, recipe.context, emit_path, recipe.ignore), "\n"))
+  _ = fs.make_directory_all(".draw") catch {}
+  if is_docker {
+    // BuildKit reads `<Dockerfile>.dockerignore` next to the Dockerfile in place of the context's.
+    _ = fs.write_all(strings.format(arena, "{}.dockerignore", cf_path), ig_text) catch {}
+  } else {
     ig_path := strings.format(arena, ".draw/{}.ignore", recipe.name)
     wrote_ig := true
-    fs.write_all(ig_path, strings.bytes(&ig_buf)) catch { wrote_ig = false }
+    fs.write_all(ig_path, ig_text) catch { wrote_ig = false }
     if wrote_ig {
       array.push(&args, "--ignorefile")
       array.push(&args, ig_path)
@@ -172,19 +176,49 @@ fn format_json_str_array(arena: *mem.Arena, items: []const str) str {
   return strings.bytes(&b)
 }
 
+/// Build inputs that change the image but do not appear in the rendered Containerfile:
+/// `--arg` build args, the effective platforms, cache sources and destinations, and secret specs
+/// (not their contents). One `kind value` line each, in the order the builder applies them.
+pub fn build_inputs_key(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const BuildOptions) str {
+  b := strings.Builder{}
+  for a in opts.cli_args {
+    strings.append(arena, &b, strings.format(arena, "arg {}={}\n", a.key, a.value))
+  }
+  for p in effective_platforms(arena, recipe, opts) {
+    strings.append(arena, &b, strings.format(arena, "platform {}\n", p))
+  }
+  for c in merge_str_slices(arena, recipe.cache_from, opts.cli_cache_from) {
+    strings.append(arena, &b, strings.format(arena, "cache-from {}\n", c))
+  }
+  for c in merge_str_slices(arena, recipe.cache_to, opts.cli_cache_to) {
+    strings.append(arena, &b, strings.format(arena, "cache-to {}\n", c))
+  }
+  for sec in opts.cli_secrets {
+    if sec.len > 0 { strings.append(arena, &b, strings.format(arena, "secret {}\n", sec)) }
+  }
+  return strings.bytes(&b)
+}
+
+fn render_hash_of(arena: *mem.Arena, body: str, inputs: str) str {
+  if inputs.len == 0 { return sha256_short_hex(arena, body) }
+  return sha256_short_hex(arena, strings.format(arena, "{}\n# build inputs\n{}", body, inputs))
+}
+
 // Compiles a typed multi-stage `RecipeSpec` into a deterministic, canonical Containerfile.
 /// Renders the Containerfile for `recipe`, ending with a `draw.render_hash` label: a hash of
-/// everything above it. The build cache compares it, so a draw upgrade that changes what a recipe
-/// renders to (new defaults, fixed escaping, ...) rebuilds the image even though the recipe and
-/// context are unchanged, while an upgrade that renders the same file keeps the cache.
-pub fn render_containerfile(arena: *mem.Arena, recipe: *const RecipeSpec, ctx_hash: str) str {
+/// everything above it plus the build inputs that are not in the file (`build_inputs_key`).
+/// The build cache compares it, so a draw upgrade that changes what a recipe renders to, or a
+/// build with different `--arg`, `--platform` or cache flags, rebuilds the image even though the
+/// recipe and context are unchanged.
+pub fn render_containerfile(arena: *mem.Arena, recipe: *const RecipeSpec, ctx_hash: str, opts: *const BuildOptions) str {
   body := render_containerfile_body(arena, recipe, ctx_hash)
-  return strings.format(arena, "{}LABEL draw.render_hash={}\n", body, json.write_string(arena, sha256_short_hex(arena, body)))
+  label := render_hash_of(arena, body, build_inputs_key(arena, recipe, opts))
+  return strings.format(arena, "{}LABEL draw.render_hash={}\n", body, json.write_string(arena, label))
 }
 
 /// The `draw.render_hash` label value `render_containerfile` stamps for these inputs.
-pub fn containerfile_render_hash(arena: *mem.Arena, recipe: *const RecipeSpec, ctx_hash: str) str {
-  return sha256_short_hex(arena, render_containerfile_body(arena, recipe, ctx_hash))
+pub fn containerfile_render_hash(arena: *mem.Arena, recipe: *const RecipeSpec, ctx_hash: str, opts: *const BuildOptions) str {
+  return render_hash_of(arena, render_containerfile_body(arena, recipe, ctx_hash), build_inputs_key(arena, recipe, opts))
 }
 
 fn render_containerfile_body(arena: *mem.Arena, recipe: *const RecipeSpec, ctx_hash: str) str {
@@ -390,19 +424,124 @@ pub fn check_oci_cache(arena: *mem.Arena, cli: str, tag: str, recipe_hash: str, 
   return ""
 }
 
-fn oci_inspect_repo_digest(arena: *mem.Arena, cli: str, tag: str) str {
-  args: [6][]const u8 = [cli, "image", "inspect", "--format", "{{if .RepoDigests}}{{index .RepoDigests 0}}{{end}}", tag]
+fn oci_inspect_field(arena: *mem.Arena, cli: str, tag: str, format: str) str {
+  args: [6][]const u8 = [cli, "image", "inspect", "--format", format, tag]
   cap := process.capture(
     arena,
     cli,
     args[..],
     process.Options{ environment: inherit_env(arena), group: true },
-    process.CaptureOptions{ timeout: 10 * time.Second, output_limit: 4096, error_limit: 4096 },
+    process.CaptureOptions{ timeout: 10 * time.Second, output_limit: 64 * 1024, error_limit: 4096 },
   ) catch {
     return ""
   }
   if !cap.exit.finished || cap.exit.code != 0 { return "" }
   return trim_ascii(cap.output)
+}
+
+/// The repository part of an image reference: `registry/repo:tag` and `registry/repo@sha256:...`
+/// both give `registry/repo`.
+pub fn image_ref_repo(ref: str) str {
+  at := bytes.find_byte(ref, '@') catch ref.len
+  s := ref[..at]
+  slash := bytes.find_last_byte(s, '/') catch 0
+  colon := bytes.find_last_byte(s, ':') catch 0
+  if colon > slash { return s[..colon] }
+  return s
+}
+
+/// The content digest (`sha256:<hex>`) of the local image `tag`: the registry manifest digest
+/// recorded for its repository when it has one, else podman's manifest digest, else the image id.
+/// Returns "" when the image does not exist locally.
+pub fn resolve_local_image_digest(arena: *mem.Arena, cli: str, tag: str) str {
+  if cli.len == 0 || tag.len == 0 { return "" }
+  repo := image_ref_repo(tag)
+  rds := oci_inspect_field(arena, cli, tag, "{{range .RepoDigests}}{{.}}\n{{end}}")
+  pos: usize = 0
+  for pos < rds.len {
+    nl := pos
+    for nl < rds.len && rds[nl] != '\n' { nl += 1 }
+    line := trim_ascii(rds[pos..nl])
+    pos = nl + 1
+    if bytes.equal(image_ref_repo(line), repo) {
+      d := normalize_image_digest(arena, line)
+      if d.len > 0 { return d }
+    }
+  }
+  if bytes.ends_with(cli, "podman") {
+    d := normalize_image_digest(arena, oci_inspect_field(arena, cli, tag, "{{.Digest}}"))
+    if d.len > 0 { return d }
+  }
+  return normalize_image_digest(arena, oci_inspect_field(arena, cli, tag, "{{.Id}}"))
+}
+
+fn join_warning(arena: *mem.Arena, cur: str, add: str) str {
+  if add.len == 0 { return cur }
+  if cur.len == 0 { return add }
+  return strings.format(arena, "{}; {}", cur, add)
+}
+
+fn recipe_has_gates(recipe: *const RecipeSpec) bool {
+  return recipe.verify.len > 0 || sbom_policy_active(&recipe.sbom_policy)
+}
+
+// Whether the built image of `platform` can run on this host (needed for `verify` and the SBOM gate).
+fn platform_image_runs(arena: *mem.Arena, cli: str, tag: str, platform: str) bool {
+  args := array.make<[]const u8>(arena)
+  array.push(&args, cli)
+  array.push(&args, "run")
+  array.push(&args, "--rm")
+  array.push(&args, "--pull=never")
+  if platform.len > 0 {
+    array.push(&args, "--platform")
+    array.push(&args, platform)
+  }
+  array.push(&args, "--entrypoint")
+  array.push(&args, "sh")
+  array.push(&args, tag)
+  array.push(&args, "-c")
+  array.push(&args, "echo draw-probe-ok")
+  cap := process.capture(
+    arena,
+    cli,
+    args.items,
+    process.Options{ environment: inherit_env(arena), group: true },
+    process.CaptureOptions{ timeout: 60 * time.Second, output_limit: 4096, error_limit: 16 * 1024 },
+  ) catch {
+    return false
+  }
+  return cap.exit.finished && cap.exit.code == 0 && bytes.contains(cap.output, "draw-probe-ok")
+}
+
+// Runs the recipe's `verify` checks and `sbom` gate against the built image, once per platform
+// for a multi-arch build. Returns "" when they pass; `warn` collects what was skipped under
+// `--allow-unenforced-policy`.
+fn enforce_image_gates(arena: *mem.Arena, cli: str, recipe: *const RecipeSpec, opts: *const BuildOptions, tag: str, plats: []const str, multi: bool, warn: *str) str {
+  if !recipe_has_gates(recipe) { return "" }
+  if !multi {
+    if recipe.verify.len > 0 {
+      ver_err: str = ""
+      if !run_verify_checks(arena, cli, tag, "", recipe.verify, &ver_err) { return ver_err }
+    }
+    return enforce_recipe_sbom_policy(arena, recipe, tag, "", opts.allow_unenforced_policy, warn)
+  }
+  for p in plats {
+    if !platform_image_runs(arena, cli, tag, p) {
+      msg := strings.format(arena, "cannot run the {} image on this host, so the recipe's verify checks / sbom policy cannot be enforced for it (install qemu-user binfmt support, or pass --allow-unenforced-policy)", p)
+      if !opts.allow_unenforced_policy { return msg }
+      warn.* = join_warning(arena, warn.*, strings.format(arena, "verify checks and sbom policy skipped for {}", p))
+      continue
+    }
+    if recipe.verify.len > 0 {
+      ver_err: str = ""
+      if !run_verify_checks(arena, cli, tag, p, recipe.verify, &ver_err) {
+        return strings.format(arena, "[{}] {}", p, ver_err)
+      }
+    }
+    gate := enforce_recipe_sbom_policy(arena, recipe, tag, p, opts.allow_unenforced_policy, warn)
+    if gate.len > 0 { return strings.format(arena, "[{}] {}", p, gate) }
+  }
+  return ""
 }
 
 pub fn build_oci_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const BuildOptions) BuildResult {
@@ -413,7 +552,7 @@ pub fn build_oci_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *con
   primary_tag := tags[0]
   plats := effective_platforms(arena, recipe, opts)
 
-  cf_text := render_containerfile(arena, recipe, ctx_hash)
+  cf_text := render_containerfile(arena, recipe, ctx_hash, opts)
   if opts.dry_run {
     res := BuildResult{
       ok: true,
@@ -433,10 +572,30 @@ pub fn build_oci_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *con
   if cli.len == 0 {
     return BuildResult{ ok: false, error: "no OCI builder found in PATH (install podman, docker, or buildah)" }
   }
+  is_docker := bytes.ends_with(cli, "docker")
+  is_multi_arch := plats.len > 1
+  is_remote := bytes.starts_with(opts.remote_builder, "ssh://")
+  warning: str = ""
+
+  // `verify` checks and the sbom gate run against a local image. A remote SSH build leaves the image
+  // on the remote host and docker buildx multi-arch builds never load one, so neither can be checked.
+  if recipe_has_gates(recipe) && (is_remote || (is_docker && is_multi_arch)) {
+    why: str = "an ssh:// remote build leaves the image on the remote host"
+    if !is_remote { why = "a docker buildx multi-arch build does not load the images locally" }
+    if !opts.allow_unenforced_policy {
+      return BuildResult{
+        ok: false,
+        target: "oci",
+        primary_tag: primary_tag,
+        error: strings.format(arena, "recipe '{}' has verify checks or an sbom policy that cannot be enforced: {} (pass --allow-unenforced-policy to build anyway)", recipe.name, why),
+      }
+    }
+    warning = strings.format(arena, "verify checks and sbom policy not enforced: {}", why)
+  }
 
   // Content-addressed cache hit check for single-arch local builds
-  if !opts.no_cache && plats.len <= 1 {
-    cached_id := check_oci_cache(arena, cli, primary_tag, recipe.recipe_hash, ctx_hash, containerfile_render_hash(arena, recipe, ctx_hash))
+  if !opts.no_cache && plats.len <= 1 && !is_remote {
+    cached_id := check_oci_cache(arena, cli, primary_tag, recipe.recipe_hash, ctx_hash, containerfile_render_hash(arena, recipe, ctx_hash, opts))
     if cached_id.len > 0 {
       res := BuildResult{
         ok: true,
@@ -449,16 +608,19 @@ pub fn build_oci_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *con
         context_hash: ctx_hash,
         platforms: plats,
       }
-      gate := enforce_recipe_sbom_policy(arena, recipe, primary_tag)
+      gate := enforce_recipe_sbom_policy(arena, recipe, primary_tag, "", opts.allow_unenforced_policy, &warning)
       if gate.len > 0 { return BuildResult{ ok: false, target: "oci", primary_tag: primary_tag, error: gate } }
+      res.warning = warning
       if recipe.push || opts.force_push {
-        if !push_oci_tags(arena, cli, recipe, tags, false, &res.error) {
+        pushed_digest: str = ""
+        if !push_oci_tags(arena, cli, recipe, tags, false, &pushed_digest, &res.error) {
           res.ok = false
           return res
         }
         res.pushed = true
+        res.image_digest = pushed_digest
       }
-      res.image_digest = oci_inspect_repo_digest(arena, cli, primary_tag)
+      if res.image_digest.len == 0 { res.image_digest = resolve_built_digest(arena, cli, recipe, primary_tag, res.pushed) }
       return finalize_build(arena, recipe, opts, res)
     }
   }
@@ -469,12 +631,12 @@ pub fn build_oci_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *con
     return BuildResult{ ok: false, error: strings.format(arena, "failed to write generated Containerfile '{}'", cf_path) }
   }
 
-  if bytes.starts_with(opts.remote_builder, "ssh://") {
-    return build_oci_remote_ssh(arena, recipe, opts, cf_path, tags, plats, ctx_hash)
+  if is_remote {
+    rres := build_oci_remote_ssh(arena, recipe, opts, cf_path, tags, plats, ctx_hash)
+    rres.warning = join_warning(arena, warning, rres.warning)
+    return rres
   }
 
-  is_docker := bytes.ends_with(cli, "docker")
-  is_multi_arch := plats.len > 1
   already_pushed := false
 
   if is_multi_arch && !is_docker {
@@ -548,16 +710,9 @@ pub fn build_oci_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *con
   _ = split_bar3(info, &img_id, &r_h, &c_h)
   if img_id.len == 0 { img_id = primary_tag }
 
-  if recipe.verify.len > 0 && !is_multi_arch {
-    ver_err: str = ""
-    if !run_verify_checks(arena, cli, primary_tag, recipe.verify, &ver_err) {
-      return BuildResult{ ok: false, target: "oci", primary_tag: primary_tag, error: ver_err }
-    }
-  }
-
-  // Supply-chain gate: scan the image and stop before pushing or signing when it fails.
-  if !is_multi_arch {
-    gate := enforce_recipe_sbom_policy(arena, recipe, primary_tag)
+  // Supply-chain gate: verify checks and the sbom policy, per platform, before pushing or signing.
+  if !(is_docker && is_multi_arch) {
+    gate := enforce_image_gates(arena, cli, recipe, opts, primary_tag, plats, is_multi_arch, &warning)
     if gate.len > 0 { return BuildResult{ ok: false, target: "oci", primary_tag: primary_tag, error: gate } }
   }
 
@@ -571,24 +726,47 @@ pub fn build_oci_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *con
     recipe_hash: recipe.recipe_hash,
     context_hash: ctx_hash,
     platforms: plats,
+    warning: warning,
   }
   if (recipe.push || opts.force_push) && !already_pushed {
-    if !push_oci_tags(arena, cli, recipe, tags, is_multi_arch && !is_docker, &res.error) {
+    pushed_digest: str = ""
+    if !push_oci_tags(arena, cli, recipe, tags, is_multi_arch && !is_docker, &pushed_digest, &res.error) {
       res.ok = false
       return res
     }
     res.pushed = true
+    res.image_digest = pushed_digest
   }
-  res.image_digest = oci_inspect_repo_digest(arena, cli, primary_tag)
+  if res.image_digest.len == 0 { res.image_digest = resolve_built_digest(arena, cli, recipe, primary_tag, res.pushed) }
   return finalize_build(arena, recipe, opts, res)
 }
 
-pub fn run_verify_checks(arena: *mem.Arena, cli: str, image_tag: str, checks: []const VerifyCheckSpec, err_out: *str) bool {
+// The digest to sign and record: the registry manifest digest once pushed, else the local one.
+fn resolve_built_digest(arena: *mem.Arena, cli: str, recipe: *const RecipeSpec, tag: str, pushed: bool) str {
+  if pushed {
+    d := oci_resolve_manifest_digest(arena, tag, recipe.tls_verify)
+    if d.len > 0 { return d }
+  }
+  return resolve_local_image_digest(arena, cli, tag)
+}
+
+/// Runs the recipe's `verify` checks in `image_tag` (for `platform`, or the host's when "").
+pub fn run_verify_checks(arena: *mem.Arena, cli: str, image_tag: str, platform: str, checks: []const VerifyCheckSpec, err_out: *str) bool {
   for i in 0..checks.len {
     c := &checks[i]
-    vargs: [7][]const u8 = [cli, "run", "--rm", "--entrypoint", "sh", image_tag, "-c"]
     full := array.make<[]const u8>(arena)
-    for a in vargs { array.push(&full, a) }
+    array.push(&full, cli)
+    array.push(&full, "run")
+    array.push(&full, "--rm")
+    array.push(&full, "--pull=never")
+    if platform.len > 0 {
+      array.push(&full, "--platform")
+      array.push(&full, platform)
+    }
+    array.push(&full, "--entrypoint")
+    array.push(&full, "sh")
+    array.push(&full, image_tag)
+    array.push(&full, "-c")
     array.push(&full, c.cmd)
     cap := process.capture(
       arena,
@@ -719,26 +897,40 @@ fn build_oci_remote_ssh(
     context_hash: ctx_hash,
     platforms: plats,
   }
+  // The image only exists on the remote host; once pushed, the registry has its digest.
+  if res.pushed { res.image_digest = oci_resolve_manifest_digest(arena, primary_tag, recipe.tls_verify) }
   return finalize_build(arena, recipe, opts, res)
 }
 
-fn push_oci_tags(arena: *mem.Arena, cli: str, recipe: *const RecipeSpec, tags: []const str, is_manifest: bool, err_out: *str) bool {
-  for t in tags {
+// Pushes every tag. `digest_out` receives the registry manifest digest of the first tag when the
+// builder reports it (podman `--digestfile`).
+fn push_oci_tags(arena: *mem.Arena, cli: str, recipe: *const RecipeSpec, tags: []const str, is_manifest: bool, digest_out: *str, err_out: *str) bool {
+  is_podman := bytes.ends_with(cli, "podman")
+  digest_file := strings.format(arena, ".draw/{}.push-digest", recipe.name)
+  _ = fs.make_directory_all(".draw") catch {}
+  for ti in 0..tags.len {
+    t := tags[ti]
+    want_digest := ti == 0 && is_podman
+    if want_digest { _ = fs.remove(digest_file) catch {} }
     pargs := array.make<[]const u8>(arena)
     array.push(&pargs, cli)
     if is_manifest {
       array.push(&pargs, "manifest")
       array.push(&pargs, "push")
-      if !recipe.tls_verify && bytes.ends_with(cli, "podman") {
-        array.push(&pargs, "--tls-verify=false")
-      }
+    } else {
+      array.push(&pargs, "push")
+    }
+    if !recipe.tls_verify && is_podman {
+      array.push(&pargs, "--tls-verify=false")
+    }
+    if want_digest {
+      array.push(&pargs, "--digestfile")
+      array.push(&pargs, digest_file)
+    }
+    if is_manifest {
       array.push(&pargs, tags[0])
       array.push(&pargs, strings.format(arena, "docker://{}", t))
     } else {
-      array.push(&pargs, "push")
-      if !recipe.tls_verify && bytes.ends_with(cli, "podman") {
-        array.push(&pargs, "--tls-verify=false")
-      }
       array.push(&pargs, t)
     }
     pcap := process.capture(
@@ -754,6 +946,12 @@ fn push_oci_tags(arena: *mem.Arena, cli: str, recipe: *const RecipeSpec, tags: [
     if !pcap.exit.finished || pcap.exit.code != 0 {
       err_out.* = strings.format(arena, "push '{}' failed: {}", t, trim_ascii(pcap.errors))
       return false
+    }
+    if want_digest {
+      empty_d: []u8
+      raw := fs.read_all(arena, digest_file, 4096) catch empty_d
+      digest_out.* = normalize_image_digest(arena, trim_ascii(raw))
+      _ = fs.remove(digest_file) catch {}
     }
   }
   return true
@@ -772,11 +970,17 @@ pub fn finalize_build(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const
     res.emitted_dcf_path = emit_path
   }
   scan := PackageScan{}
-  if bytes.equal(res.target, "oci") && !opts.dry_run && res.primary_tag.len > 0 {
-    scan = scan_live_oci_packages(arena, res.primary_tag)
+  if bytes.equal(res.target, "oci") && !opts.dry_run && res.primary_tag.len > 0 && !bytes.starts_with(opts.remote_builder, "ssh://") {
+    scan = scan_live_oci_packages(arena, res.primary_tag, "")
   }
   res.sbom_path = write_sbom(arena, recipe, &res, &scan)
-  if recipe.sign || opts.force_sign || opts.sign_key.len > 0 {
+  // A dry run has no image to sign: signing it would attest to a digest that does not exist.
+  if (recipe.sign || opts.force_sign || opts.sign_key.len > 0) && !opts.dry_run {
+    if normalize_image_digest(arena, res.image_digest).len == 0 {
+      res.ok = false
+      res.error = strings.format(arena, "cannot sign '{}': no image content digest is available (draw signs the image digest, never a tag or recipe hash)", res.primary_tag)
+      return res
+    }
     kpath := opts.sign_key
     if kpath.len == 0 { kpath = recipe.signing_key }
     sig_p := sign_build_result(arena, recipe.name, &res, kpath) catch ""
@@ -789,9 +993,14 @@ pub fn finalize_build(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const
     prov_p := strings.format(arena, ".draw/{}.slsa.intoto.json", recipe.name)
     if fs.exists(prov_p) { res.provenance_path = prov_p }
     if res.pushed && res.primary_tag.len > 0 {
-      _ = push_oci_attestation(arena, res.primary_tag, sig_p, recipe.tls_verify)
-      if res.provenance_path.len > 0 {
-        _ = push_oci_provenance(arena, res.primary_tag, res.provenance_path, recipe.tls_verify)
+      perr := push_oci_attestation(arena, res.primary_tag, res.image_digest, sig_p, recipe.tls_verify)
+      if perr.len == 0 && res.provenance_path.len > 0 {
+        perr = push_oci_provenance(arena, res.primary_tag, res.image_digest, res.provenance_path, recipe.tls_verify)
+      }
+      if perr.len > 0 {
+        res.ok = false
+        res.error = perr
+        return res
       }
     }
   }

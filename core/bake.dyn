@@ -273,6 +273,7 @@ fn bake_worker_entry(ctx: *BakeWorkerCtx) isize {
     no_cache: ctx.base_opts.no_cache,
     dry_run: ctx.base_opts.dry_run,
     emit_dcf_override: emit_ov,
+    allow_unenforced_policy: ctx.base_opts.allow_unenforced_policy,
   }
 
   if bytes.equal(loaded.recipe.target, "oci") {
@@ -337,6 +338,7 @@ pub fn run_bake(arena: *mem.Arena, bake: *const BakeSpec, selected: []const str,
         sbom_path: strings.clone(arena, r.sbom_path),
         signature_path: strings.clone(arena, r.signature_path),
         error: strings.clone(arena, r.error),
+        warning: strings.clone(arena, r.warning),
       }
       mem.arena_release(ctxs[i].res_arena)
       tname := bake.targets[w.target_indices[i]].name

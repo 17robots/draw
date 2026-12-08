@@ -80,7 +80,7 @@ tags?: string min 1 | [string min 1]
 /// Build context directory (for OCI `COPY` and content hashing).
 context: string = "." min 1
 
-/// Additional glob patterns to exclude from context hashing and build uploads (combined with `.drawignore`).
+/// Additional .dockerignore-style patterns (root-anchored, `**`, `!` re-includes) to exclude from context hashing and build uploads (applied after `.containerignore`/`.dockerignore` and `.drawignore`).
 ignore?: [string min 1]
 
 /// Optional single target platform (e.g. "linux/amd64", "linux/arm64").

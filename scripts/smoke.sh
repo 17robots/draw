@@ -5,7 +5,12 @@ DRAW="${1:-./build/draw}"
 DRAW="$(cd "$(dirname "$DRAW")" && pwd)/$(basename "$DRAW")"
 TMP=$(mktemp -d /tmp/draw-smoke.XXXXXX)
 IMG_TAG="localhost/draw-smoke-test-$$:v1"
+GATED_TAG="localhost/draw-smoke-gated-$$:v1"
 MOCK_PID=""
+REG_NAME="draw-smoke-registry-$$"
+REG_STARTED=""
+REG_IMG_V1=""
+REG_IMG_V2=""
 
 OCI_CLI="$(command -v podman || command -v docker || true)"
 run_dcf() {
@@ -18,7 +23,11 @@ run_dcf() {
 
 cleanup() {
   if [ -n "${MOCK_PID:-}" ]; then kill "$MOCK_PID" 2>/dev/null || true; fi
-  if [ -n "$OCI_CLI" ]; then "$OCI_CLI" rmi -f "$IMG_TAG" >/dev/null 2>&1 || true; fi
+  if [ -n "$REG_STARTED" ]; then
+    "$OCI_CLI" rm -f "$REG_NAME" >/dev/null 2>&1 || true
+    "$OCI_CLI" rmi -f "$REG_IMG_V1" "$REG_IMG_V2" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$OCI_CLI" ]; then "$OCI_CLI" rmi -f "$IMG_TAG" "$GATED_TAG" >/dev/null 2>&1 || true; fi
   rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -205,7 +214,121 @@ targets {
 EOF
 (cd "$TMP" && "$DRAW" bake bake.dcf --dry-run --sign --key "$TMP/ci.key" | grep "bake 'smoke-bake' complete (2 target(s))" >/dev/null)
 
-echo "==> 6. History"
+echo "==> 6. Supply-chain hardening: trust root, signed SBOM, cache key, context hash, sbom gate"
+fail() { echo "SMOKE FAILURE: $*" >&2; exit 1; }
+# verify never trusts the key embedded in the signature: no --pub, no verify.
+if OUT=$(cd "$TMP/app" && "$DRAW" verify .draw/smoke-oci.sig.json 2>&1); then fail "verify without --pub passed"; fi
+echo "$OUT" | grep "no trusted public key" >/dev/null
+(cd "$TMP/app" && DRAW_PUB_KEY="$TMP/ci.key.pub" "$DRAW" verify .draw/smoke-oci.sig.json | grep "VERIFIED:" >/dev/null)
+# A signed SBOM that is missing fails verify unless --skip-sbom.
+mv "$TMP/app/.draw/smoke-oci.sbom.json" "$TMP/sbom.bak"
+if OUT=$(cd "$TMP/app" && "$DRAW" verify .draw/smoke-oci.sig.json --pub "$TMP/ci.key.pub" 2>&1); then fail "verify passed with the signed SBOM missing"; fi
+echo "$OUT" | grep "was not found" >/dev/null
+(cd "$TMP/app" && "$DRAW" verify .draw/smoke-oci.sig.json --pub "$TMP/ci.key.pub" --skip-sbom | grep "sbom=skipped" >/dev/null)
+mv "$TMP/sbom.bak" "$TMP/app/.draw/smoke-oci.sbom.json"
+# A stale .pub next to the signing key is regenerated.
+echo "c3RhbGU=" > "$TMP/ci.key.pub"
+(cd "$TMP/app" && "$DRAW" sign image.dcf --key "$TMP/ci.key" >/dev/null)
+(cd "$TMP/app" && "$DRAW" verify .draw/smoke-oci.sig.json --pub "$TMP/ci.key.pub" | grep "VERIFIED:" >/dev/null)
+# Signing needs a real image digest.
+sed "s#$IMG_TAG#localhost/draw-smoke-never-built-$$:v1#" "$TMP/app/image.dcf" > "$TMP/app/unbuilt.dcf"
+if (cd "$TMP/app" && "$DRAW" sign unbuilt.dcf --key "$TMP/ci.key" >/dev/null 2>&1); then fail "signed an image that does not exist"; fi
+rm -f "$TMP/app/unbuilt.dcf"
+
+# --arg and --platform are part of the cache key.
+build_status() { (cd "$TMP/app" && "$DRAW" build image.dcf "$@" 2>&1 | grep -o "cached (up-to-date)\|^built: " || true); }
+[ "$(build_status)" = "cached (up-to-date)" ] || fail "plain rebuild not cached"
+[ "$(build_status --arg SMOKE=1)" = "built: " ] || fail "--arg reused the plain build"
+[ "$(build_status --arg SMOKE=1)" = "cached (up-to-date)" ] || fail "same --arg not cached"
+(cd "$TMP/app" && "$DRAW" inspect image.dcf --arg SMOKE=1 | grep "Cache Status: HIT" >/dev/null)
+(cd "$TMP/app" && "$DRAW" inspect image.dcf | grep "Cache Status: MISS" >/dev/null)
+[ "$(build_status)" = "built: " ] || fail "plain build reused the --arg build"
+[ "$(build_status --platform linux/amd64)" = "built: " ] || fail "--platform reused the plain build"
+[ "$(build_status)" = "built: " ] || fail "plain build reused the --platform build"
+
+# The context hash covers what the builder copies (build/, symlink targets, nested files),
+# and .dockerignore patterns are root-anchored, as the builder reads them.
+mkdir -p "$TMP/app/build"
+echo one > "$TMP/app/build/out.txt"
+[ "$(build_status)" = "built: " ] || fail "build/ change was cached"
+ln -s data.txt "$TMP/app/current"
+build_status >/dev/null
+rm "$TMP/app/current"
+ln -s image.dcf "$TMP/app/current"
+[ "$(build_status)" = "built: " ] || fail "symlink retarget was cached"
+mkdir -p "$TMP/app/logs/sub"
+printf 'logs/*.log\n' > "$TMP/app/.dockerignore"
+echo one > "$TMP/app/logs/top.log"
+echo one > "$TMP/app/logs/sub/deep.log"
+build_status >/dev/null
+echo two > "$TMP/app/logs/top.log"
+[ "$(build_status)" = "cached (up-to-date)" ] || fail "an ignored file changed the cache key"
+echo two > "$TMP/app/logs/sub/deep.log"
+[ "$(build_status)" = "built: " ] || fail "a file the builder copies was cached"
+rm -rf "$TMP/app/.dockerignore" "$TMP/app/logs" "$TMP/app/build" "$TMP/app/current"
+
+# The recipe sbom gate is case-insensitive, and ssh:// builds (which cannot enforce it) refuse it.
+cat <<EOF > "$TMP/app/gated.dcf"
+name = smoke-gated
+target = oci
+tags = ["$GATED_TAG"]
+from = "docker.io/library/alpine:3.20"
+sbom = {
+  deny = ["BUSYBOX"]
+}
+EOF
+if OUT=$(cd "$TMP/app" && "$DRAW" build gated.dcf 2>&1); then fail "sbom deny gate passed busybox"; fi
+echo "$OUT" | grep "denied package 'busybox'" >/dev/null
+if OUT=$(cd "$TMP/app" && "$DRAW" build gated.dcf --builder ssh://nobody@127.0.0.1:1 2>&1); then fail "ssh build ignored the policy"; fi
+echo "$OUT" | grep "allow-unenforced-policy" >/dev/null
+
+echo "==> 7. Registry attachments: push, digest-bound remote verify, replay rejection"
+REG_IMAGE="docker.io/library/registry:2"
+if [ "$(basename "${OCI_CLI:-none}")" = "podman" ] && { "$OCI_CLI" image exists "$REG_IMAGE" || "$OCI_CLI" pull -q "$REG_IMAGE" >/dev/null 2>&1; }; then
+  REG_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+  REG_IMG_V1="localhost:$REG_PORT/smoke/app:v1"
+  REG_IMG_V2="localhost:$REG_PORT/smoke/app:v2"
+  REG_URL="http://127.0.0.1:$REG_PORT/v2/smoke/app"
+  "$OCI_CLI" run -d --rm --name "$REG_NAME" -p "127.0.0.1:$REG_PORT:5000" "$REG_IMAGE" >/dev/null
+  REG_STARTED=1
+  for _ in $(seq 1 50); do
+    if curl -fsS "http://127.0.0.1:$REG_PORT/v2/" >/dev/null 2>&1; then break; fi
+    sleep 0.2
+  done
+  mkdir -p "$TMP/reg"
+  echo reg-v1 > "$TMP/reg/data.txt"
+  cat <<EOF > "$TMP/reg/v1.dcf"
+name = reg-v1
+target = oci
+tags = ["$REG_IMG_V1"]
+tls_verify = false
+output_dcf = "out/reg-v1.dcf"
+from = "docker.io/library/alpine:3.20"
+copy = [{ src = data.txt, dst = /data.txt }]
+EOF
+  sed -e 's/reg-v1/reg-v2/' -e "s#$REG_IMG_V1#$REG_IMG_V2#" "$TMP/reg/v1.dcf" > "$TMP/reg/v2.dcf"
+  (cd "$TMP/reg" && "$DRAW" build v1.dcf --push --sign --key "$TMP/ci.key" | grep "pushed=true" >/dev/null)
+  grep "IMAGE_DIGEST = \"localhost:$REG_PORT/smoke/app@sha256:[0-9a-f]\{64\}\"" "$TMP/reg/out/reg-v1.dcf" >/dev/null
+  TAGS=$(curl -fsS "$REG_URL/tags/list")
+  echo "$TAGS" | grep '"v1.sig"' >/dev/null
+  echo "$TAGS" | grep '"v1.att"' >/dev/null
+  echo "$TAGS" | grep '"sha256-[0-9a-f]*\.sig"' >/dev/null
+  (cd "$TMP/reg" && "$DRAW" verify "$REG_IMG_V1" --pub "$TMP/ci.key.pub" --no-tls-verify | grep "VERIFIED:" >/dev/null)
+  (cd "$TMP/reg" && "$DRAW" verify "$REG_IMG_V1" --pub "$TMP/ci.key.pub" --no-tls-verify --provenance | grep "VERIFIED (DSSE SLSA v1.0):" >/dev/null)
+  (cd "$TMP/reg" && "$DRAW" sbom v1.dcf --push --no-tls-verify | grep "pushed OCI CycloneDX SBOM" >/dev/null)
+  curl -fsS "$REG_URL/tags/list" | grep '"v1.sbom"' >/dev/null
+  # Replay v1's signature onto a different image: verify must reject it.
+  echo reg-v2 > "$TMP/reg/data.txt"
+  (cd "$TMP/reg" && "$DRAW" build v2.dcf --push >/dev/null)
+  SIG_MANIFEST=$(curl -fsS -H 'Accept: application/vnd.oci.image.manifest.v1+json' "$REG_URL/manifests/v1.sig")
+  curl -fsS -X PUT -H 'Content-Type: application/vnd.oci.image.manifest.v1+json' --data-binary "$SIG_MANIFEST" "$REG_URL/manifests/v2.sig" >/dev/null
+  if OUT=$(cd "$TMP/reg" && "$DRAW" verify "$REG_IMG_V2" --pub "$TMP/ci.key.pub" --no-tls-verify --skip-sbom 2>&1); then fail "replayed signature verified"; fi
+  echo "$OUT" | grep "different image" >/dev/null
+else
+  echo "skip: podman with $REG_IMAGE is not available"
+fi
+
+echo "==> 8. History"
 (cd "$TMP/app" && "$DRAW" history)
 
 echo "DRAW SMOKE TEST PASSED!"
