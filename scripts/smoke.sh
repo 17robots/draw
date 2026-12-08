@@ -255,8 +255,13 @@ build_status() { (cd "$TMP/app" && "$DRAW" build image.dcf "$@" 2>&1 | grep -o "
 (cd "$TMP/app" && "$DRAW" inspect image.dcf --arg SMOKE=1 | grep "Cache Status: HIT" >/dev/null)
 (cd "$TMP/app" && "$DRAW" inspect image.dcf | grep "Cache Status: MISS" >/dev/null)
 [ "$(build_status)" = "built: " ] || fail "plain build reused the --arg build"
-[ "$(build_status --platform linux/amd64)" = "built: " ] || fail "--platform reused the plain build"
-[ "$(build_status)" = "built: " ] || fail "plain build reused the --platform build"
+# An explicit linux/amd64 build only runs where amd64 is native; elsewhere it needs emulation.
+if [ "$(uname -m)" = x86_64 ]; then
+  [ "$(build_status --platform linux/amd64)" = "built: " ] || fail "--platform reused the plain build"
+  [ "$(build_status)" = "built: " ] || fail "plain build reused the --platform build"
+else
+  echo "    (skipped --platform cache check: host is $(uname -m), not x86_64)"
+fi
 
 # The context hash covers what the builder copies (build/, symlink targets, nested files),
 # and .dockerignore patterns are root-anchored, as the builder reads them.
