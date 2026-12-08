@@ -43,6 +43,8 @@ jobs:
           dyn build . --release --output build/draw
 
       - name: Run smoke suite
+        env:
+          DRAW_SMOKE_REQUIRE_OCI: "1"
         run: ./scripts/smoke.sh ./build/draw
 
       - name: Self-update against the published release

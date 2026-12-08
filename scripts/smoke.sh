@@ -54,6 +54,18 @@ EOF
 (cd "$TMP" && "$DRAW" import Dockerfile -o imported.dcf --name imported-smoke && "$DRAW" validate imported.dcf)
 run_dcf check "$TMP/imported.dcf"
 
+# Everything below builds real images. macOS CI runners have no podman or docker, so skip
+# there; set DRAW_SMOKE_REQUIRE_OCI=1 to make a missing builder a failure instead.
+if [ -z "$OCI_CLI" ]; then
+  if [ "${DRAW_SMOKE_REQUIRE_OCI:-0}" = 1 ]; then
+    echo "no podman or docker found, and DRAW_SMOKE_REQUIRE_OCI=1" >&2
+    exit 1
+  fi
+  echo "==> 3-8 skipped: no podman or docker on PATH"
+  echo "DRAW SMOKE TEST PASSED (no OCI builder; image sections skipped)"
+  exit 0
+fi
+
 echo "==> 3. Real multi-stage Podman OCI build + content-addressed cache HIT + emitted .dcf + SBOM"
 mkdir -p "$TMP/app"
 echo "payload-v1" > "$TMP/app/data.txt"
