@@ -165,7 +165,7 @@ fn test_concise_shorthands_and_keyed_stages() {
   defer mem.arena_release(arena)
 
   // 1. Single-stage top-level recipe (no `stages` wrapper!)
-  single_src := "name = api\ntag = \"localhost/api:dev\"\nfrom = \"docker.io/library/python:3.12-slim\"\nworkdir = /app\ncopy = [\"requirements.txt .\", \"app.py .\"]\nrun = \"pip install -r requirements.txt\"\nexpose = 8000\ncmd = \"python app.py\"\nhealthcheck = \"curl -f http://localhost:8000/health\"\n"
+  single_src := "name = api\ntags = [\"localhost/api:dev\"]\nfrom = \"docker.io/library/python:3.12-slim\"\nworkdir = /app\ncopy = [\"requirements.txt .\", \"app.py .\"]\nrun = \"pip install -r requirements.txt\"\nexpose = 8000\ncmd = \"python app.py\"\nhealthcheck = \"curl -f http://localhost:8000/health\"\n"
   s1 := parse_recipe_source(arena, single_src, "single.dcf")
   testing.expect(s1.ok, s1.error)
   testing.expect(s1.recipe.tags.len == 1 && bytes.equal(s1.recipe.tags[0], "localhost/api:dev"), "single tag shorthand")
@@ -176,7 +176,7 @@ fn test_concise_shorthands_and_keyed_stages() {
   testing.expect(s1.recipe.stages[0].healthcheck.enabled && bytes.equal(s1.recipe.stages[0].healthcheck.cmd, "curl -f http://localhost:8000/health"), "healthcheck string shorthand")
 
   // 2. Multi-stage keyed map (`stages { builder { ... } runtime { ... } }`) + `builder:/out/app /app` copy + string steps
-  multi_src := "name = go-app\ntag = \"localhost/go-app:v1\"\nstages {\n  builder {\n    from = \"docker.io/library/golang:1.23-alpine\"\n    workdir = /src\n    steps = [\n      { copy = \". .\" }\n      \"go build -o /out/app .\"\n    ]\n  }\n  runtime {\n    from = \"docker.io/library/alpine:3.20\"\n    copy = [\"builder:/out/app /usr/local/bin/app\"]\n    expose = [8080]\n    cmd = [\"/usr/local/bin/app\"]\n  }\n}\n"
+  multi_src := "name = go-app\ntags = [\"localhost/go-app:v1\"]\nstages {\n  builder {\n    from = \"docker.io/library/golang:1.23-alpine\"\n    workdir = /src\n    steps = [\n      { copy = \". .\" }\n      \"go build -o /out/app .\"\n    ]\n  }\n  runtime {\n    from = \"docker.io/library/alpine:3.20\"\n    copy = [\"builder:/out/app /usr/local/bin/app\"]\n    expose = [8080]\n    cmd = [\"/usr/local/bin/app\"]\n  }\n}\n"
   s2 := parse_recipe_source(arena, multi_src, "multi.dcf")
   testing.expect(s2.ok, s2.error)
   testing.expect(s2.recipe.stages.len == 2, "keyed stages count")
@@ -211,7 +211,7 @@ fn test_multi_arch_platforms_and_remote_cache_args() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  src := "name = multiarch\ntag = \"ghcr.io/org/app:v1\"\nfrom = \"docker.io/library/alpine:3.20\"\nplatforms = [\"linux/amd64\", \"linux/arm64\"]\ncache_from = \"type=registry,ref=ghcr.io/org/app:buildcache\"\ncache_to = \"type=registry,ref=ghcr.io/org/app:buildcache,mode=max\"\npush = true\n"
+  src := "name = multiarch\ntags = [\"ghcr.io/org/app:v1\"]\nfrom = \"docker.io/library/alpine:3.20\"\nplatforms = [\"linux/amd64\", \"linux/arm64\"]\ncache_from = \"type=registry,ref=ghcr.io/org/app:buildcache\"\ncache_to = \"type=registry,ref=ghcr.io/org/app:buildcache,mode=max\"\npush = true\n"
   loaded := parse_recipe_source(arena, src, "multiarch.dcf")
   testing.expect(loaded.ok, loaded.error)
   testing.expect(loaded.recipe.platforms.len == 2, "2 platforms decoded")
@@ -248,7 +248,7 @@ fn test_spdx_sbom_and_ed25519_sign_verify_tamper() {
     _ = fs.remove(".draw/signed-unit.slsa.intoto.json") catch {}
   }
 
-  src := "name = signed-unit\ntag = \"localhost/signed-unit:v1\"\nfrom = \"docker.io/library/alpine:3.20\"\nsign = true\nsigning_key = \"/tmp/draw-unit-sign.key\"\n"
+  src := "name = signed-unit\ntags = [\"localhost/signed-unit:v1\"]\nfrom = \"docker.io/library/alpine:3.20\"\nsign = true\nsigning_key = \"/tmp/draw-unit-sign.key\"\n"
   loaded := parse_recipe_source(arena, src, "signed.dcf")
   testing.expect(loaded.ok, loaded.error)
   _ = fs.remove(".draw/signed-unit.sbom.json") catch {}
@@ -352,7 +352,7 @@ fn test_verify_checks_and_oci_ref_parsing() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  src := "name = ver-app\nfrom = alpine:3.20\ntag = \"127.0.0.1:5000/org/ver-app:v1\"\nverify = [\n  \"echo ok\",\n  { cmd = \"myapp --version\", expect = \"1.0\", expect_exit = 0 },\n  { cmd = \"false\", expect_exit = 1 }\n]\n"
+  src := "name = ver-app\nfrom = alpine:3.20\ntags = [\"127.0.0.1:5000/org/ver-app:v1\"]\nverify = [\n  \"echo ok\",\n  { cmd = \"myapp --version\", expect = \"1.0\", expect_exit = 0 },\n  { cmd = \"false\", expect_exit = 1 }\n]\n"
   loaded := parse_recipe_source(arena, src, "ver.dcf")
   testing.expect(loaded.ok, loaded.error)
   testing.expect(loaded.recipe.verify.len == 3, "decoded 3 verify checks")
@@ -389,7 +389,7 @@ fn test_cyclonedx_sbom_and_prune() {
     _ = fs.remove_directory(prune_dir) catch {}
   }
 
-  src := "name = cdx-app\ntarget = oci\ntag = \"ghcr.io/17robots/cdx-app:v1\"\nstages {\n  builder { from = \"docker.io/library/golang:1.22\" }\n  runtime { from = \"docker.io/library/alpine:3.20\" }\n}\n"
+  src := "name = cdx-app\ntarget = oci\ntags = [\"ghcr.io/17robots/cdx-app:v1\"]\nstages {\n  builder { from = \"docker.io/library/golang:1.22\" }\n  runtime { from = \"docker.io/library/alpine:3.20\" }\n}\n"
   loaded := parse_recipe_source(arena, src, "cdx.dcf")
   testing.expect(loaded.ok, loaded.error)
   res := BuildResult{ ok: true, target: "oci", primary_tag: "ghcr.io/17robots/cdx-app:v1", recipe_hash: loaded.recipe.recipe_hash, context_hash: "ctx123" }
@@ -427,7 +427,7 @@ fn test_dsse_slsa_provenance_and_sbom_policy() {
     _ = fs.remove(".draw/slsa-unit.slsa.intoto.json") catch {}
   }
 
-  src := "name = slsa-unit\ntag = \"ghcr.io/17robots/slsa-unit:v1\"\nfrom = \"docker.io/library/alpine:3.20\"\nsign = true\nsigning_key = \"/tmp/draw-slsa-unit.key\"\n"
+  src := "name = slsa-unit\ntags = [\"ghcr.io/17robots/slsa-unit:v1\"]\nfrom = \"docker.io/library/alpine:3.20\"\nsign = true\nsigning_key = \"/tmp/draw-slsa-unit.key\"\n"
   loaded := parse_recipe_source(arena, src, "slsa.dcf")
   testing.expect(loaded.ok, loaded.error)
   opts := BuildOptions{ dry_run: true }
@@ -526,7 +526,7 @@ fn test_spdx_sbom_lists_scanned_packages_and_stays_signed() {
     _ = fs.remove(".draw/spdx-pkgs.slsa.intoto.json") catch {}
   }
 
-  loaded := parse_recipe_source(arena, "name = spdx-pkgs\ntag = \"localhost/spdx-pkgs:v1\"\nfrom = \"docker.io/library/alpine:3.20\"\n", "spdx.dcf")
+  loaded := parse_recipe_source(arena, "name = spdx-pkgs\ntags = [\"localhost/spdx-pkgs:v1\"]\nfrom = \"docker.io/library/alpine:3.20\"\n", "spdx.dcf")
   testing.expect(loaded.ok, loaded.error)
   res := BuildResult{ ok: true, target: "oci", primary_tag: "localhost/spdx-pkgs:v1", image_digest: TestDigest, artifact_id: "abc", recipe_hash: "r1", context_hash: "c1" }
   scan := parse_package_scan(arena, "os|alpine|3.20.3\napk|musl|1.2.5-r0|x86_64|\n")

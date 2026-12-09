@@ -58,8 +58,6 @@ fn test_qemu_without_qemu_img_fails_and_writes_no_disk() {
   base := strings.format(arena, "{}/base.qcow2", dir)
   out := strings.format(arena, "{}/out/disk.qcow2", dir)
   _ = fs.write_all(base, "QFI\xfbbase") catch {}
-  // The text manifest an older draw left at the disk path is removed, never kept as the "disk".
-  _ = fs.write_all(out, "# draw qemu artifact manifest\nbase=x\n") catch {}
 
   r := qemu_recipe(arena, "qemu-noimg", base, out, "")
   opts := BuildOptions{ vm_tool_path: strings.format(arena, "{}/bin", dir) }

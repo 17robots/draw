@@ -106,15 +106,9 @@ pub fn unenforceable_gates_reason(recipe: *const RecipeSpec, opts: *const BuildO
   return ""
 }
 
-pub fn effective_platforms(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const BuildOptions) []str {
+pub fn effective_platforms(recipe: *const RecipeSpec, opts: *const BuildOptions) []str {
   if opts.cli_platforms.len > 0 { return opts.cli_platforms }
-  if recipe.platforms.len > 0 { return recipe.platforms }
-  if recipe.platform.len > 0 {
-    a := array.make_in<str>(arena)
-    array.push(&a, recipe.platform)
-    return a.items
-  }
-  return []
+  return recipe.platforms
 }
 
 pub fn effective_tags(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const BuildOptions) []str {
@@ -156,7 +150,7 @@ pub fn build_oci_command_args(
   manifest_name: str,
 ) [][]const u8 {
   is_docker := bytes.ends_with(cli, "docker")
-  plats := effective_platforms(arena, recipe, opts)
+  plats := effective_platforms(recipe, opts)
   tags := effective_tags(arena, recipe, opts)
   c_from := merge_str_slices(arena, recipe.cache_from, opts.cli_cache_from)
   c_to := merge_str_slices(arena, recipe.cache_to, opts.cli_cache_to)
@@ -265,7 +259,7 @@ pub fn build_inputs_key(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *con
   for a in opts.cli_args {
     strings.push(&b, strings.format(arena, "arg {}={}\n", a.key, a.value))
   }
-  for p in effective_platforms(arena, recipe, opts) {
+  for p in effective_platforms(recipe, opts) {
     strings.push(&b, strings.format(arena, "platform {}\n", p))
   }
   for c in merge_str_slices(arena, recipe.cache_from, opts.cli_cache_from) {
@@ -716,7 +710,7 @@ pub fn build_oci_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts_in: *
   ctx_hash := hash_context_dir_with_ignores(arena, recipe.context, emit_path, recipe.ignore)
   tags := effective_tags(arena, recipe, opts)
   primary_tag := tags[0]
-  plats := effective_platforms(arena, recipe, opts)
+  plats := effective_platforms(recipe, opts)
   stem := build_stem(recipe, opts)
 
   cf_text := render_containerfile(arena, recipe, ctx_hash, opts)

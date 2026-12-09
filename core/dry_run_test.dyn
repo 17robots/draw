@@ -23,7 +23,7 @@ fn dry_setup(arena: *mem.Arena) {
 fn dry_recipe_src(arena: *mem.Arena, name: str, target: str) str {
   out := strings.format(arena, "{}/out/{}.dcf", DryDir, name)
   if bytes.equal(target, "oci") {
-    return strings.format(arena, "name = {}\ntag = \"localhost/{}:v1\"\nfrom = \"docker.io/library/alpine:3.20\"\ncontext = \"{}/ctx\"\nsign = true\noutput_dcf = \"{}\"\n", name, name, DryDir, out)
+    return strings.format(arena, "name = {}\ntags = [\"localhost/{}:v1\"]\nfrom = \"docker.io/library/alpine:3.20\"\ncontext = \"{}/ctx\"\nsign = true\noutput_dcf = \"{}\"\n", name, name, DryDir, out)
   }
   vm := "base_image = \"ami-base1\", region = us-east-1, endpoint = \"http://127.0.0.1:1/\""
   if bytes.equal(target, "gcp_image") {

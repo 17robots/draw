@@ -49,11 +49,8 @@ fn do_credentials_problem(arena: *mem.Arena, c: *const DoCredentials) str {
 
 fn build_do_image(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const BuildOptions, script: str, ctx_hash: str, tag_name: str) BuildResult {
   empty_e: []u8
-  tok := process.environment(arena, "DIGITALOCEAN_TOKEN") catch empty_e
-  // doctl's name for the same token.
-  if tok.len == 0 { tok = process.environment(arena, "DIGITALOCEAN_ACCESS_TOKEN") catch empty_e }
   creds := DoCredentials{
-    token: tok,
+    token: process.environment(arena, "DIGITALOCEAN_TOKEN") catch empty_e,
     spaces_key: process.environment(arena, "SPACES_ACCESS_KEY_ID") catch empty_e,
     spaces_secret: process.environment(arena, "SPACES_SECRET_ACCESS_KEY") catch empty_e,
   }

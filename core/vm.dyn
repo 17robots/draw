@@ -218,9 +218,6 @@ fn trim_trailing_slash(s: str) str {
   return out
 }
 
-// What draw v0.11.2 and earlier wrote to the qcow2 path when `qemu-img` or the base image was missing.
-const LegacyQemuManifestHeader: str = "# draw qemu artifact manifest\n"
-
 // The path of a qemu target tool: looked up in `opts.vm_tool_path` when set, else on `$PATH`; "" when absent.
 fn find_vm_tool(arena: *mem.Arena, opts: *const BuildOptions, name: str) str {
   empty_e: []u8
@@ -264,18 +261,6 @@ fn absolute_path(arena: *mem.Arena, path: str) str {
     rel = rel[2..]
   }
   return strings.format(arena, "{}/{}", trim_trailing_slash(cwd), rel)
-}
-
-// Removes a text manifest an older draw left at the qcow2 path in place of a disk, so it is never
-// mistaken for (or uploaded as) an image. Real disks are left alone.
-fn remove_legacy_qemu_manifest(path: str) {
-  f := fs.open(path) catch { return }
-  head: [64]u8
-  got := fs.read(&f, head[..]) catch 0
-  fs.close(&f)
-  if got >= LegacyQemuManifestHeader.len && bytes.equal(head[..LegacyQemuManifestHeader.len], LegacyQemuManifestHeader) {
-    _ = fs.remove(path) catch {}
-  }
 }
 
 fn qemu_failure(arena: *mem.Arena, out_disk: str, why: str) BuildResult {
@@ -322,7 +307,6 @@ fn qemu_preflight(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const Bui
 fn build_qemu_image(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const BuildOptions, script: str, ctx_hash: str, tag_name: str) BuildResult {
   out_disk := recipe.vm.output_path
   if out_disk.len == 0 { out_disk = strings.format(arena, ".draw/{}-{}.qcow2", recipe.name, recipe.recipe_hash) }
-  remove_legacy_qemu_manifest(out_disk)
 
   tools := QemuTools{}
   pre := qemu_preflight(arena, recipe, opts, "qemu", &tools)

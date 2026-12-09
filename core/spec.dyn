@@ -121,7 +121,6 @@ pub struct RecipeSpec {
   tags: []str,
   context: str,
   ignore: []str,
-  platform: str,
   platforms: []str,
   cache_from: []str,
   cache_to: []str,
@@ -518,27 +517,13 @@ fn decode_kv_map(arena: *mem.Arena, v: *const dcf.Value) []KvPair {
 
 fn decode_recipe(arena: *mem.Arena, root: *const dcf.Value) LoadRecipeResult {
   canonical := dcf.format_value(arena, root)
-  all_tags := array.make_in<str>(arena)
-  single_tag := val_str(dcf.get(root, "tag"), "")
-  if single_tag.len > 0 { array.push(&all_tags, single_tag) }
-  for t in decode_str_list(arena, dcf.get(root, "tags")) {
-    array.push(&all_tags, t)
-  }
-  single_plat := val_str(dcf.get(root, "platform"), "")
-  plats := decode_str_list(arena, dcf.get(root, "platforms"))
-  if plats.len == 0 && single_plat.len > 0 {
-    pa := array.make_in<str>(arena)
-    array.push(&pa, single_plat)
-    plats = pa.items
-  }
   rec := RecipeSpec{
     name: val_str(dcf.get(root, "name"), ""),
     target: val_str(dcf.get(root, "target"), "oci"),
-    tags: all_tags.items,
+    tags: decode_str_list(arena, dcf.get(root, "tags")),
     context: val_str(dcf.get(root, "context"), "."),
     ignore: decode_str_list(arena, dcf.get(root, "ignore")),
-    platform: single_plat,
-    platforms: plats,
+    platforms: decode_str_list(arena, dcf.get(root, "platforms")),
     cache_from: decode_str_list(arena, dcf.get(root, "cache_from")),
     cache_to: decode_str_list(arena, dcf.get(root, "cache_to")),
     sign: val_bool(dcf.get(root, "sign"), false),

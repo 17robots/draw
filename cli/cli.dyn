@@ -94,7 +94,7 @@ fn find_flag(args: [][]const u8, name: str, fallback: str) str {
 }
 
 fn is_value_flag(arg: []const u8) bool {
-  return bytes.equal(arg, "--target") || bytes.equal(arg, "-o") || bytes.equal(arg, "--output") || bytes.equal(arg, "--out") || bytes.equal(arg, "--keep") || bytes.equal(arg, "--arg") || bytes.equal(arg, "--secret") || bytes.equal(arg, "--emit-dcf") || bytes.equal(arg, "--name") || bytes.equal(arg, "--interval") || bytes.equal(arg, "--platform") || bytes.equal(arg, "--cache-from") || bytes.equal(arg, "--cache-to") || bytes.equal(arg, "--key") || bytes.equal(arg, "--pub") || bytes.equal(arg, "--builder") || bytes.equal(arg, "--deny-pkg") || bytes.equal(arg, "--max-components")
+  return bytes.equal(arg, "--target") || bytes.equal(arg, "-o") || bytes.equal(arg, "--out") || bytes.equal(arg, "--keep") || bytes.equal(arg, "--arg") || bytes.equal(arg, "--secret") || bytes.equal(arg, "--emit-dcf") || bytes.equal(arg, "--name") || bytes.equal(arg, "--interval") || bytes.equal(arg, "--platform") || bytes.equal(arg, "--cache-from") || bytes.equal(arg, "--cache-to") || bytes.equal(arg, "--key") || bytes.equal(arg, "--pub") || bytes.equal(arg, "--builder") || bytes.equal(arg, "--deny-pkg") || bytes.equal(arg, "--max-components")
 }
 
 fn collect_multi_flag(arena: *mem.Arena, args: [][]const u8, flag: str) []str {
@@ -310,7 +310,7 @@ fn cmd_init(arena: *mem.Arena, args: [][]const u8) i32 {
   } else if bytes.equal(tgt, "qemu") {
     body = "// Local QEMU qcow2 golden VM recipe (needs `qemu-img` on PATH and an existing base_image)\nname = local-vm\ntarget = qemu\ntags = [\"local-vm\"]\noutput_dcf = \"./generated/vm.dcf\"\n\nvm {\n  base_image = \"./base-ubuntu.qcow2\"\n  disk_size = 10GB\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent }\n]\n"
   } else {
-    body = "// OCI container image recipe (add `stages { builder { ... } runtime { ... } }` for multi-stage builds)\nname = my-app\ntag = \"localhost/my-app:v1\"\nfrom = \"docker.io/library/alpine:3.20\"\nworkdir = /app\nenv { APP_ENV = prod }\nrun = [\"echo 'hello from draw' > /app/banner.txt\"]\nexpose = 8080\ncmd = \"cat /app/banner.txt\"\noutput_dcf = \"./generated/image.dcf\"\n"
+    body = "// OCI container image recipe (add `stages { builder { ... } runtime { ... } }` for multi-stage builds)\nname = my-app\ntags = [\"localhost/my-app:v1\"]\nfrom = \"docker.io/library/alpine:3.20\"\nworkdir = /app\nenv { APP_ENV = prod }\nrun = [\"echo 'hello from draw' > /app/banner.txt\"]\nexpose = 8080\ncmd = \"cat /app/banner.txt\"\noutput_dcf = \"./generated/image.dcf\"\n"
   }
   content := strings.format(arena, "//@schema {}\n{}", schema_path, body)
   fs.write_all(out_path, content) catch {
@@ -328,7 +328,6 @@ fn cmd_import(arena: *mem.Arena, args: [][]const u8) i32 {
     return 2
   }
   out_path := find_flag(args, "-o", "")
-  if out_path.len == 0 { out_path = find_flag(args, "--output", "") }
   rname := find_flag(args, "--name", "imported-app")
   raw := fs.read_all(arena, in_path, 4 * mem.MiB) catch {
     console.eprintln("error: cannot read '{}'", in_path)
@@ -768,7 +767,7 @@ fn cmd_sbom(arena: *mem.Arena, args: [][]const u8) i32 {
     recipe_hash: r.recipe_hash,
     context_hash: ctx_h,
   }
-  out_arg := find_flag(args, "--out", find_flag(args, "-o", ""))
+  out_arg := find_flag(args, "--out", "")
   inspect_live := !has_flag(args, "--no-inspect")
   sb := core.write_cyclonedx_sbom(arena, r, &res, out_arg, inspect_live)
   if !sb.ok {

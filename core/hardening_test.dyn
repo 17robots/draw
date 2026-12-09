@@ -47,7 +47,7 @@ fn test_verify_trust_root_digest_and_signed_sbom() {
   _ = ensure_signing_key(arena, key_path) catch empty_kp
   testing.expect(bytes.equal(trim_ascii(read_text(arena, pub_path)), kp.public_b64), "stale .pub regenerated from the private key")
 
-  loaded := parse_recipe_source(arena, "name = trust-unit\ntag = \"localhost/trust-unit:v1\"\nfrom = \"docker.io/library/alpine:3.20\"\n", "trust.dcf")
+  loaded := parse_recipe_source(arena, "name = trust-unit\ntags = [\"localhost/trust-unit:v1\"]\nfrom = \"docker.io/library/alpine:3.20\"\n", "trust.dcf")
   testing.expect(loaded.ok, loaded.error)
   res := BuildResult{ ok: true, target: "oci", primary_tag: "localhost/trust-unit:v1", artifact_id: "r1", recipe_hash: "r1", context_hash: "c1" }
   scan := PackageScan{}
@@ -332,7 +332,7 @@ fn test_unenforceable_gates_fail_closed() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  loaded := parse_recipe_source(arena, "name = gate-unit\ntag = \"localhost/draw-no-such-image:none\"\nfrom = \"alpine:3.20\"\nsbom = {\n  deny = [\"busybox\"]\n}\n", "gate.dcf")
+  loaded := parse_recipe_source(arena, "name = gate-unit\ntags = [\"localhost/draw-no-such-image:none\"]\nfrom = \"alpine:3.20\"\nsbom = {\n  deny = [\"busybox\"]\n}\n", "gate.dcf")
   testing.expect(loaded.ok, loaded.error)
   r := &loaded.recipe
 
@@ -451,7 +451,7 @@ fn test_pushed_digest_sources() {
 
   // A pushed build whose registry tag now points elsewhere is not signed.
   res := BuildResult{ ok: true, pushed: true, target: "oci", primary_tag: "127.0.0.1:1/app:v1", image_digest: TestDigest, recipe_hash: "r", context_hash: "c" }
-  loaded := parse_recipe_source(arena, "name = push-sign-unit\ntag = \"127.0.0.1:1/app:v1\"\nfrom = \"alpine:3.20\"\ntls_verify = false\nsign = true\n", "p.dcf")
+  loaded := parse_recipe_source(arena, "name = push-sign-unit\ntags = [\"127.0.0.1:1/app:v1\"]\nfrom = \"alpine:3.20\"\ntls_verify = false\nsign = true\n", "p.dcf")
   testing.expect(loaded.ok, loaded.error)
   _ = fs.make_directory_all("/tmp/draw-push-sign-test") catch {}
   _ = fs.remove(".draw/push-sign-unit.sig.json") catch {}
@@ -589,7 +589,7 @@ fn test_docker_cache_push_gate_decision() {
   // The refusal happens before anything is built.
   cli := detect_oci_builder(arena)
   if cli.len > 0 && bytes.ends_with(cli, "docker") {
-    loaded := parse_recipe_source(arena, "name = cache-gate-unit\ntag = \"127.0.0.1:1/app:v1\"\nfrom = \"alpine:3.20\"\npush = true\nsign = true\ncache_to = [\"type=inline\"]\n", "c.dcf")
+    loaded := parse_recipe_source(arena, "name = cache-gate-unit\ntags = [\"127.0.0.1:1/app:v1\"]\nfrom = \"alpine:3.20\"\npush = true\nsign = true\ncache_to = [\"type=inline\"]\n", "c.dcf")
     testing.expect(loaded.ok, loaded.error)
     r := build_oci_recipe(arena, &loaded.recipe, &BuildOptions{})
     testing.expect(!r.ok && contains(r.error, "--allow-unenforced-policy"), r.error)
