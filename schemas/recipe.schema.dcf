@@ -1,7 +1,7 @@
 // Top-level image recipe schema for draw (OCI containers + Packer-style VM golden images).
 
 type VmTargetConfig = {
-  /// Base AMI ID, GCP source image family, or local base qcow2 path.
+  /// Base AMI ID, GCP source image family, or local base qcow2 path (`qemu`: must exist; relative to the working directory).
   base_image: string min 1
   /// Cloud region (e.g. "us-east-1" or "us-central1").
   region: string = us-east-1 min 1
@@ -17,9 +17,9 @@ type VmTargetConfig = {
   ssh_user: string = ubuntu min 1
   /// Optional custom API endpoint (LocalStack / mock testing).
   endpoint?: string min 1
-  /// Output disk path (for `target = qemu`).
+  /// Output disk path (for `target = qemu`; default `.draw/<name>-<recipe hash>.qcow2`). Written only when the build succeeds.
   output_path?: string min 1
-  /// Boot QEMU headless with NoCloud cloud-init seed ISO to bake provisioners live into the qcow2 disk.
+  /// Boot QEMU headless with NoCloud cloud-init seed ISO to bake provisioners live into the qcow2 disk (needs `qemu-system-x86_64` and `genisoimage` or `mkisofs`).
   boot: bool = false
   /// Maximum seconds to poll cloud builder VM / image creation before timing out.
   wait_secs: u32 = 300 min 1

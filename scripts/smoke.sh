@@ -16,6 +16,7 @@ REG_IMG_V1=""
 REG_IMG_V2=""
 
 OCI_CLI="$(command -v podman || command -v docker || true)"
+fail() { echo "SMOKE FAILURE: $*" >&2; exit 1; }
 run_dcf() {
   if command -v dcf >/dev/null 2>&1; then
     dcf "$@"
@@ -56,6 +57,44 @@ CMD ["/bin/sh", "-c", "cat /app/msg.txt"]
 EOF
 (cd "$TMP" && "$DRAW" import Dockerfile -o imported.dcf --name imported-smoke && "$DRAW" validate imported.dcf)
 run_dcf check "$TMP/imported.dcf"
+
+echo "==> 2b. Local QEMU target: no qemu-img or base image is a failed build, never a stand-in disk"
+# The qemu tools are stubs on a PATH of their own (the stubs use shell builtins only).
+mkdir -p "$TMP/qemu/nobin" "$TMP/qemu/bin"
+cat <<'EOF' > "$TMP/qemu/bin/qemu-img"
+#!/bin/sh
+for a in "$@"; do last="$a"; done
+printf 'QFI\373stub-overlay' > "$last"
+EOF
+chmod +x "$TMP/qemu/bin/qemu-img"
+printf 'QFI\373base' > "$TMP/qemu/base.qcow2"
+qemu_recipe() {
+  cat <<EOF > "$TMP/qemu/$1.dcf"
+name = smoke-$1
+target = qemu
+output_dcf = "$TMP/qemu/generated/$1.dcf"
+vm {
+  base_image = "$2"
+  output_path = "$TMP/qemu/out/$1.qcow2"
+}
+provisioners = ["echo baked"]
+EOF
+}
+qemu_recipe noimg "$TMP/qemu/base.qcow2"
+if OUT=$(cd "$TMP/qemu" && PATH="$TMP/qemu/nobin" "$DRAW" build noimg.dcf 2>&1); then fail "qemu build without qemu-img succeeded: $OUT"; fi
+echo "$OUT" | grep "requires \`qemu-img\`" >/dev/null || fail "unexpected qemu error: $OUT"
+[ ! -e "$TMP/qemu/out/noimg.qcow2" ] || fail "a file was written to the qcow2 path without qemu-img"
+[ ! -e "$TMP/qemu/generated/noimg.dcf" ] || fail "an output DCF was written for a failed qemu build"
+qemu_recipe nobase "$TMP/qemu/missing.qcow2"
+if OUT=$(cd "$TMP/qemu" && PATH="$TMP/qemu/bin" "$DRAW" build nobase.dcf 2>&1); then fail "qemu build without its base image succeeded: $OUT"; fi
+echo "$OUT" | grep "base image '$TMP/qemu/missing.qcow2' does not exist" >/dev/null || fail "unexpected qemu error: $OUT"
+[ ! -e "$TMP/qemu/out/nobase.qcow2" ] || fail "a file was written to the qcow2 path without a base image"
+(cd "$TMP/qemu" && PATH="$TMP/qemu/nobin" "$DRAW" build noimg.dcf --dry-run | grep "^dry-run:" >/dev/null)
+[ ! -e "$TMP/qemu/out/noimg.qcow2" ] || fail "--dry-run wrote to the qcow2 path"
+qemu_recipe ok "$TMP/qemu/base.qcow2"
+(cd "$TMP/qemu" && PATH="$TMP/qemu/bin" "$DRAW" build ok.dcf | grep "^built: " >/dev/null)
+[ "$(cat "$TMP/qemu/out/ok.qcow2")" = "$(printf 'QFI\373stub-overlay')" ] || fail "the qcow2 is not the disk qemu-img made"
+grep -q "ARTIFACT_ID = \"$TMP/qemu/out/ok.qcow2\"" "$TMP/qemu/generated/ok.dcf"
 
 # Everything below builds real images. macOS CI runners have no podman or docker, so skip
 # there; set DRAW_SMOKE_REQUIRE_OCI=1 to make a missing builder a failure instead.
@@ -136,7 +175,14 @@ class H(BaseHTTPRequestHandler):
         body = self.rfile.read(n).decode("utf-8", "replace")
         auth = self.headers.get("Authorization", "")
         log.write(f"POST {self.path} auth={auth[:16]} body={body[:80]}\n")
-        if "Action=RunInstances" in body:
+        if self.path.startswith("/noami") and "Action=CreateImage" in body:
+            # An EC2 that answers without an image id.
+            self.send_response(200); self.end_headers()
+            self.wfile.write(b"<CreateImageResponse/>")
+        elif "/projects/broken-proj/" in self.path and self.path.endswith("/instances"):
+            self.send_response(403); self.end_headers()
+            self.wfile.write(b'{"error":{"message":"builder VM quota exceeded"}}')
+        elif "Action=RunInstances" in body:
             self.send_response(200); self.end_headers()
             self.wfile.write(b"<RunInstancesResponse><instancesSet><item><instanceId>i-draw001</instanceId></item></instancesSet></RunInstancesResponse>")
         elif "Action=DescribeInstances" in body:
@@ -211,6 +257,19 @@ EOF
 grep -q 'ARTIFACT_ID = "projects/demo-proj/global/images/desk-worker-' "$TMP/generated/gcp.dcf"
 grep -q "DELETE /compute/v1/projects/demo-proj/zones/us-central1-a/instances/" "$TMP/mock.log"
 
+# A cloud that returns no image id, or no builder VM, fails the build; draw never invents an id or
+# images the unprovisioned base instead.
+sed -e 's/smoke-ami/smoke-noami/' -e 's#generated/ami.dcf#generated/noami.dcf#' -e 's#19811"#19811/noami/"#' "$TMP/aws_ami.dcf" > "$TMP/noami.dcf"
+if OUT=$(cd "$TMP" && AWS_ACCESS_KEY_ID=AKIATEST AWS_SECRET_ACCESS_KEY=SECRETTEST "$DRAW" build noami.dcf 2>&1); then fail "AMI build without an image id succeeded: $OUT"; fi
+echo "$OUT" | grep "CreateImage returned no imageId" >/dev/null || fail "unexpected AMI error: $OUT"
+[ ! -e "$TMP/generated/noami.dcf" ] || fail "an output DCF was written for an AMI that does not exist"
+grep "POST /noami/ .*Action=TerminateInstances" "$TMP/mock.log" >/dev/null || fail "the builder instance was not terminated"
+sed -e 's/smoke-gcp/smoke-gcp-broken/' -e 's#generated/gcp.dcf#generated/gcp-broken.dcf#' -e 's/demo-proj/broken-proj/' "$TMP/gcp_img.dcf" > "$TMP/gcp_broken.dcf"
+if OUT=$(cd "$TMP" && GCP_ACCESS_TOKEN=ya29.test "$DRAW" build gcp_broken.dcf 2>&1); then fail "GCP build without a builder VM succeeded: $OUT"; fi
+echo "$OUT" | grep "GCP create builder VM HTTP 403" >/dev/null || fail "unexpected GCP error: $OUT"
+[ ! -e "$TMP/generated/gcp-broken.dcf" ] || fail "an output DCF was written for an unbaked GCP image"
+if grep "POST /compute/v1/projects/broken-proj/global/images" "$TMP/mock.log" >/dev/null; then fail "imaged the unprovisioned base image"; fi
+
 echo "==> 5. SPDX 2.3 SBOM + Pure-Dyn Ed25519 sign/verify + parallel draw bake"
 grep -q '"spdxVersion":"SPDX-2.3"' "$TMP/app/.draw/smoke-oci.sbom.json"
 (cd "$TMP/app" && "$DRAW" sign image.dcf --key "$TMP/ci.key")
@@ -252,7 +311,6 @@ for t in a b; do
 done
 
 echo "==> 6. Supply-chain hardening: trust root, signed SBOM, cache key, context hash, sbom gate"
-fail() { echo "SMOKE FAILURE: $*" >&2; exit 1; }
 # verify never trusts the key embedded in the signature: no --pub, no verify.
 if OUT=$(cd "$TMP/app" && "$DRAW" verify .draw/smoke-oci.sig.json 2>&1); then fail "verify without --pub passed"; fi
 echo "$OUT" | grep "no trusted public key" >/dev/null

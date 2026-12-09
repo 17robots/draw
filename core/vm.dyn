@@ -194,6 +194,212 @@ fn trim_trailing_slash(s: str) str {
   return out
 }
 
+// What draw v0.11.2 and earlier wrote to the qcow2 path when `qemu-img` or the base image was missing.
+const LegacyQemuManifestHeader: str = "# draw qemu artifact manifest\n"
+
+// The path of a qemu target tool: looked up in `opts.vm_tool_path` when set, else on `$PATH`; "" when absent.
+fn find_vm_tool(arena: *mem.Arena, opts: *const BuildOptions, name: str) str {
+  empty_e: []u8
+  if opts.vm_tool_path.len > 0 {
+    return process.find_executable_in(arena, name, opts.vm_tool_path) catch empty_e
+  }
+  return process.find_executable(arena, name) catch empty_e
+}
+
+// Why `path` cannot be the backing image of a qemu disk, or "" when it is a readable, non-empty regular file.
+fn qemu_base_image_problem(arena: *mem.Arena, path: str) str {
+  if path.len == 0 { return "target = qemu requires vm.base_image (the local base qcow2 the disk is layered on)" }
+  info := fs.metadata(path) catch {
+    return strings.format(arena, "base image '{}' does not exist", path)
+  }
+  if !fs.is_file(info) {
+    return strings.format(arena, "base image '{}' is not a regular file", path)
+  }
+  f := fs.open(path) catch {
+    return strings.format(arena, "base image '{}' cannot be read", path)
+  }
+  defer fs.close(&f)
+  probe: [1]u8 = [0]
+  read_failed: usize = 2
+  got := fs.read(&f, probe[..]) catch read_failed
+  if got == read_failed { return strings.format(arena, "base image '{}' cannot be read", path) }
+  if got == 0 { return strings.format(arena, "base image '{}' is empty", path) }
+  return ""
+}
+
+// `path` made absolute against the working directory, so a qcow2 overlay's backing-file reference
+// does not depend on the overlay's own directory (qemu resolves a relative one from there).
+fn absolute_path(arena: *mem.Arena, path: str) str {
+  if path.len > 0 && path[0] == '/' { return path }
+  empty_e: []u8
+  cwd := process.current_directory(arena) catch empty_e
+  if cwd.len == 0 { return path }
+  rel := path
+  for bytes.starts_with(rel, "./") {
+    rel = rel[2..]
+  }
+  return strings.format(arena, "{}/{}", trim_trailing_slash(cwd), rel)
+}
+
+// Removes a text manifest an older draw left at the qcow2 path in place of a disk, so it is never
+// mistaken for (or uploaded as) an image. Real disks are left alone.
+fn remove_legacy_qemu_manifest(path: str) {
+  f := fs.open(path) catch { return }
+  head: [64]u8
+  got := fs.read(&f, head[..]) catch 0
+  fs.close(&f)
+  if got >= LegacyQemuManifestHeader.len && bytes.equal(head[..LegacyQemuManifestHeader.len], LegacyQemuManifestHeader) {
+    _ = fs.remove(path) catch {}
+  }
+}
+
+fn qemu_failure(arena: *mem.Arena, out_disk: str, why: str) BuildResult {
+  return BuildResult{ ok: false, target: "qemu", error: strings.format(arena, "{}; no disk was written to '{}'", why, out_disk) }
+}
+
+// Builds a `target = qemu` disk: a qcow2 overlay on `vm.base_image`, the NoCloud cloud-init seed
+// (`.draw/<name>-seed/` and, with `genisoimage`/`mkisofs`, `.draw/<name>-seed.iso`), and with
+// `vm.boot = true` a headless QEMU boot that runs the provisioners into the disk.
+//
+// Every tool and the base image are checked before anything is written. The disk is built at
+// `<output>.partial` and renamed into place only once every step has succeeded, so a failed build
+// leaves no file at the output path.
+fn build_qemu_image(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const BuildOptions, script: str, ctx_hash: str, tag_name: str) BuildResult {
+  out_disk := recipe.vm.output_path
+  if out_disk.len == 0 { out_disk = strings.format(arena, ".draw/{}-{}.qcow2", recipe.name, recipe.recipe_hash) }
+  remove_legacy_qemu_manifest(out_disk)
+
+  qimg := find_vm_tool(arena, opts, "qemu-img")
+  if qimg.len == 0 {
+    return qemu_failure(arena, out_disk, "target = qemu requires `qemu-img` in PATH to create the qcow2 disk (install qemu-utils / qemu-img)")
+  }
+  base_problem := qemu_base_image_problem(arena, recipe.vm.base_image)
+  if base_problem.len > 0 { return qemu_failure(arena, out_disk, base_problem) }
+  iso_tool := find_vm_tool(arena, opts, "genisoimage")
+  if iso_tool.len == 0 { iso_tool = find_vm_tool(arena, opts, "mkisofs") }
+  qsys: str = ""
+  if recipe.vm.boot {
+    qsys = find_vm_tool(arena, opts, "qemu-system-x86_64")
+    if qsys.len == 0 {
+      return qemu_failure(arena, out_disk, "vm.boot = true requires `qemu-system-x86_64` in PATH")
+    }
+    if iso_tool.len == 0 {
+      return qemu_failure(arena, out_disk, "vm.boot = true requires `genisoimage` or `mkisofs` in PATH to build the cloud-init seed ISO")
+    }
+  }
+
+  // NoCloud seed: provisioning script, user-data and meta-data.
+  seed_dir := strings.format(arena, ".draw/{}-seed", recipe.name)
+  script_path := strings.format(arena, ".draw/{}-provision.sh", recipe.name)
+  ud_path := strings.format(arena, "{}/user-data", seed_dir)
+  md_path := strings.format(arena, "{}/meta-data", seed_dir)
+  user_data := render_cloud_init_user_data(arena, recipe, script)
+  meta_data := strings.format(arena, "instance-id: draw-{}-{}\nlocal-hostname: {}\n", recipe.name, recipe.recipe_hash[..8], recipe.name)
+  seed_ok := true
+  fs.make_directory_all(seed_dir) catch { seed_ok = false }
+  fs.write_all(script_path, script) catch { seed_ok = false }
+  fs.write_all(ud_path, user_data) catch { seed_ok = false }
+  fs.write_all(md_path, meta_data) catch { seed_ok = false }
+  if !seed_ok {
+    return qemu_failure(arena, out_disk, strings.format(arena, "cannot write the cloud-init seed to '{}'", seed_dir))
+  }
+
+  // NoCloud ISO (`cidata`), when an ISO tool is available; `vm.boot` needs it.
+  seed_iso := strings.format(arena, ".draw/{}-seed.iso", recipe.name)
+  if iso_tool.len > 0 {
+    iargs: [9][]const u8 = [iso_tool, "-output", seed_iso, "-volid", "cidata", "-joliet", "-rock", ud_path, md_path]
+    empty_icap := process.Captured{}
+    icap := process.capture(
+      arena,
+      iso_tool,
+      iargs[..],
+      process.Options{ environment: inherit_env(arena), group: true },
+      process.CaptureOptions{ timeout: 30 * time.Second, output_limit: 4096, error_limit: 4096 },
+    ) catch empty_icap
+    seed_built := icap.exit.finished && icap.exit.code == 0
+    if !seed_built && recipe.vm.boot {
+      return qemu_failure(arena, out_disk, strings.format(arena, "building the cloud-init seed ISO with '{}' failed: {}", iso_tool, trim_ascii(icap.errors)))
+    }
+  }
+
+  // The overlay is built beside the output and only renamed into place once every step succeeded.
+  out_parent := dir_of(out_disk)
+  if !bytes.equal(out_parent, ".") {
+    fs.make_directory_all(out_parent) catch {
+      return qemu_failure(arena, out_disk, strings.format(arena, "cannot create the output directory '{}'", out_parent))
+    }
+  }
+  partial := strings.format(arena, "{}.partial", out_disk)
+  _ = fs.remove(partial) catch {}
+  qargs: [9][]const u8 = [qimg, "create", "-f", "qcow2", "-F", "qcow2", "-b", absolute_path(arena, recipe.vm.base_image), partial]
+  cap := process.capture(
+    arena,
+    qimg,
+    qargs[..],
+    process.Options{ environment: inherit_env(arena), group: true },
+    process.CaptureOptions{ timeout: 60 * time.Second, output_limit: 8192, error_limit: 8192 },
+  ) catch {
+    _ = fs.remove(partial) catch {}
+    return qemu_failure(arena, out_disk, "failed to run qemu-img create")
+  }
+  if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
+    _ = fs.remove(partial) catch {}
+    return qemu_failure(arena, out_disk, strings.format(arena, "qemu-img create failed: {}", trim_ascii(cap.errors)))
+  }
+  if !fs.exists(partial) {
+    return qemu_failure(arena, out_disk, strings.format(arena, "qemu-img create reported success but wrote no disk at '{}'", partial))
+  }
+
+  // Optional live headless QEMU boot that runs the cloud-init provisioners into the disk.
+  if recipe.vm.boot {
+    boot_args := array.make_in<[]const u8>(arena)
+    array.push(&boot_args, qsys)
+    array.push(&boot_args, "-m")
+    array.push(&boot_args, "1024")
+    array.push(&boot_args, "-nographic")
+    array.push(&boot_args, "-no-reboot")
+    array.push(&boot_args, "-drive")
+    array.push(&boot_args, strings.format(arena, "file={},format=qcow2", partial))
+    array.push(&boot_args, "-cdrom")
+    array.push(&boot_args, seed_iso)
+    wait_s := recipe.vm.wait_secs
+    if wait_s == 0 { wait_s = 300 }
+    bcap := process.capture(
+      arena,
+      qsys,
+      boot_args.items,
+      process.Options{ environment: inherit_env(arena), group: true },
+      process.CaptureOptions{ timeout: wait_s * time.Second, output_limit: 256 * 1024, error_limit: 64 * 1024 },
+    ) catch {
+      _ = fs.remove(partial) catch {}
+      return qemu_failure(arena, out_disk, "failed to boot qemu-system-x86_64 for VM baking")
+    }
+    if bcap.timed_out || !bcap.exit.finished || bcap.exit.code != 0 {
+      _ = fs.remove(partial) catch {}
+      return qemu_failure(arena, out_disk, strings.format(arena, "QEMU headless VM baking failed: {}", trim_ascii(bcap.errors)))
+    }
+  }
+
+  fs.rename(partial, out_disk) catch {
+    _ = fs.remove(partial) catch {}
+    return qemu_failure(arena, out_disk, strings.format(arena, "cannot move the finished disk into place at '{}'", out_disk))
+  }
+  res := BuildResult{
+    ok: true,
+    target: "qemu",
+    primary_tag: tag_name,
+    artifact_id: out_disk,
+    recipe_hash: recipe.recipe_hash,
+    context_hash: ctx_hash,
+  }
+  final := finalize_build(arena, recipe, opts, res)
+  // The build failed after the disk was made (output DCF, signing): do not leave it looking built.
+  if !final.ok {
+    _ = fs.remove(out_disk) catch {}
+  }
+  return final
+}
+
 pub fn build_vm_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const BuildOptions) BuildResult {
   script := render_vm_provision_script(arena, recipe)
   ctx_hash := sha256_short_hex(arena, script)
@@ -212,108 +418,9 @@ pub fn build_vm_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *cons
     return finalize_build(arena, recipe, opts, res)
   }
 
-  // --- Target 1: QEMU local qcow2 + NoCloud cloud-init seed ISO + optional headless QEMU boot ---
+  // --- Target 1: QEMU local qcow2 overlay + NoCloud cloud-init seed ISO + optional headless QEMU boot ---
   if bytes.equal(recipe.target, "qemu") {
-    out_disk := recipe.vm.output_path
-    if out_disk.len == 0 { out_disk = strings.format(arena, ".draw/{}-{}.qcow2", recipe.name, recipe.recipe_hash) }
-    seed_dir := strings.format(arena, ".draw/{}-seed", recipe.name)
-    _ = fs.make_directory_all(seed_dir) catch {}
-    script_path := strings.format(arena, ".draw/{}-provision.sh", recipe.name)
-    _ = fs.write_all(script_path, script) catch {}
-
-    user_data := render_cloud_init_user_data(arena, recipe, script)
-    meta_data := strings.format(arena, "instance-id: draw-{}-{}\nlocal-hostname: {}\n", recipe.name, recipe.recipe_hash[..8], recipe.name)
-    ud_path := strings.format(arena, "{}/user-data", seed_dir)
-    md_path := strings.format(arena, "{}/meta-data", seed_dir)
-    _ = fs.write_all(ud_path, user_data) catch {}
-    _ = fs.write_all(md_path, meta_data) catch {}
-
-    // Build NoCloud ISO (`cidata`) if an ISO tool is available
-    seed_iso := strings.format(arena, ".draw/{}-seed.iso", recipe.name)
-    empty_e: []u8
-    iso_tool := process.find_executable(arena, "genisoimage") catch empty_e
-    if iso_tool.len == 0 { iso_tool = process.find_executable(arena, "mkisofs") catch empty_e }
-    has_seed_iso := false
-    if iso_tool.len > 0 {
-      iargs: [9][]const u8 = [iso_tool, "-output", seed_iso, "-volid", "cidata", "-joliet", "-rock", ud_path, md_path]
-      empty_icap := process.Captured{}
-      icap := process.capture(
-        arena,
-        iso_tool,
-        iargs[..],
-        process.Options{ environment: inherit_env(arena), group: true },
-        process.CaptureOptions{ timeout: 30 * time.Second, output_limit: 4096, error_limit: 4096 },
-      ) catch empty_icap
-      if icap.exit.finished && icap.exit.code == 0 { has_seed_iso = true }
-    }
-
-    qimg := process.find_executable(arena, "qemu-img") catch empty_e
-    created_real_qcow2 := false
-    if qimg.len > 0 && fs.exists(recipe.vm.base_image) {
-      qargs: [7][]const u8 = [qimg, "create", "-f", "qcow2", "-F", "qcow2", "-b"]
-      args := array.make_in<[]const u8>(arena)
-      for a in qargs { array.push(&args, a) }
-      array.push(&args, recipe.vm.base_image)
-      array.push(&args, out_disk)
-      cap := process.capture(
-        arena,
-        qimg,
-        args.items,
-        process.Options{ environment: inherit_env(arena), group: true },
-        process.CaptureOptions{ timeout: 60 * time.Second, output_limit: 8192, error_limit: 8192 },
-      ) catch {
-        return BuildResult{ ok: false, error: "failed to run qemu-img create" }
-      }
-      if !cap.exit.finished || cap.exit.code != 0 {
-        return BuildResult{ ok: false, error: strings.format(arena, "qemu-img failed: {}", trim_ascii(cap.errors)) }
-      }
-      created_real_qcow2 = true
-    } else {
-      // Emit cloud-init seed bundle manifest when base qcow2 or qemu-img isn't present locally
-      _ = fs.write_all(out_disk, strings.format(arena, "# draw qemu artifact manifest\nbase={}\nprovision={}\nuser_data={}\n", recipe.vm.base_image, script_path, ud_path)) catch {}
-    }
-
-    // Optional live headless QEMU boot to execute cloud-init provisioners into the qcow2 disk!
-    if recipe.vm.boot && created_real_qcow2 && has_seed_iso {
-      qsys := process.find_executable(arena, "qemu-system-x86_64") catch empty_e
-      if qsys.len == 0 {
-        return BuildResult{ ok: false, error: "vm.boot = true requires `qemu-system-x86_64` in PATH" }
-      }
-      boot_args := array.make_in<[]const u8>(arena)
-      array.push(&boot_args, qsys)
-      array.push(&boot_args, "-m")
-      array.push(&boot_args, "1024")
-      array.push(&boot_args, "-nographic")
-      array.push(&boot_args, "-no-reboot")
-      array.push(&boot_args, "-drive")
-      array.push(&boot_args, strings.format(arena, "file={},format=qcow2", out_disk))
-      array.push(&boot_args, "-cdrom")
-      array.push(&boot_args, seed_iso)
-      wait_s := recipe.vm.wait_secs
-      if wait_s == 0 { wait_s = 300 }
-      bcap := process.capture(
-        arena,
-        qsys,
-        boot_args.items,
-        process.Options{ environment: inherit_env(arena), group: true },
-        process.CaptureOptions{ timeout: wait_s * time.Second, output_limit: 256 * 1024, error_limit: 64 * 1024 },
-      ) catch {
-        return BuildResult{ ok: false, error: "failed to boot qemu-system-x86_64 for VM baking" }
-      }
-      if bcap.timed_out || !bcap.exit.finished || bcap.exit.code != 0 {
-        return BuildResult{ ok: false, error: strings.format(arena, "QEMU headless VM baking failed: {}", trim_ascii(bcap.errors)) }
-      }
-    }
-
-    res := BuildResult{
-      ok: true,
-      target: "qemu",
-      primary_tag: tag_name,
-      artifact_id: out_disk,
-      recipe_hash: recipe.recipe_hash,
-      context_hash: ctx_hash,
-    }
-    return finalize_build(arena, recipe, opts, res)
+    return build_qemu_image(arena, recipe, opts, script, ctx_hash, tag_name)
   }
 
   // --- Target 2: AWS AMI baker (pure-Dyn AWS SigV4 over HTTPS with readiness polling & guaranteed cleanup) ---
@@ -341,7 +448,10 @@ pub fn build_vm_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *cons
       return BuildResult{ ok: false, error: strings.format(arena, "EC2 RunInstances HTTP {}: {}", r1.status, trim_ascii(r1.body)) }
     }
     inst_id := extract_xml_tag(r1.body, "<instanceId>", "</instanceId>")
-    if inst_id.len == 0 { inst_id = strings.format(arena, "i-draw-{}", recipe.recipe_hash[..8]) }
+    if inst_id.len == 0 {
+      // Without an instance id there is no builder to image (or to terminate): never invent one.
+      return BuildResult{ ok: false, target: "aws_ami", error: strings.format(arena, "EC2 RunInstances returned no instanceId (check the account for a stray builder instance): {}", trim_ascii(r1.body)) }
+    }
 
     // Poll DescribeInstances until instance enters running/stopped state (skip wait if mock doesn't return pending)
     wait_s := recipe.vm.wait_secs
@@ -366,7 +476,12 @@ pub fn build_vm_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *cons
       return BuildResult{ ok: false, error: strings.format(arena, "EC2 CreateImage HTTP {}: {}", r2.status, trim_ascii(r2.body)) }
     }
     ami_id := extract_xml_tag(r2.body, "<imageId>", "</imageId>")
-    if ami_id.len == 0 { ami_id = strings.format(arena, "ami-{}", recipe.recipe_hash[..12]) }
+    if ami_id.len == 0 {
+      // Never report an AMI id that EC2 did not return.
+      term_noid := strings.format(arena, "Action=TerminateInstances&Version=2016-11-15&InstanceId.1={}", url_encode_form(arena, inst_id))
+      _ = aws_sigv4_post(arena, ep, recipe.vm.region, "ec2", term_noid, ak, sk)
+      return BuildResult{ ok: false, target: "aws_ami", error: strings.format(arena, "EC2 CreateImage returned no imageId: {}", trim_ascii(r2.body)) }
+    }
 
     // Poll DescribeImages until AMI is available (immediate if mock doesn't return pending)
     ami_deadline := time.deadline_after(wait_s * time.Second)
@@ -428,49 +543,37 @@ pub fn build_vm_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *cons
       json.write_string(arena, recipe.vm.base_image),
       json.write_string(arena, script),
     )
-    vm_created := false
+    // Without a builder VM there is nothing provisioned to image: copying the base image instead would
+    // publish an unbaked image as if it were the recipe's.
     r_vm := curl_request(arena, "POST", vm_url, gcp_hdrs[..], vm_body)
-    if r_vm.ok {
-      vm_created = true
-      inst_url := strings.format(arena, "{}/{}", vm_url, vm_name)
-      wait_s := recipe.vm.wait_secs
-      if wait_s == 0 { wait_s = 300 }
-      g_dead := time.deadline_after(wait_s * time.Second)
-      for !time.deadline_expired(&g_dead) {
-        gr := curl_request(arena, "GET", inst_url, gcp_hdrs[..], "")
-        if !gr.ok { break }
-        if bytes.contains(gr.body, "\"TERMINATED\"") || bytes.contains(gr.body, "\"RUNNING\"") { break }
-        time.sleep(2 * time.Second)
-      }
-      // Stop builder VM before snapshotting its boot disk
-      _ = curl_request(arena, "POST", strings.format(arena, "{}/stop", inst_url), gcp_hdrs[..], "")
+    if !r_vm.ok {
+      return BuildResult{ ok: false, target: "gcp_image", error: strings.format(arena, "GCP create builder VM HTTP {}: {}", r_vm.status, trim_ascii(r_vm.body)) }
     }
+    inst_url := strings.format(arena, "{}/{}", vm_url, vm_name)
+    wait_s := recipe.vm.wait_secs
+    if wait_s == 0 { wait_s = 300 }
+    g_dead := time.deadline_after(wait_s * time.Second)
+    for !time.deadline_expired(&g_dead) {
+      gr := curl_request(arena, "GET", inst_url, gcp_hdrs[..], "")
+      if !gr.ok { break }
+      if bytes.contains(gr.body, "\"TERMINATED\"") || bytes.contains(gr.body, "\"RUNNING\"") { break }
+      time.sleep(2 * time.Second)
+    }
+    // Stop builder VM before snapshotting its boot disk
+    _ = curl_request(arena, "POST", strings.format(arena, "{}/stop", inst_url), gcp_hdrs[..], "")
 
-    // 2. Create GCE image from builder boot disk (or direct sourceImage fallback for minimal mock servers)
+    // 2. Create GCE image from the builder's boot disk
     img_url := strings.format(arena, "{}/compute/v1/projects/{}/global/images", ep_base, recipe.vm.project)
-    img_body: str = ""
-    if vm_created {
-      src_disk := strings.format(arena, "projects/{}/zones/{}/disks/{}", recipe.vm.project, zone, vm_name)
-      img_body = strings.format(
-        arena,
-        "{{\"name\":{},\"sourceDisk\":{},\"description\":\"Baked by draw ({})\"}}",
-        json.write_string(arena, img_name),
-        json.write_string(arena, src_disk),
-        recipe.recipe_hash,
-      )
-    } else {
-      img_body = strings.format(
-        arena,
-        "{{\"name\":{},\"sourceImage\":{},\"description\":\"Baked by draw ({})\"}}",
-        json.write_string(arena, img_name),
-        json.write_string(arena, recipe.vm.base_image),
-        recipe.recipe_hash,
-      )
-    }
+    src_disk := strings.format(arena, "projects/{}/zones/{}/disks/{}", recipe.vm.project, zone, vm_name)
+    img_body := strings.format(
+      arena,
+      "{{\"name\":{},\"sourceDisk\":{},\"description\":\"Baked by draw ({})\"}}",
+      json.write_string(arena, img_name),
+      json.write_string(arena, src_disk),
+      recipe.recipe_hash,
+    )
     resp := curl_request(arena, "POST", img_url, gcp_hdrs[..], img_body)
-    if vm_created {
-      _ = curl_request(arena, "DELETE", strings.format(arena, "{}/{}", vm_url, vm_name), gcp_hdrs[..], "")
-    }
+    _ = curl_request(arena, "DELETE", inst_url, gcp_hdrs[..], "")
     if !resp.ok {
       return BuildResult{ ok: false, error: strings.format(arena, "GCP create image HTTP {}: {}", resp.status, trim_ascii(resp.body)) }
     }

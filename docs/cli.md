@@ -8,7 +8,7 @@
 | `draw import <Dockerfile> [-o image.dcf] [--name NAME]` | Convert a multi-stage Dockerfile into a typed DCF recipe. |
 | `draw validate <image.dcf>` | Validate DCF schemas, stage graph references, and compute recipe hash. |
 | `draw render <image.dcf>` | Print the compiled Containerfile (for `oci`) or cloud-init provisioning script (for VM targets). |
-| `draw build <image.dcf> [flags]` | Build an OCI (single or multi-arch) or golden VM image, emit `output_dcf`, write SPDX 2.3 SBOM, and optionally sign. |
+| `draw build <image.dcf> [flags]` | Build an OCI (single or multi-arch) or golden VM image, emit `output_dcf`, write SPDX 2.3 SBOM, and optionally sign. A build that cannot produce the image (e.g. `target = qemu` without `qemu-img` or its base image) exits non-zero and writes no image file or `output_dcf`. |
 | `draw bake [bake.dcf] [--target NAME] [flags]` | Build multiple recipes in dependency-ordered parallel waves. |
 | `draw sign <image.dcf> [--key PATH] [--push]` | Sign the built image's content digest & its SPDX 2.3 SBOM using pure-Dyn RFC 8032 Ed25519. Fails when the image has no resolvable digest (build it first; with `--push`, push it first). |
 | `draw verify <sig.json\|slsa.intoto.json\|registry/repo:tag> --pub KEY_OR_B64 [--provenance] [--skip-sbom] [--no-tls-verify]` | Verify an Ed25519 attestation or DSSE SLSA v1.0 provenance against a trusted key (`--pub`, or `$DRAW_PUB_KEY`; the key embedded in the file is never trusted) and the signed SBOM digest (a missing SBOM fails unless `--skip-sbom`). A registry reference must resolve to the signed image digest. |
@@ -27,5 +27,5 @@
 - `--push` — Push the built OCI image or multi-arch manifest list to its registry and capture its immutable `IMAGE_DIGEST`.
 - `--no-cache` — Bypass content-addressed and builder layer caches.
 - `--emit-dcf PATH` — Override the recipe's `output_dcf` destination.
-- `--dry-run` — Validate and compute hashes without executing the build backend. A dry run has no image digest, so it is never signed.
+- `--dry-run` — Validate and compute hashes without executing the build backend. Nothing is built: no `qemu-img`, no `.qcow2` and no cloud builder VM. It still writes `output_dcf` (with `ARTIFACT_ID = "dry-run-..."`) and the SBOM. A dry run has no image digest, so it is never signed.
 - `--allow-unenforced-policy` — Build even when the recipe's `verify` checks or `sbom` policy cannot be enforced (a platform image this host cannot run, `ssh://` builders, docker buildx multi-arch, an incomplete package scan); prints a `warning:` instead of failing.

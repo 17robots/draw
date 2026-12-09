@@ -10,6 +10,32 @@ Draw bakes reproducible golden VM images for AWS (`aws_ami`), Google Cloud (`gcp
 | `gcp_image` | GCP Compute Engine REST builder (provisions builder VM and snapshots golden image). |
 | `qemu` | Local `qemu-img` / `qemu-system` qcow2 disk baker. |
 
+## Local QEMU Disks (`target = qemu`)
+
+```dcf
+//@schema $draw/recipe
+name = local-vm
+target = qemu
+output_dcf = "./generated/vm.dcf"
+
+vm {
+  base_image = "./base-ubuntu.qcow2"     // an existing local qcow2
+  output_path = "./images/local-vm.qcow2" // default: .draw/<name>-<recipe hash>.qcow2
+  boot = true                             // optional: run the provisioners in a headless QEMU boot
+}
+```
+
+`draw build` makes a qcow2 overlay backed by `base_image` with `qemu-img create`, writes the NoCloud cloud-init seed (`.draw/<name>-seed/user-data` and `meta-data`, plus `.draw/<name>-seed.iso` when `genisoimage` or `mkisofs` is installed), and with `boot = true` boots the disk headless with `qemu-system-x86_64` so cloud-init bakes the provisioners into it. Without `boot`, the disk is the unprovisioned overlay; boot it with the seed ISO to provision it.
+
+- `qemu-img` must be on `PATH`, and `base_image` must be an existing, readable, non-empty file. `boot = true` also needs `qemu-system-x86_64` and `genisoimage` or `mkisofs`. Anything missing fails the build up front with a non-zero exit, before anything is written.
+- The disk is built at `<output_path>.partial` and moved to `output_path` only after every step (including the boot) succeeds. A failed build — a missing tool or base image, a `qemu-img` or boot failure, or a failure afterwards such as writing `output_dcf` or signing — leaves no file at `output_path` and writes no `output_dcf`.
+- The overlay records the base image by its absolute path, so a relative `base_image` (resolved from the working directory) still works wherever the disk is moved.
+- `draw build --dry-run` runs none of the qemu tools and never writes the qcow2.
+
+In draw v0.11.2 and earlier, a build without `qemu-img` or the base image wrote a small text manifest to the `.qcow2` path and reported success. draw now removes such a file from the output path when it builds the recipe again.
+
+Cloud targets fail the same way rather than reporting an image that does not exist: an `aws_ami` build fails (and terminates its builder instance) when EC2 returns no instance or image id, and a `gcp_image` build fails when the builder VM cannot be created, instead of publishing a copy of the unprovisioned base image.
+
 ## Base Worker AMI Recipe
 
 Define shared provisioning steps once (`draw/base/worker_ami_base.dcf`):

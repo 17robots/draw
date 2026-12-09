@@ -33,6 +33,9 @@ pub struct BuildOptions {
   artifact_stem: str,
   /// Internal: where `docker buildx build --push` writes its `--metadata-file` (the pushed digest).
   buildx_metadata_file: str,
+  /// Internal: directories (PATH syntax) to look up the qemu target's tools in (`qemu-img`,
+  /// `qemu-system-x86_64`, `genisoimage`/`mkisofs`). "" means `$PATH`. Tests point it at stubs.
+  vm_tool_path: str,
 }
 
 /// The stem of this build's files in `.draw/`: `opts.artifact_stem`, else the recipe name.

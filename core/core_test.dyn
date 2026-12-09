@@ -324,18 +324,21 @@ fn test_vm_cloud_init_user_data_and_qemu_seed() {
   }
 
   src := "name = qemu-unit\ntarget = qemu\nvm { base_image = \"/nonexistent/base.qcow2\", output_path = \"/tmp/draw-qemu-unit.qcow2\" }\nprovisioners = [\"echo baked\"]\n"
+  _ = fs.remove("/tmp/draw-qemu-unit.qcow2") catch {}
   defer {
     _ = fs.remove("/tmp/draw-qemu-unit.qcow2") catch {}
   }
   loaded := parse_recipe_source(arena, src, "qemu.dcf")
   testing.expect(loaded.ok, loaded.error)
-  opts := BuildOptions{}
-  res := build_vm_recipe(arena, &loaded.recipe, &opts)
-  testing.expect(res.ok, res.error)
-  empty_b: []u8
-  ud := fs.read_all(arena, ".draw/qemu-unit-seed/user-data", 65536) catch empty_b
+  ud := render_cloud_init_user_data(arena, &loaded.recipe, render_vm_provision_script(arena, &loaded.recipe))
   testing.expect(has_substr(ud, "#cloud-config"), "NoCloud cloud-config header")
   testing.expect(has_substr(ud, "poweroff"), "cloud-init auto-poweroff after baking")
+
+  // A missing base image (or qemu-img) is a failed build, never a stand-in file at the disk path.
+  opts := BuildOptions{}
+  res := build_vm_recipe(arena, &loaded.recipe, &opts)
+  testing.expect(!res.ok, "a qemu build without its base image fails")
+  testing.expect(!fs.exists("/tmp/draw-qemu-unit.qcow2"), "no file at the disk path")
 }
 
 fn test_verify_checks_and_oci_ref_parsing() {
