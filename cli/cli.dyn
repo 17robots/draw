@@ -467,17 +467,27 @@ fn cmd_sign(arena: *mem.Arena, args: [][]const u8) i32 {
   push := has_flag(args, "--push")
   tls_v := r.tls_verify && !has_flag(args, "--no-tls-verify")
 
-  // Sign the image's content digest: the registry manifest digest when attaching to a registry
-  // (what `draw verify <image>` checks against), else the local image's.
+  // Sign the image's content digest. When attaching to a registry, that is the digest this machine
+  // pushed the local image as (never whatever the tag resolves to now), and the tag must still
+  // point at it. Otherwise it is the local image's digest.
   digest: str = ""
+  cli := core.detect_oci_builder(arena)
   if push {
-    digest = core.oci_resolve_manifest_digest(arena, tag, tls_v)
+    if core.local_image_id(arena, cli, tag).len == 0 {
+      console.eprintln("error: no local image '{}'; build and push it first (draw build {} --push) — draw signs the image it pushed, never whatever the registry tag points at", tag, path)
+      return 1
+    }
+    digest = core.local_pushed_digest(arena, cli, tag)
     if digest.len == 0 {
-      console.eprintln("error: cannot resolve the registry digest of '{}'; push the image first (draw build --push)", tag)
+      console.eprintln("error: the local image '{}' has no record of being pushed; push it with `draw build {} --push` first — draw signs the digest it pushed, never whatever the registry tag points at", tag, path)
+      return 1
+    }
+    merr := core.registry_tag_mismatch(arena, tag, digest, tls_v)
+    if merr.len > 0 {
+      console.eprintln("error: {}", merr)
       return 1
     }
   } else {
-    cli := core.detect_oci_builder(arena)
     digest = core.resolve_local_image_digest(arena, cli, tag)
     if digest.len == 0 {
       console.eprintln("error: cannot resolve the digest of image '{}'; build it first (draw build {}) — draw signs the image digest, never a tag or recipe hash", tag, path)
@@ -523,6 +533,14 @@ fn cmd_sign(arena: *mem.Arena, args: [][]const u8) i32 {
         return 1
       }
       console.println("pushed OCI DSSE SLSA v1.0 provenance -> {}.att", tag)
+    }
+    if fs.exists(res.sbom_path) {
+      serr := core.push_oci_signed_sbom(arena, tag, digest, res.sbom_path, tls_v)
+      if serr.len > 0 {
+        console.eprintln("error: failed to push the signed SBOM for '{}': {}", tag, serr)
+        return 1
+      }
+      console.println("pushed signed SPDX SBOM -> {}.spdx", tag)
     }
   }
   if fs.exists(prov_path) {

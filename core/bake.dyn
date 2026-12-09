@@ -223,6 +223,24 @@ struct BakeWorkerCtx {
   out: BuildResult,
 }
 
+/// The `.draw/` file stem of a bake target: `<recipe>.<target>`, so targets that build the same
+/// recipe in parallel never share a Containerfile, signature, SBOM or provenance file.
+pub fn bake_artifact_stem(arena: *mem.Arena, recipe_name: str, target_name: str) str {
+  b := strings.Builder{}
+  strings.append(arena, &b, recipe_name)
+  strings.append(arena, &b, ".")
+  for i in 0..target_name.len {
+    c := target_name[i]
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+    if ok {
+      strings.append(arena, &b, target_name[i..i + 1])
+    } else {
+      strings.append(arena, &b, "_")
+    }
+  }
+  return strings.bytes(&b)
+}
+
 fn bake_worker_entry(ctx: *BakeWorkerCtx) isize {
   arena := ctx.res_arena
   t := ctx.target
@@ -274,6 +292,7 @@ fn bake_worker_entry(ctx: *BakeWorkerCtx) isize {
     dry_run: ctx.base_opts.dry_run,
     emit_dcf_override: emit_ov,
     allow_unenforced_policy: ctx.base_opts.allow_unenforced_policy,
+    artifact_stem: bake_artifact_stem(arena, loaded.recipe.name, t.name),
   }
 
   if bytes.equal(loaded.recipe.target, "oci") {
@@ -331,12 +350,14 @@ pub fn run_bake(arena: *mem.Arena, bake: *const BakeSpec, selected: []const str,
         target: strings.clone(arena, r.target),
         primary_tag: strings.clone(arena, r.primary_tag),
         image_digest: strings.clone(arena, r.image_digest),
+        digest_pullable: r.digest_pullable,
         artifact_id: strings.clone(arena, r.artifact_id),
         recipe_hash: strings.clone(arena, r.recipe_hash),
         context_hash: strings.clone(arena, r.context_hash),
         emitted_dcf_path: strings.clone(arena, r.emitted_dcf_path),
         sbom_path: strings.clone(arena, r.sbom_path),
         signature_path: strings.clone(arena, r.signature_path),
+        provenance_path: strings.clone(arena, r.provenance_path),
         error: strings.clone(arena, r.error),
         warning: strings.clone(arena, r.warning),
       }

@@ -5,7 +5,9 @@ use "core/crypto/sha256"
 use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
+use "std/crypto/random"
 use "std/fs"
+use "std/time"
 
 const HexDigits: []const u8 = "0123456789abcdef"
 
@@ -23,6 +25,30 @@ pub fn sha256_hex(arena: *mem.Arena, data: []const u8) str {
   digest: [32]u8
   _ = sha256.sum(digest[..], data)
   return hex_encode(arena, digest[..])
+}
+
+/// `n` random bytes as hex, for names of temporary files that must not collide or be guessed.
+pub fn random_hex(arena: *mem.Arena, n: usize) str {
+  buf := mem.push_bytes(arena, n)
+  random.fill(buf) catch {
+    // No OS randomness: the clock still keeps concurrent builds apart.
+    t := time.monotonic_now()
+    return sha256_hex(arena, strings.format(arena, "{}-{}", t.seconds, t.nanoseconds))[..n * 2]
+  }
+  return hex_encode(arena, buf)
+}
+
+/// Creates a new, empty file readable only by its owner at `.draw/<stem>.<random><suffix>` and
+/// returns its path, or "" when it cannot be created.
+pub fn private_temp_file(arena: *mem.Arena, stem: str, suffix: str) str {
+  _ = fs.make_directory_all(".draw") catch {}
+  for _ in 0..4 {
+    path := strings.format(arena, ".draw/{}.{}{}", stem, random_hex(arena, 8), suffix)
+    f := fs.create_private(path) catch { continue }
+    fs.close(&f)
+    return path
+  }
+  return ""
 }
 
 pub fn sha256_short_hex(arena: *mem.Arena, data: []const u8) str {
@@ -107,7 +133,9 @@ fn compile_ignore_rules(arena: *mem.Arena, lines: []const str) []IgnoreRule {
   return rules.items
 }
 
-// Matches one path segment against one pattern segment: `*`, `?`, `[a-z]`, `[^x]`/`[!x]`, `\` escape.
+// Matches one path segment against one pattern segment: `*`, `?`, `[a-z]`, `[^x]`, `\` escape.
+// Bracket classes follow Go's filepath.Match, which the builders use: only `^` negates, so in
+// `[!x]` the `!` is a literal character of the class.
 fn glob_segment(pat: []const u8, text: []const u8) bool {
   if pat.len == 0 { return text.len == 0 }
   if pat[0] == '*' {
@@ -121,7 +149,7 @@ fn glob_segment(pat: []const u8, text: []const u8) bool {
   if pat[0] == '[' {
     i: usize = 1
     neg := false
-    if i < pat.len && (pat[i] == '^' || pat[i] == '!') {
+    if i < pat.len && pat[i] == '^' {
       neg = true
       i += 1
     }
@@ -260,18 +288,22 @@ pub fn context_relative_exclude(arena: *mem.Arena, context_dir: str, exclude_pat
 }
 
 /// The complete ignore list for a build context: draw's built-in excludes, the emitted output DCF,
-/// then the user's patterns. draw hashes the context with this list and hands the same list to the
-/// builder, so the context hash covers exactly the files the builder receives.
+/// then the user's patterns, then `.draw` once more so no `!` pattern can re-include draw's state
+/// directory (it holds the signing key). draw hashes the context with this list and hands the same
+/// list to the builder, so the context hash covers exactly the files the builder receives.
 pub fn context_ignore_lines(arena: *mem.Arena, context_dir: str, exclude_path: str, extra: []const str) []str {
   list := array.make<str>(arena)
   for b in builtin_context_excludes() { array.push(&list, b) }
   ex := context_relative_exclude(arena, context_dir, exclude_path)
   if ex.len > 0 { array.push(&list, escape_glob(arena, ex)) }
   for p in load_ignore_patterns(arena, context_dir, extra) { array.push(&list, p) }
+  array.push(&list, ".draw")
   return list.items
 }
 
-fn sha256_file_short_hex(arena: *mem.Arena, path: str) str {
+/// The full SHA-256 hex digest of the file at `path`, read in 64 KiB chunks (so a multi-GB disk
+/// image is fine); "" when it cannot be read.
+pub fn sha256_file_stream_hex(arena: *mem.Arena, path: str) str {
   f := fs.open(path) catch { return "" }
   defer fs.close(&f)
   st: sha256.State
@@ -285,16 +317,27 @@ fn sha256_file_short_hex(arena: *mem.Arena, path: str) str {
   digest: [32]u8
   _ = sha256.finish(&st, digest[..])
   _ = st
-  full := hex_encode(arena, digest[..])
+  return hex_encode(arena, digest[..])
+}
+
+fn sha256_file_short_hex(arena: *mem.Arena, path: str) str {
+  full := sha256_file_stream_hex(arena, path)
   if full.len > 16 { return full[..16] }
   return full
 }
 
+/// One entry of a build context the builder receives: its path relative to the context root
+/// (`rel`, "" for a note about an unreadable directory) and the line it adds to the context hash.
+pub struct ContextEntry {
+  rel: str,
+  line: str,
+}
+
 // Records every entry the builder receives: directories, regular files (content + executable
 // bit), and symbolic links (their target text, since the builder copies the link itself).
-fn walk_context(arena: *mem.Arena, dir_path: str, prefix: str, rules: []const IgnoreRule, has_negations: bool, b: *strings.Builder) {
+fn walk_context(arena: *mem.Arena, dir_path: str, prefix: str, rules: []const IgnoreRule, has_negations: bool, out: *array.Array<ContextEntry>) {
   entries := fs.list(arena, dir_path) catch {
-    strings.append(arena, b, strings.format(arena, "{}/ unreadable\n", prefix))
+    array.push(out, ContextEntry{ rel: "", line: strings.format(arena, "{}/ unreadable\n", prefix) })
     return
   }
   names := array.make<[]const u8>(arena)
@@ -309,30 +352,55 @@ fn walk_context(arena: *mem.Arena, dir_path: str, prefix: str, rules: []const Ig
     if prefix.len > 0 { rel = strings.format(arena, "{}/{}", prefix, name) }
     excluded := is_excluded(rules, split_segments(arena, rel))
     meta := fs.link_metadata(full) catch {
-      if !excluded { strings.append(arena, b, strings.format(arena, "{} unreadable\n", rel)) }
+      if !excluded { array.push(out, ContextEntry{ rel: rel, line: strings.format(arena, "{} unreadable\n", rel) }) }
       continue
     }
     if fs.is_directory(meta) {
       // An excluded directory can still hold files a later `!` pattern re-includes.
       if excluded && !has_negations { continue }
-      if !excluded { strings.append(arena, b, strings.format(arena, "{}/\n", rel)) }
-      walk_context(arena, full, rel, rules, has_negations, b)
+      if !excluded { array.push(out, ContextEntry{ rel: rel, line: strings.format(arena, "{}/\n", rel) }) }
+      walk_context(arena, full, rel, rules, has_negations, out)
     } else if excluded {
       continue
     } else if fs.is_symbolic_link(meta) {
       empty_t: []u8
       target := fs.read_link(arena, full) catch empty_t
-      strings.append(arena, b, strings.format(arena, "{} -> {}\n", rel, target))
+      array.push(out, ContextEntry{ rel: rel, line: strings.format(arena, "{} -> {}\n", rel, target) })
     } else if fs.is_file(meta) {
       h := sha256_file_short_hex(arena, full)
       if h.len == 0 { h = "unreadable" }
       x: str = "-"
       if (meta.mode & 0o111) != 0 { x = "x" }
-      strings.append(arena, b, strings.format(arena, "{}:{}:{}\n", rel, h, x))
+      array.push(out, ContextEntry{ rel: rel, line: strings.format(arena, "{}:{}:{}\n", rel, h, x) })
     } else {
-      strings.append(arena, b, strings.format(arena, "{} special {}\n", rel, meta.mode))
+      array.push(out, ContextEntry{ rel: rel, line: strings.format(arena, "{} special {}\n", rel, meta.mode) })
     }
   }
+}
+
+/// Every entry of `context_dir` the builder receives, in a fixed order: all entries except those
+/// matched by `context_ignore_lines` (which also excludes `exclude_path`). The context hash is
+/// computed from this list, and the ssh:// builder sends exactly these paths.
+pub fn context_entries(arena: *mem.Arena, context_dir: str, exclude_path: str, extra_ignores: []const str) []ContextEntry {
+  out := array.make<ContextEntry>(arena)
+  if context_dir.len == 0 || !fs.exists(context_dir) { return out.items }
+  rules := compile_ignore_rules(arena, context_ignore_lines(arena, context_dir, exclude_path, extra_ignores))
+  has_negations := false
+  for r in rules {
+    if r.negate { has_negations = true }
+  }
+  walk_context(arena, context_dir, "", rules, has_negations, &out)
+  return out.items
+}
+
+/// The paths (relative to the context root) of the entries `context_entries` lists: exactly what
+/// the context hash covers, for handing to `tar` so a remote build receives the same files.
+pub fn context_send_paths(arena: *mem.Arena, context_dir: str, exclude_path: str, extra_ignores: []const str) []str {
+  out := array.make<str>(arena)
+  for e in context_entries(arena, context_dir, exclude_path, extra_ignores) {
+    if e.rel.len > 0 { array.push(&out, e.rel) }
+  }
+  return out.items
 }
 
 /// Computes a deterministic 16-hex SHA-256 digest of everything in `context_dir` the builder receives:
@@ -341,13 +409,10 @@ pub fn hash_context_dir_with_ignores(arena: *mem.Arena, context_dir: str, exclud
   if context_dir.len == 0 || !fs.exists(context_dir) { return "0000000000000000" }
   scratch := mem.arena_alloc(0)
   defer mem.arena_release(scratch)
-  rules := compile_ignore_rules(scratch, context_ignore_lines(scratch, context_dir, exclude_path, extra_ignores))
-  has_negations := false
-  for r in rules {
-    if r.negate { has_negations = true }
-  }
   b := strings.Builder{}
-  walk_context(scratch, context_dir, "", rules, has_negations, &b)
+  for e in context_entries(scratch, context_dir, exclude_path, extra_ignores) {
+    strings.append(scratch, &b, e.line)
+  }
   return sha256_short_hex(arena, strings.bytes(&b))
 }
 

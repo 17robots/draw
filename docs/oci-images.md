@@ -124,11 +124,11 @@ Every build writes a standard **SPDX 2.3 JSON SBOM** to `.draw/<name>.sbom.json`
 
 ### What is signed, and how it is verified
 
-- The attestation and the SLSA provenance subject are the **image's content digest** (`sha256:<hex>`): the registry manifest digest once the image is pushed, otherwise the local image's digest. draw never signs a tag, recipe hash or a hash of a tag string. `draw sign` refuses to sign an image it cannot find (build it first), and with `--push` it signs the registry digest (push the image first).
-- `draw verify` needs a **trusted public key**: `--pub <key.pub|base64>`, or the `DRAW_PUB_KEY` environment variable. It never trusts the key embedded in the signature file, since anyone can make a self-consistent one.
-- When the signed payload references an SBOM, the SBOM must exist and match its signed SHA-256. Pass `--skip-sbom` to verify the signature without it.
+- The attestation and the SLSA provenance subject are the **image's content digest** (`sha256:<hex>`): the registry manifest digest once the image is pushed, otherwise the local image's digest. draw never signs a tag, recipe hash or a hash of a tag string. `draw sign` refuses to sign an image it cannot find (build it first). With `--push` it signs the digest this machine pushed: the record `draw build --push` keeps in `.draw/pushed/`, or docker's `RepoDigests`. It refuses when the registry tag now points at a different digest, or when the image was never pushed from here, so a tag someone else moved is never signed with your key. VM targets (`aws_ami`, `gcp_image`, `qemu`) sign the artifact id, or the SHA-256 of the qcow2 for `qemu`.
+- `draw verify` needs a **trusted public key**: `--pub <key.pub|base64>`, or the `DRAW_PUB_KEY` environment variable. An existing file is read as a key file; otherwise a value that decodes to 32 bytes is used as the key itself. It never trusts the key embedded in the signature file, since anyone can make a self-consistent one.
+- When the signed payload references an SBOM, the SBOM must exist and match its signed SHA-256. For a registry reference verified away from the signer's checkout, draw fetches the signed SPDX SBOM from the `.spdx` attachment (falling back to `.sbom`). Pass `--skip-sbom` to verify the signature without it.
 - `draw verify <registry/repo:tag>` resolves the reference to its manifest digest, fetches the attachment, checks the blob against its descriptor's digest and size, and requires the signed digest to equal the resolved one. A signature copied from another image fails with "signature belongs to a different image".
-- `--push` attaches the signature, provenance and SBOM as OCI 1.1 artifact manifests under `sha256-<image digest>.sig|.att|.sbom` (the cosign convention, which follows the image content) and `<tag>.sig|.att|.sbom`. Blobs are uploaded with the standard `POST /v2/<repo>/blobs/uploads/` and `PUT <Location>?digest=` sequence, and a failed push fails the build or command.
+- `--push` attaches the signature, provenance and SBOM as OCI 1.1 artifact manifests under `sha256-<image digest>.sig|.att|.spdx` (the cosign convention, which follows the image content) and `<tag>.sig|.att|.spdx`; `draw sbom --push` attaches the CycloneDX SBOM as `.sbom`. Registry credentials go only to the registry's own scheme, host and port: an upload `Location` or redirect to another host gets no `Authorization` header, and an https to http downgrade is refused. Blobs are uploaded with the standard `POST /v2/<repo>/blobs/uploads/` and `PUT <Location>?digest=` sequence, and a failed push fails the build or command.
 - `<key>.pub` is always regenerated from the private key, so a stale public key file next to a signing key is corrected.
 
 ### What the SBOMs list
@@ -165,6 +165,10 @@ sbom = {
 - A scan that fails or is cut short (no shell in the image, the package manager errors, output truncated) fails the gate: a policy is never judged on a partial package list.
 - Multi-arch podman builds run the `verify` checks and the gate once per platform image (`podman run --platform`). A platform this host cannot run (no qemu-user binfmt support) fails the build.
 - `ssh://` remote builds and docker buildx multi-arch builds leave no local image to check, so a recipe with `verify` checks or an `sbom` policy fails there.
+- A single-arch docker build with `cache_from`/`cache_to` and `--push` pushes during the build, before any gate could run, so it fails there too when the recipe has `verify` checks, an `sbom` policy or signing.
+- `ssh://` builds send only the files the context hash covers: `.dockerignore`/`.containerignore`, `.drawignore`, the recipe's `ignore` and the built-in excludes all apply, and `.draw/` (which holds signing keys) is never sent. The remote host needs a `tar` that supports `--null`, `-T` and `--no-recursion` (GNU tar and bsdtar both do).
+- Ignore patterns follow Go's `filepath.Match`, like podman and docker: inside brackets only `^` negates (`[^a]`), and `!` is a literal character.
+- `draw bake` gives each target its own files (`.draw/<recipe>.<target>.*`), so parallel targets from one recipe never overwrite each other's signature or SBOM.
 - `--allow-unenforced-policy` builds anyway in all of these cases and prints a `warning:` naming what was skipped.
 
 ```bash

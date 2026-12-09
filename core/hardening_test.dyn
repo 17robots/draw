@@ -323,7 +323,8 @@ fn test_context_ignore_semantics_depth_and_symlinks() {
 
   // The builder gets the same list draw hashed with.
   lines := context_ignore_lines(arena, dir, "", rules)
-  testing.expect(lines.len == 8 && bytes.equal(lines[0], ".git") && bytes.equal(lines[4], "secret.env") && bytes.equal(lines[7], "!target/keep.txt"), "builtins, .dockerignore, then the recipe list")
+  testing.expect(lines.len == 9 && bytes.equal(lines[0], ".git") && bytes.equal(lines[4], "secret.env") && bytes.equal(lines[7], "!target/keep.txt"), "builtins, .dockerignore, then the recipe list")
+  testing.expect(bytes.equal(lines[8], ".draw"), "and .draw last, so no ! pattern re-includes it")
 }
 
 // Bug 11: gates that cannot run fail the build unless explicitly allowed.
@@ -371,12 +372,299 @@ fn test_emitted_image_digest_is_a_pull_reference() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  res := BuildResult{ target: "oci", primary_tag: "localhost:5000/org/app:v1", image_digest: TestDigest }
+  res := BuildResult{ target: "oci", primary_tag: "localhost:5000/org/app:v1", image_digest: TestDigest, digest_pullable: true }
   testing.expect(bytes.equal(image_digest_ref(arena, &res), strings.format(arena, "localhost:5000/org/app@{}", TestDigest)), "repo@digest")
   res.primary_tag = "ghcr.io/org/app"
   testing.expect(bytes.equal(image_digest_ref(arena, &res), strings.format(arena, "ghcr.io/org/app@{}", TestDigest)), "untagged ref")
   res.image_digest = strings.format(arena, "ghcr.io/org/app@{}", TestDigest)
   testing.expect(bytes.equal(image_digest_ref(arena, &res), res.image_digest), "already a reference")
-  vm := BuildResult{ target: "aws_ami", primary_tag: "desk-worker", image_digest: "ami-123" }
-  testing.expect(bytes.equal(image_digest_ref(arena, &vm), "ami-123"), "VM ids unchanged")
+  // A VM build has no image digest, only its artifact id; IMAGE_DIGEST stays what the build set.
+  vm := BuildResult{ target: "aws_ami", primary_tag: "desk-worker", artifact_id: "ami-123" }
+  testing.expect(image_digest_ref(arena, &vm).len == 0, "VM builds carry no image digest")
+  // A docker image id is not a registry digest: no registry resolves `<repo>@<id>`, so the tag.
+  local := BuildResult{ target: "oci", primary_tag: "localhost/app:v1", image_digest: TestDigest, digest_pullable: false }
+  testing.expect(bytes.equal(image_digest_ref(arena, &local), "localhost/app:v1"), "unpullable digest falls back to the tag")
+}
+
+// v0.11.1 review, finding 1: the ssh:// builder sends exactly the files the context hash covers,
+// never ignored files or `.draw/` (which holds the signing key).
+fn test_ssh_context_list_is_the_hashed_list() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  dir := "/tmp/draw-ssh-list-test"
+  _ = fs.remove_tree_in(arena, dir) catch {}
+  defer { _ = fs.remove_tree_in(arena, dir) catch {} }
+  write_file_in(arena, dir, "app.dcf", "name = x\n")
+  write_file_in(arena, dir, "secret.env", "TOKEN=1\n")
+  write_file_in(arena, dir, "private.pem", "key\n")
+  write_file_in(arena, dir, ".drawignore", "private.pem\n")
+  write_file_in(arena, dir, ".draw/signing.key", "seed\n")
+  write_file_in(arena, dir, "src/main.c", "int main;\n")
+  write_file_in(arena, dir, "-dash.txt", "x\n")
+  ig_a := ["secret.env", "!.draw/signing.key"]
+  ig: []const str = ig_a[..]
+
+  sent := context_send_paths(arena, dir, "", ig)
+  hashed := context_entries(arena, dir, "", ig)
+  n_hashed: usize = 0
+  for e in hashed {
+    if e.rel.len > 0 { n_hashed += 1 }
+  }
+  testing.expect(sent.len == n_hashed && sent.len > 0, "tar sends one path per hashed entry")
+  for i in 0..sent.len {
+    testing.expect(bytes.equal(sent[i], hashed[i].rel), strings.format(arena, "sent path {} is the hashed entry", sent[i]))
+    testing.expect(!bytes.equal(sent[i], "secret.env") && !bytes.equal(sent[i], "private.pem"), strings.format(arena, "ignored file {} is not sent", sent[i]))
+    testing.expect(!bytes.equal(sent[i], ".draw") && !bytes.starts_with(sent[i], ".draw/"), strings.format(arena, "{} under .draw/ is never sent, even re-included", sent[i]))
+  }
+  saw_src := false
+  for p in sent {
+    if bytes.equal(p, "src/main.c") { saw_src = true }
+  }
+  testing.expect(saw_src, "nested files are sent")
+
+  list := tar_file_list(arena, sent)
+  testing.expect(contains(list, "./-dash.txt\x00"), "every path is ./-prefixed and NUL-terminated")
+  testing.expect(!contains(list, "secret.env"), "the tar list has no ignored file")
+}
+
+// Finding 2: signing after a push uses the digest the push produced, never the tag's current target.
+fn test_pushed_digest_sources() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  hex := TestDigest[7..]
+  meta := strings.format(arena, "{{\"buildx.build.ref\":\"x\",\"containerimage.digest\":\"{}\"}}", TestDigest)
+  testing.expect(bytes.equal(buildx_metadata_digest(arena, meta), TestDigest), "buildx --metadata-file digest")
+  testing.expect(buildx_metadata_digest(arena, "{}").len == 0, "no digest in metadata")
+  testing.expect(buildx_metadata_digest(arena, "not json").len == 0, "bad metadata")
+
+  rds := strings.format(arena, "ghcr.io/other/app@{} localhost:5000/org/app@{}\n", OtherDigest, TestDigest)
+  testing.expect(bytes.equal(repo_digest_for(arena, rds, "localhost:5000/org/app:v1"), TestDigest), "RepoDigests entry for the tag's repo")
+  testing.expect(repo_digest_for(arena, rds, "localhost:5000/org/none:v1").len == 0, "no entry for another repo")
+
+  out := strings.format(arena, "STEP 1/2: FROM alpine\nWriting manifest\nDRAW_PUSHED_DIGEST={}\n", TestDigest)
+  testing.expect(bytes.equal(parse_remote_pushed_digest(arena, out, "localhost:5000/org/app:v1"), TestDigest), "podman digestfile line")
+  dout := strings.format(arena, "pushed\nDRAW_PUSHED_DIGEST=ghcr.io/x/y@{} localhost:5000/org/app@sha256:{} \n", OtherDigest, hex)
+  testing.expect(bytes.equal(parse_remote_pushed_digest(arena, dout, "localhost:5000/org/app:v1"), TestDigest), "docker RepoDigests line")
+  testing.expect(parse_remote_pushed_digest(arena, "built\n", "localhost:5000/org/app:v1").len == 0, "no push line, no digest")
+
+  // A pushed build whose registry tag now points elsewhere is not signed.
+  res := BuildResult{ ok: true, pushed: true, target: "oci", primary_tag: "127.0.0.1:1/app:v1", image_digest: TestDigest, recipe_hash: "r", context_hash: "c" }
+  loaded := parse_recipe_source(arena, "name = push-sign-unit\ntag = \"127.0.0.1:1/app:v1\"\nfrom = \"alpine:3.20\"\ntls_verify = false\nsign = true\n", "p.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  _ = fs.make_directory_all("/tmp/draw-push-sign-test") catch {}
+  _ = fs.remove(".draw/push-sign-unit.sig.json") catch {}
+  _ = fs.remove(".draw/push-sign-unit.slsa.intoto.json") catch {}
+  defer {
+    _ = fs.remove_tree_in(arena, "/tmp/draw-push-sign-test") catch {}
+    _ = fs.remove(".draw/push-sign-unit.sbom.json") catch {}
+    _ = fs.remove(".draw/push-sign-unit.sig.json") catch {}
+    _ = fs.remove(".draw/push-sign-unit.slsa.intoto.json") catch {}
+  }
+  fin := finalize_build(arena, &loaded.recipe, &BuildOptions{ sign_key: "/tmp/draw-push-sign-test/k" }, res)
+  testing.expect(!fin.ok && contains(fin.error, "refusing to sign"), fin.error)
+  testing.expect(!fs.exists(".draw/push-sign-unit.sig.json"), "nothing signed")
+}
+
+// Finding 3: registry credentials go only to the registry's own origin; no https -> http downgrade.
+fn test_upload_location_credentials() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  insecure := parse_oci_ref(arena, "127.0.0.1:5591/app:v1", false)
+  same := upload_target(arena, &insecure, "/v2/app/blobs/uploads/1?_state=x")
+  testing.expect(same.error.len == 0 && same.send_auth, "relative Location keeps the credentials")
+  evil := upload_target(arena, &insecure, "http://127.0.0.1:5592/v2/app/blobs/uploads/1")
+  testing.expect(evil.error.len == 0 && !evil.send_auth, "another port gets no credentials")
+  other := upload_target(arena, &insecure, "http://cdn.example.com/upload/1")
+  testing.expect(other.error.len == 0 && !other.send_auth, "another host gets no credentials")
+
+  secure := parse_oci_ref(arena, "ghcr.io/org/app:v1", true)
+  testing.expect(upload_target(arena, &secure, "https://ghcr.io/v2/org/app/blobs/uploads/1").send_auth, "same https origin")
+  testing.expect(upload_target(arena, &secure, "https://ghcr.io:443/v2/org/app/blobs/uploads/1").send_auth, "explicit default port is the same origin")
+  cdn := upload_target(arena, &secure, "https://uploads.example.net/blob/1")
+  testing.expect(cdn.error.len == 0 && !cdn.send_auth, "CDN upload without credentials")
+  down := upload_target(arena, &secure, "http://ghcr.io/v2/org/app/blobs/uploads/1")
+  testing.expect(down.error.len > 0 && contains(down.error, "not https"), "https -> http refused")
+
+  // Redirects the HTTP client follows itself.
+  testing.expect(same_origin("https://a.io/x", "https://A.io:443/y"), "case and default port")
+  testing.expect(!same_origin("https://a.io/x", "https://b.io/x"), "different host")
+  testing.expect(!same_origin("http://a.io/x", "https://a.io/x"), "different scheme")
+  testing.expect(is_tls_downgrade("https://a.io/x", "http://a.io/x"), "downgrade")
+  testing.expect(!is_tls_downgrade("http://a.io/x", "https://b.io/x"), "upgrade is fine")
+  testing.expect(bytes.equal(resolve_location(arena, "https://a.io/v2/x/blobs/sha256:1", "/cdn/b"), "https://a.io/cdn/b"), "absolute path")
+  testing.expect(bytes.equal(resolve_location(arena, "https://a.io/v2/x/blobs/1?q=1", "c"), "https://a.io/v2/x/blobs/c"), "relative path")
+  testing.expect(bytes.equal(resolve_location(arena, "https://a.io/v2/", "//b.io/z"), "https://b.io/z"), "scheme-relative")
+  testing.expect(bytes.equal(resolve_location(arena, "https://a.io/v2/", "http://c.io/z"), "http://c.io/z"), "absolute URL")
+}
+
+// Finding 4: a base64 public key containing `/` is a key, not a missing file.
+fn test_raw_public_key_with_slash() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  dir := "/tmp/draw-slash-key-test"
+  _ = fs.remove_tree_in(arena, dir) catch {}
+  _ = fs.make_directory_all(dir) catch {}
+  defer {
+    _ = fs.remove_tree_in(arena, dir) catch {}
+    _ = fs.remove(".draw/slash-unit.sbom.json") catch {}
+    _ = fs.remove(".draw/slash-unit.sig.json") catch {}
+    _ = fs.remove(".draw/slash-unit.slsa.intoto.json") catch {}
+  }
+  empty_kp := SigningKeypair{}
+  kp := empty_kp
+  for _ in 0..200 {
+    kp = generate_ed25519_keypair(arena) catch empty_kp
+    if bytes.contains(kp.public_b64, "/") { break }
+  }
+  testing.expect(bytes.contains(kp.public_b64, "/"), "found a key whose base64 has a slash")
+  key_path := "/tmp/draw-slash-key-test/k"
+  _ = fs.write_all(key_path, strings.format(arena, "{}\n", kp.private_b64)) catch {}
+  res := BuildResult{ ok: true, target: "oci", primary_tag: "localhost/slash:v1", image_digest: TestDigest, recipe_hash: "r", context_hash: "c" }
+  sig := sign_build_result(arena, "slash-unit", &res, key_path) catch ""
+  testing.expect(sig.len > 0, "signed")
+  vr := verify_signature_file(arena, sig, kp.public_b64, false)
+  testing.expect(vr.ok, vr.error)
+  wrong := verify_signature_file(arena, sig, "t/84NQq5RvrATWKFRLrhVwjsrbA0wwfwZ8hfudJXicU=", false)
+  testing.expect(!wrong.ok && !contains(wrong.error, "not found"), wrong.error)
+  junk := verify_signature_file(arena, sig, "no/such/key.pub", false)
+  testing.expect(!junk.ok && contains(junk.error, "not found") && contains(junk.error, "not a valid"), junk.error)
+}
+
+// Finding 5: VM images sign their artifact id (or a qemu disk's digest), as before v0.11.0.
+fn test_vm_builds_sign() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  dir := "/tmp/draw-vm-sign-test"
+  _ = fs.remove_tree_in(arena, dir) catch {}
+  _ = fs.make_directory_all(dir) catch {}
+  defer {
+    _ = fs.remove_tree_in(arena, dir) catch {}
+    _ = fs.remove(".draw/vm-sign-unit.sbom.json") catch {}
+    _ = fs.remove(".draw/vm-sign-unit.sig.json") catch {}
+    _ = fs.remove(".draw/vm-sign-unit.slsa.intoto.json") catch {}
+  }
+  loaded := parse_recipe_source(arena, "name = vm-sign-unit\ntarget = aws_ami\nsign = true\nvm { base_image = ami-0abc, region = us-east-1, instance_type = t3.small }\n", "vm.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  res := BuildResult{ ok: true, target: "aws_ami", primary_tag: "vm-sign-unit", artifact_id: "ami-0123456789abcdef0", recipe_hash: "r", context_hash: "c" }
+  fin := finalize_build(arena, &loaded.recipe, &BuildOptions{ sign_key: "/tmp/draw-vm-sign-test/k" }, res)
+  testing.expect(fin.ok, fin.error)
+  testing.expect(fin.signature_path.len > 0 && fin.provenance_path.len > 0, "signature and provenance written")
+  vr := verify_signature_file(arena, fin.signature_path, "/tmp/draw-vm-sign-test/k.pub", true)
+  testing.expect(vr.ok && bytes.equal(vr.digest, "ami-0123456789abcdef0"), vr.error)
+
+  // A qemu disk is signed by the SHA-256 of the disk file.
+  _ = fs.write_all("/tmp/draw-vm-sign-test/disk.qcow2", "disk") catch {}
+  q := BuildResult{ target: "qemu", artifact_id: "/tmp/draw-vm-sign-test/disk.qcow2" }
+  testing.expect(bytes.equal(signed_subject_digest(arena, &q), strings.format(arena, "sha256:{}", sha256_hex(arena, "disk"))), "qemu disk digest")
+  none := BuildResult{ target: "oci", artifact_id: "abc" }
+  testing.expect(signed_subject_digest(arena, &none).len == 0, "an OCI image without a digest has nothing to sign")
+}
+
+// Finding 6: docker buildx pushes without loading cannot be gated, so they refuse gates and signing.
+fn test_docker_cache_push_gate_decision() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  cache_a := ["type=registry,ref=r/cache"]
+  cache: []str = cache_a[..]
+  plain := RecipeSpec{ name: "p", push: true, cache_from: cache }
+  testing.expect(unenforceable_gates_reason(&plain, &BuildOptions{}, true, false, false).len == 0, "no gate, nothing to refuse")
+  testing.expect(unenforceable_gates_reason(&plain, &BuildOptions{ force_sign: true }, true, false, false).len > 0, "signing a cache push is refused")
+  testing.expect(unenforceable_gates_reason(&plain, &BuildOptions{ force_sign: true }, false, false, false).len == 0, "podman loads the image")
+  nopush := RecipeSpec{ name: "p", cache_to: cache, sign: true }
+  testing.expect(unenforceable_gates_reason(&nopush, &BuildOptions{}, true, false, false).len == 0, "cache without push loads the image")
+  testing.expect(unenforceable_gates_reason(&nopush, &BuildOptions{ force_push: true }, true, false, false).len > 0, "--push makes it unloaded")
+  ver_a := [VerifyCheckSpec{ cmd: "true" }]
+  verify := RecipeSpec{ name: "p", push: true, verify: ver_a[..] }
+  testing.expect(unenforceable_gates_reason(&verify, &BuildOptions{ cli_cache_to: cache }, true, false, false).len > 0, "--cache-to + push + verify is refused")
+  testing.expect(unenforceable_gates_reason(&verify, &BuildOptions{}, true, false, false).len == 0, "plain docker push loads the image")
+  testing.expect(unenforceable_gates_reason(&verify, &BuildOptions{}, false, false, true).len > 0, "ssh:// is refused")
+  testing.expect(unenforceable_gates_reason(&verify, &BuildOptions{}, true, true, false).len > 0, "docker multi-arch is refused")
+
+  // The refusal happens before anything is built.
+  cli := detect_oci_builder(arena)
+  if cli.len > 0 && bytes.ends_with(cli, "docker") {
+    loaded := parse_recipe_source(arena, "name = cache-gate-unit\ntag = \"127.0.0.1:1/app:v1\"\nfrom = \"alpine:3.20\"\npush = true\nsign = true\ncache_to = [\"type=inline\"]\n", "c.dcf")
+    testing.expect(loaded.ok, loaded.error)
+    r := build_oci_recipe(arena, &loaded.recipe, &BuildOptions{})
+    testing.expect(!r.ok && contains(r.error, "--allow-unenforced-policy"), r.error)
+  }
+  // buildx gets a --metadata-file when it pushes.
+  pr := RecipeSpec{ name: "p", context: ".", push: true, cache_to: cache }
+  args := build_oci_command_args(arena, "/usr/bin/docker", ".draw/p.Containerfile", &pr, &BuildOptions{ buildx_metadata_file: ".draw/p.meta.json" }, "", "")
+  has_meta := false
+  for i in 0..args.len {
+    if bytes.equal(args[i], "--metadata-file") && i + 1 < args.len && bytes.equal(args[i + 1], ".draw/p.meta.json") { has_meta = true }
+  }
+  testing.expect(has_meta, "buildx --push records its digest")
+  _ = fs.remove(".draw/p.Containerfile.dockerignore") catch {}
+}
+
+// Finding 7: a key in a read-only directory without a `.pub` still loads.
+fn test_key_in_read_only_dir() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  dir := "/tmp/draw-ro-key-test"
+  _ = chmod_dir(dir, 0o755)
+  _ = fs.remove_tree_in(arena, dir) catch {}
+  _ = fs.make_directory_all(dir) catch {}
+  defer {
+    _ = chmod_dir(dir, 0o755)
+    _ = fs.remove_tree_in(arena, dir) catch {}
+  }
+  empty_kp := SigningKeypair{}
+  kp := generate_ed25519_keypair(arena) catch empty_kp
+  _ = fs.write_all("/tmp/draw-ro-key-test/k", strings.format(arena, "{}\n", kp.private_b64)) catch {}
+  testing.expect(chmod_dir(dir, 0o555), "directory made read-only")
+  loaded := ensure_signing_key(arena, "/tmp/draw-ro-key-test/k") catch empty_kp
+  testing.expect(bytes.equal(loaded.public_b64, kp.public_b64), "the key loads although its .pub cannot be written")
+}
+
+fn chmod_dir(path: str, mode: usize) bool {
+  d := fs.open(path) catch { return false }
+  defer fs.close(&d)
+  fs.set_permissions(&d, mode) catch { return false }
+  return true
+}
+
+// Finding 9: bracket classes follow Go's filepath.Match, so `!` is literal and only `^` negates.
+fn test_bracket_bang_is_literal() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  testing.expect(context_path_ignored(arena, ["f[!a].txt"], "fa.txt"), "[!a] matches a")
+  testing.expect(context_path_ignored(arena, ["f[!a].txt"], "f!.txt"), "[!a] matches !")
+  testing.expect(!context_path_ignored(arena, ["f[!a].txt"], "fb.txt"), "[!a] does not match b")
+  testing.expect(context_path_ignored(arena, ["f[^a].txt"], "fb.txt"), "[^a] negates")
+  testing.expect(!context_path_ignored(arena, ["f[^a].txt"], "fa.txt"), "[^a] excludes a")
+}
+
+// Finding 10: parallel bake targets of one recipe get their own files, and pushes their own digest file.
+fn test_bake_targets_have_own_files() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  a := bake_artifact_stem(arena, "app", "amd")
+  b := bake_artifact_stem(arena, "app", "arm")
+  testing.expect(!bytes.equal(a, b) && bytes.equal(a, "app.amd"), a)
+  testing.expect(bytes.equal(bake_artifact_stem(arena, "app", "x/../y"), "app.x____y"), "target names cannot escape .draw/")
+  r := RecipeSpec{ name: "app" }
+  testing.expect(bytes.equal(build_stem(&r, &BuildOptions{}), "app"), "plain builds keep the recipe name")
+  testing.expect(bytes.equal(build_stem(&r, &BuildOptions{ artifact_stem: a }), "app.amd"), "bake targets use their stem")
+
+  p1 := private_temp_file(arena, "app.push-digest", "")
+  p2 := private_temp_file(arena, "app.push-digest", "")
+  defer {
+    _ = fs.remove(p1) catch {}
+    _ = fs.remove(p2) catch {}
+  }
+  testing.expect(p1.len > 0 && p2.len > 0 && !bytes.equal(p1, p2), "each push gets its own digest file")
+  meta := fs.metadata(p1) catch fs.Metadata{}
+  testing.expect((meta.mode & 0o077) == 0, "the digest file is private")
 }

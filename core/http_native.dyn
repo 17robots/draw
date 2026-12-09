@@ -1,7 +1,10 @@
 // Pure-Dyn native HTTP/HTTPS client for `draw` (zero `curl` subprocess dependency).
 // Uses `std/net/http`'s built-in ClientPool with IPv4/IPv6 DNS, OS root CAs, TLS 1.3,
-// redirects, custom headers, and per-operation timeouts.
+// custom headers, and per-operation timeouts. draw follows redirects itself: std's client
+// resends every header to wherever a redirect points, and registry credentials must stay with
+// the registry.
 
+use "core/bytes"
 use "core/io"
 use "heap/container/array"
 use "heap/mem"
@@ -54,13 +57,89 @@ pub fn native_http_do(
   }
   defer http.pool_close(&pool)
 
-  resp := try http.client_fetch(arena, &pool, url_copy, method_copy, hdrs.items, body_copy, 5)
+  // Up to 5 redirects. A hop to another origin (scheme, host or port) drops `Authorization`,
+  // and an https -> http hop is not followed at all: the caller gets the redirect response.
+  cur_url: str = url_copy
+  cur_method: str = method_copy
+  cur_body: []const u8 = body_copy
+  cur_hdrs: []const http.Header = hdrs.items
+  hop: u32 = 0
+  for {
+    resp := try http.client_fetch(arena, &pool, cur_url, cur_method, cur_hdrs, cur_body, 0)
+    is_redir := resp.status == 301 || resp.status == 302 || resp.status == 303 || resp.status == 307 || resp.status == 308
+    loc := http.client_header(&resp, "Location") catch ""
+    if !is_redir || loc.len == 0 || hop >= 5 { return native_resp(&resp) }
+    next := resolve_location(req_arena, cur_url, loc)
+    if is_tls_downgrade(cur_url, next) { return native_resp(&resp) }
+    if !same_origin(cur_url, next) { cur_hdrs = without_authorization(req_arena, cur_hdrs) }
+    if resp.status == 303 || ((resp.status == 301 || resp.status == 302) && bytes.equal(cur_method, "POST")) {
+      cur_method = "GET"
+      cur_body = ""
+    }
+    cur_url = next
+    hop += 1
+  }
+  fail .InvalidInput
+}
+
+fn native_resp(resp: *const http.ClientResponse) NativeHttpResp {
   return NativeHttpResp{
     status: resp.status,
     raw: resp.raw,
     body: resp.body,
     ok: resp.status >= 200 && resp.status < 300,
   }
+}
+
+fn without_authorization(arena: *mem.Arena, headers: []const http.Header) []const http.Header {
+  out := array.make<http.Header>(arena)
+  for h in headers {
+    if !bytes.equal_ascii_fold(h.name, "Authorization") { array.push(&out, h) }
+  }
+  return out.items
+}
+
+/// Whether the absolute http(s) URLs `a` and `b` have the same scheme, host and port (a missing
+/// port is the scheme's default). Anything unparsable is never the same origin.
+pub fn same_origin(a: str, b: str) bool {
+  ua := http.parse_url(a) catch { return false }
+  ub := http.parse_url(b) catch { return false }
+  return ua.secure == ub.secure && ua.port == ub.port && bytes.equal_ascii_fold(ua.host, ub.host)
+}
+
+/// Whether moving from `from` to `to` drops TLS (https -> http, or to something unparsable).
+pub fn is_tls_downgrade(from: str, to: str) bool {
+  uf := http.parse_url(from) catch { return false }
+  if !uf.secure { return false }
+  ut := http.parse_url(to) catch { return true }
+  return !ut.secure
+}
+
+// `scheme://authority` of an absolute URL, or "" when it has none.
+fn url_origin(url: str) str {
+  sep := bytes.find(url, "://") catch url.len
+  if sep >= url.len { return "" }
+  end := sep + 3
+  for end < url.len && url[end] != '/' && url[end] != '?' && url[end] != '#' { end += 1 }
+  return url[..end]
+}
+
+/// Resolves a `Location` header value against the URL that returned it.
+pub fn resolve_location(arena: *mem.Arena, base: str, loc: str) str {
+  if bytes.contains(loc, "://") { return loc }
+  origin := url_origin(base)
+  if bytes.starts_with(loc, "//") {
+    sep := bytes.find(base, "://") catch 0
+    return strings.format(arena, "{}:{}", base[..sep], loc)
+  }
+  if loc.len > 0 && loc[0] == '/' { return strings.format(arena, "{}{}", origin, loc) }
+  // A relative path replaces the last segment of the base path.
+  path := base[origin.len..]
+  q := bytes.find_byte(path, '?') catch path.len
+  path = path[..q]
+  slash := bytes.find_last_byte(path, '/') catch path.len
+  if slash >= path.len { return strings.format(arena, "{}/{}", origin, loc) }
+  return strings.format(arena, "{}{}{}", origin, path[..slash + 1], loc)
 }
 
 /// The value of response header `name` (case-insensitive), or "" when absent.

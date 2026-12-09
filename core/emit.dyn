@@ -31,6 +31,9 @@ pub struct BuildResult {
   target: str,
   primary_tag: str,
   image_digest: str,
+  /// `image_digest` is a registry manifest digest (from a push, `RepoDigests`, or podman's manifest
+  /// digest), so `<repo>@<image_digest>` pulls this image. A docker image id is not one.
+  digest_pullable: bool,
   artifact_id: str,
   recipe_hash: str,
   context_hash: str,
@@ -60,12 +63,14 @@ fn parent_dir(path: str) str {
   return "."
 }
 
-/// The pullable digest reference for `IMAGE_DIGEST`: `<repo>@sha256:<hex>` for an OCI image whose
-/// `image_digest` is a bare content digest (what draw signs), otherwise `image_digest` unchanged.
+/// The reference `IMAGE_DIGEST` holds. For an OCI image whose `image_digest` is a registry manifest
+/// digest (`digest_pullable`), the pullable `<repo>@sha256:<hex>`; for any other OCI digest (a docker
+/// image id, which no registry resolves) the tag, as before. Other targets keep `image_digest`.
 pub fn image_digest_ref(arena: *mem.Arena, res: *const BuildResult) str {
-  if !bytes.equal(res.target, "oci") || res.primary_tag.len == 0 || bytes.contains(res.image_digest, "@") { return res.image_digest }
+  if !bytes.equal(res.target, "oci") || res.primary_tag.len == 0 { return res.image_digest }
+  if bytes.contains(res.image_digest, "@") { return res.image_digest }
   d := normalize_image_digest(arena, res.image_digest)
-  if d.len == 0 { return res.image_digest }
+  if d.len == 0 || !res.digest_pullable { return res.primary_tag }
   return strings.format(arena, "{}@{}", image_ref_repo(res.primary_tag), d)
 }
 
@@ -98,8 +103,13 @@ pub fn emit_artifact_dcf(arena: *mem.Arena, path: str, res: *const BuildResult) 
 /// Writes the signed SPDX 2.3 SBOM (`.draw/<name>.sbom.json`). `scan` adds the image's
 /// OS and installed packages with purls; pass an empty scan when the image was not inspected.
 pub fn write_sbom(arena: *mem.Arena, recipe: *const RecipeSpec, res: *const BuildResult, scan: *const PackageScan) str {
+  return write_sbom_as(arena, recipe, recipe.name, res, scan)
+}
+
+/// Like `write_sbom`, writing `.draw/<stem>.sbom.json`.
+pub fn write_sbom_as(arena: *mem.Arena, recipe: *const RecipeSpec, stem: str, res: *const BuildResult, scan: *const PackageScan) str {
   _ = fs.make_directory_all(".draw") catch {}
-  out_path := strings.format(arena, ".draw/{}.sbom.json", recipe.name)
+  out_path := strings.format(arena, ".draw/{}.sbom.json", stem)
   dt := time.date_time(time.realtime_now(), 0)
   created_iso := strings.format(arena, "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
   doc_ns := strings.format(arena, "https://draw.17robots.com/spdx/{}-{}", recipe.name, res.recipe_hash)

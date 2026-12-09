@@ -6,6 +6,9 @@ DRAW="$(cd "$(dirname "$DRAW")" && pwd)/$(basename "$DRAW")"
 TMP=$(mktemp -d /tmp/draw-smoke.XXXXXX)
 IMG_TAG="localhost/draw-smoke-test-$$:v1"
 GATED_TAG="localhost/draw-smoke-gated-$$:v1"
+SSH_TAG="localhost/draw-smoke-ssh-$$:v1"
+BAKE_TAG_A="localhost/draw-smoke-bake-a-$$:v1"
+BAKE_TAG_B="localhost/draw-smoke-bake-b-$$:v1"
 MOCK_PID=""
 REG_NAME="draw-smoke-registry-$$"
 REG_STARTED=""
@@ -27,7 +30,7 @@ cleanup() {
     "$OCI_CLI" rm -f "$REG_NAME" >/dev/null 2>&1 || true
     "$OCI_CLI" rmi -f "$REG_IMG_V1" "$REG_IMG_V2" >/dev/null 2>&1 || true
   fi
-  if [ -n "$OCI_CLI" ]; then "$OCI_CLI" rmi -f "$IMG_TAG" "$GATED_TAG" >/dev/null 2>&1 || true; fi
+  if [ -n "$OCI_CLI" ]; then "$OCI_CLI" rmi -f "$IMG_TAG" "$GATED_TAG" "$SSH_TAG" "$BAKE_TAG_A" "$BAKE_TAG_B" >/dev/null 2>&1 || true; fi
   rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -181,8 +184,10 @@ provisioners = [
 ]
 EOF
 
-(cd "$TMP" && AWS_ACCESS_KEY_ID=AKIATEST AWS_SECRET_ACCESS_KEY=SECRETTEST "$DRAW" build aws_ami.dcf)
+(cd "$TMP" && AWS_ACCESS_KEY_ID=AKIATEST AWS_SECRET_ACCESS_KEY=SECRETTEST "$DRAW" build aws_ami.dcf --sign --key "$TMP/ci.key")
 grep -q 'ARTIFACT_ID = "ami-draw999"' "$TMP/generated/ami.dcf"
+# A VM image is signed by its image id.
+(cd "$TMP" && "$DRAW" verify .draw/smoke-ami.sig.json --pub "$TMP/ci.key.pub" | grep "digest=ami-draw999" >/dev/null)
 grep -q "AWS4-HMAC-SHA256" "$TMP/mock.log"
 grep -q "Action=DescribeInstances" "$TMP/mock.log"
 grep -q "Action=DescribeImages" "$TMP/mock.log"
@@ -225,6 +230,26 @@ targets {
 }
 EOF
 (cd "$TMP" && "$DRAW" bake bake.dcf --dry-run --sign --key "$TMP/ci.key" | grep "bake 'smoke-bake' complete (2 target(s))" >/dev/null)
+
+# Two targets building one recipe in parallel each get their own Containerfile, signature and SBOM.
+cat <<EOF > "$TMP/bake2.dcf"
+name = smoke-bake-shared
+targets {
+  a {
+    recipe = "app/image.dcf"
+    tags = ["$BAKE_TAG_A"]
+  }
+  b {
+    recipe = "app/image.dcf"
+    tags = ["$BAKE_TAG_B"]
+  }
+}
+EOF
+(cd "$TMP" && "$DRAW" bake bake2.dcf --sign --key "$TMP/ci.key" | grep "bake 'smoke-bake-shared' complete (2 target(s))" >/dev/null)
+for t in a b; do
+  (cd "$TMP" && "$DRAW" verify ".draw/smoke-oci.$t.sig.json" --pub "$TMP/ci.key.pub" | grep "VERIFIED:" >/dev/null)
+  grep "draw-smoke-bake-$t-" "$TMP/.draw/smoke-oci.$t.sig.json" >/dev/null
+done
 
 echo "==> 6. Supply-chain hardening: trust root, signed SBOM, cache key, context hash, sbom gate"
 fail() { echo "SMOKE FAILURE: $*" >&2; exit 1; }
@@ -299,6 +324,33 @@ echo "$OUT" | grep "denied package 'busybox'" >/dev/null
 if OUT=$(cd "$TMP/app" && "$DRAW" build gated.dcf --builder ssh://nobody@127.0.0.1:1 2>&1); then fail "ssh build ignored the policy"; fi
 echo "$OUT" | grep "allow-unenforced-policy" >/dev/null
 
+# An ssh:// build sends only what the context hash covers: no ignored files, nothing under .draw/.
+# A fake ssh runs the remote command on this host.
+mkdir -p "$TMP/shim" "$TMP/sshctx/.draw" "$TMP/sshctx/src"
+cat <<'EOF' > "$TMP/shim/ssh"
+#!/bin/sh
+while [ $# -gt 1 ]; do case "$1" in -o|-p) shift 2;; *) shift; break;; esac; done
+exec sh -c "$1"
+EOF
+chmod +x "$TMP/shim/ssh"
+echo "TOKEN=1" > "$TMP/sshctx/secret.env"
+echo "key" > "$TMP/sshctx/private.pem"
+echo "private.pem" > "$TMP/sshctx/.drawignore"
+echo "seed" > "$TMP/sshctx/.draw/signing.key"
+echo "int x;" > "$TMP/sshctx/src/main.c"
+cat <<EOF > "$TMP/sshctx/ssh.dcf"
+name = smoke-ssh
+target = oci
+tags = ["$SSH_TAG"]
+from = "docker.io/library/alpine:3.20"
+copy = [{ src = ".", dst = "/ctx" }]
+ignore = ["secret.env"]
+EOF
+(cd "$TMP/sshctx" && PATH="$TMP/shim:$PATH" "$DRAW" build ssh.dcf --builder ssh://smoke@remote >/dev/null)
+SENT=$("$OCI_CLI" run --rm "$SSH_TAG" find /ctx)
+echo "$SENT" | grep "/ctx/src/main.c" >/dev/null || fail "ssh build did not send the context"
+if echo "$SENT" | grep "secret.env\|private.pem\|^/ctx/\.draw$\|^/ctx/\.draw/" >/dev/null; then fail "ssh build sent ignored files: $SENT"; fi
+
 echo "==> 7. Registry attachments: push, digest-bound remote verify, replay rejection"
 REG_IMAGE="docker.io/library/registry:2"
 if [ "$(basename "${OCI_CLI:-none}")" = "podman" ] && { "$OCI_CLI" image exists "$REG_IMAGE" || "$OCI_CLI" pull -q "$REG_IMAGE" >/dev/null 2>&1; }; then
@@ -332,6 +384,12 @@ EOF
   echo "$TAGS" | grep '"sha256-[0-9a-f]*\.sig"' >/dev/null
   (cd "$TMP/reg" && "$DRAW" verify "$REG_IMG_V1" --pub "$TMP/ci.key.pub" --no-tls-verify | grep "VERIFIED:" >/dev/null)
   (cd "$TMP/reg" && "$DRAW" verify "$REG_IMG_V1" --pub "$TMP/ci.key.pub" --no-tls-verify --provenance | grep "VERIFIED (DSSE SLSA v1.0):" >/dev/null)
+  # Elsewhere than the signer's checkout, the signed SBOM comes from the image's .spdx attachment.
+  mkdir -p "$TMP/elsewhere"
+  (cd "$TMP/elsewhere" && "$DRAW" verify "$REG_IMG_V1" --pub "$TMP/ci.key.pub" --no-tls-verify | grep "sbom=SPDX SHA-256 verified" >/dev/null)
+  (cd "$TMP/elsewhere" && "$DRAW" verify "$REG_IMG_V1" --pub "$TMP/ci.key.pub" --no-tls-verify --provenance | grep "VERIFIED (DSSE SLSA v1.0):" >/dev/null)
+  # draw sign --push signs what this machine pushed, and only while the tag still points at it.
+  (cd "$TMP/reg" && "$DRAW" sign v1.dcf --push --key "$TMP/ci.key" --no-tls-verify | grep "pushed OCI attestation" >/dev/null)
   (cd "$TMP/reg" && "$DRAW" sbom v1.dcf --push --no-tls-verify | grep "pushed OCI CycloneDX SBOM" >/dev/null)
   curl -fsS "$REG_URL/tags/list" | grep '"v1.sbom"' >/dev/null
   # Replay v1's signature onto a different image: verify must reject it.
@@ -341,6 +399,19 @@ EOF
   curl -fsS -X PUT -H 'Content-Type: application/vnd.oci.image.manifest.v1+json' --data-binary "$SIG_MANIFEST" "$REG_URL/manifests/v2.sig" >/dev/null
   if OUT=$(cd "$TMP/reg" && "$DRAW" verify "$REG_IMG_V2" --pub "$TMP/ci.key.pub" --no-tls-verify --skip-sbom 2>&1); then fail "replayed signature verified"; fi
   echo "$OUT" | grep "different image" >/dev/null
+  # Someone moves the v1 tag to another image: draw sign --push refuses and pushes nothing.
+  V2_TYPE=$(curl -fsS -o "$TMP/v2.manifest" -w '%{content_type}' -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' "$REG_URL/manifests/v2")
+  curl -fsS -X PUT -H "Content-Type: $V2_TYPE" --data-binary "@$TMP/v2.manifest" "$REG_URL/manifests/v1" >/dev/null
+  SIG_BEFORE=$(curl -fsS -H 'Accept: application/vnd.oci.image.manifest.v1+json' "$REG_URL/manifests/v1.sig")
+  if OUT=$(cd "$TMP/reg" && "$DRAW" sign v1.dcf --push --key "$TMP/ci.key" --no-tls-verify 2>&1); then fail "signed a moved registry tag"; fi
+  echo "$OUT" | grep "now points at" >/dev/null || fail "unexpected sign error: $OUT"
+  [ "$(curl -fsS -H 'Accept: application/vnd.oci.image.manifest.v1+json' "$REG_URL/manifests/v1.sig")" = "$SIG_BEFORE" ] || fail "a signature was pushed for the moved tag"
+  # An image that was never pushed from here is not signed in the registry either.
+  "$OCI_CLI" tag "$IMG_TAG" "localhost:$REG_PORT/smoke/never:v1"
+  sed -e 's/reg-v1/reg-never/' -e "s#$REG_IMG_V1#localhost:$REG_PORT/smoke/never:v1#" "$TMP/reg/v1.dcf" > "$TMP/reg/never.dcf"
+  if OUT=$(cd "$TMP/reg" && "$DRAW" sign never.dcf --push --key "$TMP/ci.key" --no-tls-verify 2>&1); then fail "signed an image that was never pushed"; fi
+  echo "$OUT" | grep "no record of being pushed" >/dev/null || fail "unexpected sign error: $OUT"
+  "$OCI_CLI" rmi -f "localhost:$REG_PORT/smoke/never:v1" >/dev/null 2>&1 || true
 else
   echo "skip: podman with $REG_IMAGE is not available"
 fi
