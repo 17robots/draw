@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+# End-to-end smoke suite for a draw binary: ./scripts/smoke.sh [path/to/draw]
+#
+# Sections 1-3 need only python3 (the qemu tools and the cloud APIs are stubs and mocks). Sections
+# 4-9 build real images with podman or docker; without either they are skipped, unless
+# DRAW_SMOKE_REQUIRE_OCI=1. Section 8 also needs podman and docker.io/library/registry:2.
 set -euo pipefail
 
 DRAW="${1:-./build/draw}"
@@ -6,47 +11,79 @@ DRAW="$(cd "$(dirname "$DRAW")" && pwd)/$(basename "$DRAW")"
 TMP=$(mktemp -d /tmp/draw-smoke.XXXXXX)
 IMG_TAG="localhost/draw-smoke-test-$$:v1"
 GATED_TAG="localhost/draw-smoke-gated-$$:v1"
+VERIFIED_TAG="localhost/draw-smoke-verified-$$:v1"
 SSH_TAG="localhost/draw-smoke-ssh-$$:v1"
 BAKE_TAG_A="localhost/draw-smoke-bake-a-$$:v1"
 BAKE_TAG_B="localhost/draw-smoke-bake-b-$$:v1"
 MOCK_PID=""
 DO_MOCK_PID=""
+BEARER_PID=""
 REG_NAME="draw-smoke-registry-$$"
 REG_STARTED=""
-REG_IMG_V1=""
-REG_IMG_V2=""
+REG_IMAGES=()
 
 OCI_CLI="$(command -v podman || command -v docker || true)"
-fail() { echo "SMOKE FAILURE: $*" >&2; exit 1; }
-run_dcf() {
-  if command -v dcf >/dev/null 2>&1; then
-    dcf "$@"
-  else
-    mise exec -- dcf "$@"
-  fi
-}
 
 cleanup() {
-  if [ -n "${MOCK_PID:-}" ]; then kill "$MOCK_PID" 2>/dev/null || true; fi
-  if [ -n "${DO_MOCK_PID:-}" ]; then kill "$DO_MOCK_PID" 2>/dev/null || true; fi
+  for pid in "$MOCK_PID" "$DO_MOCK_PID" "$BEARER_PID"; do
+    if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; fi
+  done
   if [ -n "$REG_STARTED" ]; then
     "$OCI_CLI" rm -f "$REG_NAME" >/dev/null 2>&1 || true
-    "$OCI_CLI" rmi -f "$REG_IMG_V1" "$REG_IMG_V2" >/dev/null 2>&1 || true
+    "$OCI_CLI" rmi -f "${REG_IMAGES[@]}" >/dev/null 2>&1 || true
   fi
-  if [ -n "$OCI_CLI" ]; then "$OCI_CLI" rmi -f "$IMG_TAG" "$GATED_TAG" "$SSH_TAG" "$BAKE_TAG_A" "$BAKE_TAG_B" >/dev/null 2>&1 || true; fi
+  if [ -n "$OCI_CLI" ]; then "$OCI_CLI" rmi -f "$IMG_TAG" "$GATED_TAG" "$VERIFIED_TAG" "$SSH_TAG" "$BAKE_TAG_A" "$BAKE_TAG_B" >/dev/null 2>&1 || true; fi
   rm -rf "$TMP"
 }
 trap cleanup EXIT
 
-echo "==> 1. version / schemas / init / validate / render"
+# --- Shared helpers ---
+
+fail() { echo "SMOKE FAILURE: $*" >&2; exit 1; }
+run_dcf() {
+  if command -v dcf >/dev/null 2>&1; then dcf "$@"; else mise exec -- dcf "$@"; fi
+}
+# expect_fail WHAT PATTERN CMD...: CMD must fail, with PATTERN (grep BRE) in its output. Sets OUT.
+expect_fail() {
+  local what="$1" pattern="$2"
+  shift 2
+  if OUT=$("$@" 2>&1); then fail "$what succeeded: $OUT"; fi
+  printf '%s\n' "$OUT" | grep -e "$pattern" >/dev/null || fail "unexpected error for $what: $OUT"
+}
+# no_file PATH WHY: fails with WHY when PATH exists.
+no_file() { [ ! -e "$1" ] || fail "$2"; }
+# same_sum FILE SUM WHY: fails with WHY when FILE's checksum is no longer SUM.
+same_sum() { [ "$(cksum < "$1")" = "$2" ] || fail "$3"; }
+# edit_file FILE SED_ARGS...: sed in place (portable to BSD sed).
+edit_file() { local f="$1"; shift; sed "$@" "$f" > "$f.tmp" && mv "$f.tmp" "$f"; }
+free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
+# wait_port PORT [PATH]: waits until an HTTP server answers on 127.0.0.1:PORT.
+wait_port() {
+  for _ in $(seq 1 100); do
+    if curl -s -o /dev/null "http://127.0.0.1:$1${2:-/}"; then return 0; fi
+    sleep 0.1
+  done
+  fail "nothing answered on 127.0.0.1:$1"
+}
+
+echo "==> 1. version / schemas / init / validate / import"
 "$DRAW" version
 "$DRAW" schemas
 (cd "$TMP" && "$DRAW" init starter.dcf && "$DRAW" validate starter.dcf)
 run_dcf check "$TMP/starter.dcf"
 (cd "$TMP" && "$DRAW" init do-starter.dcf --target do_image && "$DRAW" validate do-starter.dcf)
 run_dcf check "$TMP/do-starter.dcf"
-
-echo "==> 2. draw import Dockerfile (multi-stage)"
+# Post-build verify checks, as bare commands and as tables with an expected output.
+cat <<'EOF' > "$TMP/checks.dcf"
+name = checked-svc
+from = "docker.io/library/alpine:3.20"
+tags = ["localhost/checked-svc:v1"]
+verify = [
+  "echo hello",
+  { cmd = "uname -s", expect = "Linux" }
+]
+EOF
+(cd "$TMP" && "$DRAW" validate checks.dcf)
 cat <<'EOF' > "$TMP/Dockerfile"
 FROM docker.io/library/alpine:3.20 AS build
 WORKDIR /src
@@ -62,7 +99,7 @@ EOF
 (cd "$TMP" && "$DRAW" import Dockerfile -o imported.dcf --name imported-smoke && "$DRAW" validate imported.dcf)
 run_dcf check "$TMP/imported.dcf"
 
-echo "==> 2b. Local QEMU target: no qemu-img or base image is a failed build, never a stand-in disk"
+echo "==> 2. Local QEMU target: no qemu-img or base image is a failed build, never a stand-in disk"
 # The qemu tools are stubs on a PATH of their own (the stubs use shell builtins only).
 mkdir -p "$TMP/qemu/nobin" "$TMP/qemu/bin"
 cat <<'EOF' > "$TMP/qemu/bin/qemu-img"
@@ -72,6 +109,7 @@ printf 'QFI\373stub-overlay' > "$last"
 EOF
 chmod +x "$TMP/qemu/bin/qemu-img"
 printf 'QFI\373base' > "$TMP/qemu/base.qcow2"
+STUB_DISK="$(printf 'QFI\373stub-overlay')"
 qemu_recipe() {
   cat <<EOF > "$TMP/qemu/$1.dcf"
 name = smoke-$1
@@ -84,33 +122,33 @@ vm {
 provisioners = ["echo baked"]
 EOF
 }
+# qemu_build TOOL_PATH ARGS...: draw build in $TMP/qemu with only TOOL_PATH on PATH.
+qemu_build() { local tools="$1"; shift; (cd "$TMP/qemu" && PATH="$tools" "$DRAW" build "$@"); }
 qemu_recipe noimg "$TMP/qemu/base.qcow2"
-if OUT=$(cd "$TMP/qemu" && PATH="$TMP/qemu/nobin" "$DRAW" build noimg.dcf 2>&1); then fail "qemu build without qemu-img succeeded: $OUT"; fi
-echo "$OUT" | grep "requires \`qemu-img\`" >/dev/null || fail "unexpected qemu error: $OUT"
-[ ! -e "$TMP/qemu/out/noimg.qcow2" ] || fail "a file was written to the qcow2 path without qemu-img"
-[ ! -e "$TMP/qemu/generated/noimg.dcf" ] || fail "an output DCF was written for a failed qemu build"
+expect_fail "qemu build without qemu-img" "requires \`qemu-img\`" qemu_build "$TMP/qemu/nobin" noimg.dcf
+no_file "$TMP/qemu/out/noimg.qcow2" "a file was written to the qcow2 path without qemu-img"
+no_file "$TMP/qemu/generated/noimg.dcf" "an output DCF was written for a failed qemu build"
 qemu_recipe nobase "$TMP/qemu/missing.qcow2"
-if OUT=$(cd "$TMP/qemu" && PATH="$TMP/qemu/bin" "$DRAW" build nobase.dcf 2>&1); then fail "qemu build without its base image succeeded: $OUT"; fi
-echo "$OUT" | grep "base image '$TMP/qemu/missing.qcow2' does not exist" >/dev/null || fail "unexpected qemu error: $OUT"
-[ ! -e "$TMP/qemu/out/nobase.qcow2" ] || fail "a file was written to the qcow2 path without a base image"
+expect_fail "qemu build without its base image" "base image '$TMP/qemu/missing.qcow2' does not exist" qemu_build "$TMP/qemu/bin" nobase.dcf
+no_file "$TMP/qemu/out/nobase.qcow2" "a file was written to the qcow2 path without a base image"
 # A dry run writes nothing: an existing output_dcf (the handoff file dam reads) stays byte-identical,
 # and the DCF a build would write is printed instead.
 mkdir -p "$TMP/qemu/generated"
 printf 'ARTIFACT_ID = "real-disk"\n' > "$TMP/qemu/generated/noimg.dcf"
-OUT=$(cd "$TMP/qemu" && PATH="$TMP/qemu/nobin" "$DRAW" build noimg.dcf --dry-run)
+OUT=$(qemu_build "$TMP/qemu/nobin" noimg.dcf --dry-run)
 echo "$OUT" | grep "^dry-run:" >/dev/null || fail "unexpected dry-run output: $OUT"
 echo "$OUT" | grep "dry run: not writing $TMP/qemu/generated/noimg.dcf" >/dev/null || fail "dry run did not say what it would write: $OUT"
 echo "$OUT" | grep 'ARTIFACT_ID = "dry-run-qemu-' >/dev/null || fail "dry run did not print the would-be DCF: $OUT"
 [ "$(cat "$TMP/qemu/generated/noimg.dcf")" = 'ARTIFACT_ID = "real-disk"' ] || fail "--dry-run overwrote output_dcf"
-[ ! -e "$TMP/qemu/out/noimg.qcow2" ] || fail "--dry-run wrote to the qcow2 path"
-[ ! -e "$TMP/qemu/.draw/smoke-noimg.sbom.json" ] || fail "--dry-run wrote an SBOM"
+no_file "$TMP/qemu/out/noimg.qcow2" "--dry-run wrote to the qcow2 path"
+no_file "$TMP/qemu/.draw/smoke-noimg.sbom.json" "--dry-run wrote an SBOM"
 # Only an explicit --emit-dcf PATH is written.
-(cd "$TMP/qemu" && PATH="$TMP/qemu/nobin" "$DRAW" build noimg.dcf --dry-run --emit-dcf "$TMP/qemu/dry.dcf" | grep "emitted artifact DCF -> $TMP/qemu/dry.dcf" >/dev/null)
+qemu_build "$TMP/qemu/nobin" noimg.dcf --dry-run --emit-dcf "$TMP/qemu/dry.dcf" | grep "emitted artifact DCF -> $TMP/qemu/dry.dcf" >/dev/null
 grep -q 'ARTIFACT_ID = "dry-run-qemu-' "$TMP/qemu/dry.dcf"
 rm -f "$TMP/qemu/generated/noimg.dcf"
 qemu_recipe ok "$TMP/qemu/base.qcow2"
-(cd "$TMP/qemu" && PATH="$TMP/qemu/bin" "$DRAW" build ok.dcf | grep "^built: " >/dev/null)
-[ "$(cat "$TMP/qemu/out/ok.qcow2")" = "$(printf 'QFI\373stub-overlay')" ] || fail "the qcow2 is not the disk qemu-img made"
+qemu_build "$TMP/qemu/bin" ok.dcf | grep "^built: " >/dev/null
+[ "$(cat "$TMP/qemu/out/ok.qcow2")" = "$STUB_DISK" ] || fail "the qcow2 is not the disk qemu-img made"
 grep -q "ARTIFACT_ID = \"$TMP/qemu/out/ok.qcow2\"" "$TMP/qemu/generated/ok.dcf"
 # vm.boot: the build succeeds only when the guest reports a successful provisioning run on its serial
 # console (qemu exits 0 after poweroff either way). The stub qemu writes bootbin/console as the
@@ -128,18 +166,21 @@ while [ $# -gt 0 ]; do if [ "$1" = -serial ]; then s="${2#file:}"; fi; shift; do
 while IFS= read -r line; do printf '%s\n' "$line"; done < "${0%/*}/console" > "$s"
 EOF
 chmod +x "$TMP/qemu/bootbin/genisoimage" "$TMP/qemu/bootbin/qemu-system-x86_64"
+console() { printf '%s\n' "$1" > "$TMP/qemu/bootbin/console"; }
 qemu_recipe boot "$TMP/qemu/base.qcow2"
-sed -e 's#^  output_path = #  boot = true, output_path = #' "$TMP/qemu/boot.dcf" > "$TMP/qemu/boot.tmp" && mv "$TMP/qemu/boot.tmp" "$TMP/qemu/boot.dcf"
-if OUT=$(printf '%s\n' "draw-provision-result: failed exit=100" > "$TMP/qemu/bootbin/console"; cd "$TMP/qemu" && PATH="$TMP/qemu/bootbin" "$DRAW" build boot.dcf 2>&1); then fail "qemu boot with failed provisioning succeeded: $OUT"; fi
-echo "$OUT" | grep "provisioning failed in the QEMU boot (draw-provision-result: failed exit=100" >/dev/null || fail "unexpected qemu error: $OUT"
-[ ! -e "$TMP/qemu/out/boot.qcow2" ] && [ ! -e "$TMP/qemu/out/boot.qcow2.partial" ] || fail "a failed provisioning boot left a disk"
-if OUT=$(printf '%s\n' "reboot: Power down" > "$TMP/qemu/bootbin/console"; cd "$TMP/qemu" && PATH="$TMP/qemu/bootbin" "$DRAW" build boot.dcf 2>&1); then fail "qemu boot without a provisioning result succeeded: $OUT"; fi
-echo "$OUT" | grep "ended without reporting a provisioning result" >/dev/null || fail "unexpected qemu error: $OUT"
-[ ! -e "$TMP/qemu/out/boot.qcow2" ] || fail "a boot without a provisioning result left a disk"
-(printf '%s\n' "draw-provision-result: ok exit=0" > "$TMP/qemu/bootbin/console"; cd "$TMP/qemu" && PATH="$TMP/qemu/bootbin" "$DRAW" build boot.dcf | grep "^built: " >/dev/null) || fail "qemu boot with successful provisioning failed"
+edit_file "$TMP/qemu/boot.dcf" -e 's#^  output_path = #  boot = true, output_path = #'
+console "draw-provision-result: failed exit=100"
+expect_fail "qemu boot with failed provisioning" "provisioning failed in the QEMU boot (draw-provision-result: failed exit=100" qemu_build "$TMP/qemu/bootbin" boot.dcf
+no_file "$TMP/qemu/out/boot.qcow2" "a failed provisioning boot left a disk"
+no_file "$TMP/qemu/out/boot.qcow2.partial" "a failed provisioning boot left a partial disk"
+console "reboot: Power down"
+expect_fail "qemu boot without a provisioning result" "ended without reporting a provisioning result" qemu_build "$TMP/qemu/bootbin" boot.dcf
+no_file "$TMP/qemu/out/boot.qcow2" "a boot without a provisioning result left a disk"
+console "draw-provision-result: ok exit=0"
+qemu_build "$TMP/qemu/bootbin" boot.dcf | grep "^built: " >/dev/null || fail "qemu boot with successful provisioning failed"
 [ -e "$TMP/qemu/out/boot.qcow2" ] || fail "the provisioned disk is missing"
 
-echo "==> 2c. DigitalOcean custom image: qemu boot -> flattened qcow2 -> Spaces -> POST /v2/images"
+echo "==> 3. DigitalOcean custom image: qemu boot -> flattened qcow2 -> Spaces -> POST /v2/images"
 # A mock DigitalOcean API (path prefix = scenario) and Spaces (bucket = scenario) on one port.
 python3 - "$TMP/do-mock.log" <<'PY' &
 import json, sys
@@ -163,6 +204,8 @@ class H(BaseHTTPRequestHandler):
         body = self.rfile.read(n).decode("utf-8", "replace") if n else ""
         auth = self.headers.get("Authorization", "")
         sc, _, rest = self.path.lstrip("/").partition("/")
+        if sc == "ready":
+            return self.reply(200)
         log.write(f"{method} {self.path} body={body[:2000]}\n")
         if rest.startswith("v2/images"):
             if auth != "Bearer dop_v1_smoketoken":
@@ -193,8 +236,8 @@ class H(BaseHTTPRequestHandler):
 HTTPServer(("127.0.0.1", 19812), H).serve_forever()
 PY
 DO_MOCK_PID=$!
-sleep 0.5
-printf '%s\n' "draw-provision-result: ok exit=0" > "$TMP/qemu/bootbin/console"
+wait_port 19812 /ready
+console "draw-provision-result: ok exit=0"
 cat <<EOF > "$TMP/qemu/do-ok.dcf"
 name = smoke-do-ok
 target = do_image
@@ -215,24 +258,25 @@ EOF
 do_variant() { # scenario, wait_secs
   sed -e "s/do-ok/do-$1/g" -e "s#spaces_bucket = \"ok\"#spaces_bucket = \"$1\"#" -e "s#19812/ok\"#19812/$1\"#" -e "s#^  boot = true#  boot = true, wait_secs = $2#" "$TMP/qemu/do-ok.dcf" > "$TMP/qemu/do-$1.dcf"
 }
-do_build() { # recipe; prints the build's output. The credentials are set for this command only.
+do_build() { # recipe; the credentials are set for this command only.
   (cd "$TMP/qemu" && PATH="$TMP/qemu/bootbin" DIGITALOCEAN_TOKEN=dop_v1_smoketoken SPACES_ACCESS_KEY_ID=SMOKEKEYID SPACES_SECRET_ACCESS_KEY=SMOKESECRET "$DRAW" build "$1" 2>&1)
 }
 no_secrets() { # output
   if printf '%s' "$1" | grep -e dop_v1_smoketoken -e SMOKESECRET -e SMOKEKEYID -e X-Amz-Signature >/dev/null; then fail "a credential or presigned URL leaked into draw's output: $1"; fi
 }
 # Without credentials nothing is built, uploaded or written.
-if OUT=$(cd "$TMP/qemu" && env -u DIGITALOCEAN_TOKEN -u DIGITALOCEAN_ACCESS_TOKEN -u SPACES_ACCESS_KEY_ID -u SPACES_SECRET_ACCESS_KEY PATH="$TMP/qemu/bootbin" "$DRAW" build do-ok.dcf 2>&1); then fail "do_image build without credentials succeeded: $OUT"; fi
-echo "$OUT" | grep "requires DIGITALOCEAN_TOKEN, SPACES_ACCESS_KEY_ID, SPACES_SECRET_ACCESS_KEY in the environment" >/dev/null || fail "unexpected do_image error: $OUT"
+nocred_build() { (cd "$TMP/qemu" && env -u DIGITALOCEAN_TOKEN -u SPACES_ACCESS_KEY_ID -u SPACES_SECRET_ACCESS_KEY PATH="$TMP/qemu/bootbin" "$DRAW" build do-ok.dcf); }
+expect_fail "do_image build without credentials" "requires DIGITALOCEAN_TOKEN, SPACES_ACCESS_KEY_ID, SPACES_SECRET_ACCESS_KEY in the environment" nocred_build
 [ ! -s "$TMP/do-mock.log" ] || fail "a build without credentials called the API"
-[ ! -e "$TMP/qemu/out/do-ok.qcow2" ] || fail "a build without credentials wrote a disk"
+no_file "$TMP/qemu/out/do-ok.qcow2" "a build without credentials wrote a disk"
 # Happy path: one PUT, the import from a presigned URL, the upload deleted once the image is available.
 OUT=$(do_build do-ok.dcf) || fail "do_image build failed: $OUT"
 no_secrets "$OUT"
 grep -q 'ARTIFACT_ID = "424242"' "$TMP/qemu/generated/do-ok.dcf" || fail "the output DCF does not name the image id"
 grep -q 'TARGET = "do_image"' "$TMP/qemu/generated/do-ok.dcf"
-[ "$(cat "$TMP/qemu/out/do-ok.qcow2")" = "$(printf 'QFI\373stub-overlay')" ] || fail "the flattened disk is not what qemu-img convert wrote"
-[ ! -e "$TMP/qemu/out/do-ok.qcow2.overlay.partial" ] && [ ! -e "$TMP/qemu/out/do-ok.qcow2.partial" ] || fail "intermediate disks were left behind"
+[ "$(cat "$TMP/qemu/out/do-ok.qcow2")" = "$STUB_DISK" ] || fail "the flattened disk is not what qemu-img convert wrote"
+no_file "$TMP/qemu/out/do-ok.qcow2.overlay.partial" "the overlay was left behind"
+no_file "$TMP/qemu/out/do-ok.qcow2.partial" "a partial disk was left behind"
 grep "^PUT /ok/draw/cloudlab-[0-9a-f]*-[0-9]*t[0-9]*z-[0-9a-f]*\.qcow2 " "$TMP/do-mock.log" >/dev/null || fail "the disk was not uploaded to Spaces under a per-build key"
 grep '^POST /ok/v2/images body=.*"url":"http://127.0.0.1:19812/ok/draw/cloudlab-[0-9a-z-]*\.qcow2?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=SMOKEKEYID%2F' "$TMP/do-mock.log" >/dev/null || fail "the image was not imported from a presigned URL"
 grep '^POST /ok/v2/images body=.*"region":"nyc3","distribution":"Ubuntu"' "$TMP/do-mock.log" >/dev/null || fail "the import did not name region and distribution"
@@ -256,11 +300,11 @@ if seed_wrapper smoke-do-raw | grep -e "cloud-init clean" -e machine-id -e ssh_h
 DO_SUM=$(cksum < "$TMP/qemu/generated/do-ok.dcf")
 DO_LINES=$(wc -l < "$TMP/do-mock.log")
 rm -f "$TMP/qemu/out/do-ok.qcow2"
-OUT=$(cd "$TMP/qemu" && PATH="$TMP/qemu/nobin" "$DRAW" build do-ok.dcf --dry-run)
+OUT=$(qemu_build "$TMP/qemu/nobin" do-ok.dcf --dry-run)
 echo "$OUT" | grep 'ARTIFACT_ID = "dry-run-do_image-' >/dev/null || fail "dry run did not print the would-be DCF: $OUT"
-[ "$(cksum < "$TMP/qemu/generated/do-ok.dcf")" = "$DO_SUM" ] || fail "--dry-run overwrote the do_image handoff file"
+same_sum "$TMP/qemu/generated/do-ok.dcf" "$DO_SUM" "--dry-run overwrote the do_image handoff file"
 [ "$(wc -l < "$TMP/do-mock.log")" = "$DO_LINES" ] || fail "--dry-run called the DigitalOcean API or Spaces"
-[ ! -e "$TMP/qemu/out/do-ok.qcow2" ] || fail "--dry-run wrote a disk"
+no_file "$TMP/qemu/out/do-ok.qcow2" "--dry-run wrote a disk"
 # The image poll answers 503 twice, then available: the build succeeds.
 do_variant flaky 60
 OUT=$(do_build do-flaky.dcf) || fail "do_image build with transient API errors failed: $OUT"
@@ -268,26 +312,24 @@ grep -q 'ARTIFACT_ID = "424242"' "$TMP/qemu/generated/do-flaky.dcf"
 [ "$(grep -c "^GET /flaky/v2/images/424242 " "$TMP/do-mock.log")" -ge 3 ] || fail "image poll errors were not retried"
 # The import fails: the image and the upload are deleted, and nothing is left behind.
 do_variant importfail 60
-if OUT=$(do_build do-importfail.dcf); then fail "do_image build with a failed import succeeded: $OUT"; fi
+expect_fail "do_image build with a failed import" "DigitalOcean image 424242 failed to import: Unsupported image format; the image and the uploaded object were deleted" do_build do-importfail.dcf
 no_secrets "$OUT"
-echo "$OUT" | grep "DigitalOcean image 424242 failed to import: Unsupported image format; the image and the uploaded object were deleted" >/dev/null || fail "unexpected do_image error: $OUT"
 grep -q "^DELETE /importfail/v2/images/424242 " "$TMP/do-mock.log" || fail "the failed image was not deleted"
 grep -q "^DELETE /importfail/draw/cloudlab-" "$TMP/do-mock.log" || fail "the upload of a failed import was not deleted"
-[ ! -e "$TMP/qemu/generated/do-importfail.dcf" ] || fail "an output DCF was written for a failed import"
-[ ! -e "$TMP/qemu/out/do-importfail.qcow2" ] || fail "a failed import left a disk"
+no_file "$TMP/qemu/generated/do-importfail.dcf" "an output DCF was written for a failed import"
+no_file "$TMP/qemu/out/do-importfail.qcow2" "a failed import left a disk"
 # The image poll keeps failing: the build fails at the deadline and cleans up.
 do_variant down 1
-if OUT=$(do_build do-down.dcf); then fail "do_image build whose image never became available succeeded: $OUT"; fi
+expect_fail "do_image build whose image never became available" "DigitalOcean image 424242 did not become available within 1s (last: DigitalOcean GET image HTTP 503" do_build do-down.dcf
 no_secrets "$OUT"
-echo "$OUT" | grep "DigitalOcean image 424242 did not become available within 1s (last: DigitalOcean GET image HTTP 503" >/dev/null || fail "unexpected do_image error: $OUT"
 grep -q "^DELETE /down/v2/images/424242 " "$TMP/do-mock.log" || fail "the unfinished image was not deleted"
 grep -q "^DELETE /down/draw/cloudlab-" "$TMP/do-mock.log" || fail "the upload was not deleted"
-[ ! -e "$TMP/qemu/generated/do-down.dcf" ] || fail "an output DCF was written for an image that never became available"
-[ ! -e "$TMP/qemu/out/do-down.qcow2" ] || fail "a timed-out import left a disk"
+no_file "$TMP/qemu/generated/do-down.dcf" "an output DCF was written for an image that never became available"
+no_file "$TMP/qemu/out/do-down.qcow2" "a timed-out import left a disk"
 # A failed provisioning run uploads nothing.
 do_variant provfail 60
-if OUT=$(printf '%s\n' "draw-provision-result: failed exit=7" > "$TMP/qemu/bootbin/console"; do_build do-provfail.dcf); then fail "do_image build with failed provisioning succeeded: $OUT"; fi
-echo "$OUT" | grep "provisioning failed in the QEMU boot (draw-provision-result: failed exit=7" >/dev/null || fail "unexpected do_image error: $OUT"
+console "draw-provision-result: failed exit=7"
+expect_fail "do_image build with failed provisioning" "provisioning failed in the QEMU boot (draw-provision-result: failed exit=7" do_build do-provfail.dcf
 if grep " /provfail/" "$TMP/do-mock.log" >/dev/null; then fail "a disk whose provisioning failed was uploaded"; fi
 kill "$DO_MOCK_PID" 2>/dev/null || true
 DO_MOCK_PID=""
@@ -299,12 +341,12 @@ if [ -z "$OCI_CLI" ]; then
     echo "no podman or docker found, and DRAW_SMOKE_REQUIRE_OCI=1" >&2
     exit 1
   fi
-  echo "==> 3-8 skipped: no podman or docker on PATH"
+  echo "==> 4-9 skipped: no podman or docker on PATH"
   echo "DRAW SMOKE TEST PASSED (no OCI builder; image sections skipped)"
   exit 0
 fi
 
-echo "==> 3. Real multi-stage Podman OCI build + content-addressed cache HIT + emitted .dcf + SBOM"
+echo "==> 4. Real multi-stage OCI build + emitted .dcf + SPDX SBOM + dry run"
 mkdir -p "$TMP/app"
 echo "payload-v1" > "$TMP/app/data.txt"
 cat <<EOF > "$TMP/app/image.dcf"
@@ -331,31 +373,21 @@ stages = [
   }
 ]
 EOF
-
 (cd "$TMP/app" && "$DRAW" render image.dcf | grep "COPY --from=builder" >/dev/null)
 (cd "$TMP/app" && "$DRAW" build image.dcf)
 OUT=$("$OCI_CLI" run --rm "$IMG_TAG")
-echo "Container output: $OUT"
-[ "$OUT" = "PAYLOAD-V1" ]
-
-# Verify emitted .dcf artifact & SBOM exist
+[ "$OUT" = "PAYLOAD-V1" ] || fail "unexpected container output: $OUT"
 grep -q "IMAGE = \"$IMG_TAG\"" "$TMP/generated/image.dcf"
-[ -f "$TMP/app/.draw/smoke-oci.sbom.json" ]
-
-# Verify 2nd build hits content-addressed cache immediately!
-CACHE_OUT=$(cd "$TMP/app" && "$DRAW" build image.dcf)
-echo "$CACHE_OUT"
-echo "$CACHE_OUT" | grep "cached (up-to-date)" >/dev/null
-
+grep -q '"spdxVersion":"SPDX-2.3"' "$TMP/app/.draw/smoke-oci.sbom.json" || fail "no SPDX 2.3 SBOM"
 # A dry run leaves the handoff file and the SBOM of the real build byte-identical.
 IMG_SUM=$(cksum < "$TMP/generated/image.dcf")
 SBOM_SUM=$(cksum < "$TMP/app/.draw/smoke-oci.sbom.json")
 OUT=$(cd "$TMP/app" && "$DRAW" build image.dcf --dry-run)
 echo "$OUT" | grep 'ARTIFACT_ID = "dry-run-' >/dev/null || fail "dry run did not print the would-be DCF: $OUT"
-[ "$(cksum < "$TMP/generated/image.dcf")" = "$IMG_SUM" ] || fail "--dry-run overwrote the OCI handoff file"
-[ "$(cksum < "$TMP/app/.draw/smoke-oci.sbom.json")" = "$SBOM_SUM" ] || fail "--dry-run overwrote the SBOM"
+same_sum "$TMP/generated/image.dcf" "$IMG_SUM" "--dry-run overwrote the OCI handoff file"
+same_sum "$TMP/app/.draw/smoke-oci.sbom.json" "$SBOM_SUM" "--dry-run overwrote the SBOM"
 
-echo "==> 4. Packer-style AWS AMI (SigV4 + polling) & GCP Image (builder VM + startup-script) baking"
+echo "==> 5. Packer-style AWS AMI (SigV4 + polling) & GCP Image (builder VM + startup-script) baking"
 python3 - "$TMP/mock.log" <<'PY' &
 import base64, json, sys
 from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -370,6 +402,8 @@ class H(BaseHTTPRequestHandler):
         self.send_response(status); self.end_headers()
         self.wfile.write(body if isinstance(body, bytes) else body.encode())
     def do_GET(self):
+        if self.path == "/ready":
+            return self.reply(200, b"")
         log.write(f"GET {self.path}\n")
         if "/serialPort" in self.path:
             text = "startup-script: ==> [draw provisioner 1/1] podman\n"
@@ -434,7 +468,9 @@ class H(BaseHTTPRequestHandler):
 HTTPServer(("127.0.0.1", 19811), H).serve_forever()
 PY
 MOCK_PID=$!
-sleep 0.5
+wait_port 19811 /ready
+aws_build() { (cd "$TMP" && AWS_ACCESS_KEY_ID=AKIATEST AWS_SECRET_ACCESS_KEY=SECRETTEST "$DRAW" build "$@"); }
+gcp_build() { (cd "$TMP" && GCP_ACCESS_TOKEN=ya29.test "$DRAW" build "$@"); }
 
 cat <<EOF > "$TMP/aws_ami.dcf"
 name = smoke-ami
@@ -452,24 +488,23 @@ provisioners = [
   { kind = desk_agent, version = "0.7.0" }
 ]
 EOF
-
-(cd "$TMP" && AWS_ACCESS_KEY_ID=AKIATEST AWS_SECRET_ACCESS_KEY=SECRETTEST "$DRAW" build aws_ami.dcf --sign --key "$TMP/ci.key")
+aws_build aws_ami.dcf --sign --key "$TMP/ci.key"
 grep -q 'ARTIFACT_ID = "ami-draw999"' "$TMP/generated/ami.dcf"
 # A VM image is signed by its image id.
-(cd "$TMP" && "$DRAW" verify .draw/smoke-ami.sig.json --pub "$TMP/ci.key.pub" | grep "digest=ami-draw999" >/dev/null)
+verify_ami() { (cd "$TMP" && "$DRAW" verify .draw/smoke-ami.sig.json --pub "$TMP/ci.key.pub" | grep "digest=ami-draw999" >/dev/null); }
+verify_ami || fail "the AMI signature does not cover its image id"
 grep -q "AWS4-HMAC-SHA256" "$TMP/mock.log"
 grep -q "Action=DescribeInstances" "$TMP/mock.log"
 grep -q "Action=DescribeImages" "$TMP/mock.log"
 grep -q "InstanceInitiatedShutdownBehavior=stop" "$TMP/mock.log"
-
 # A dry run leaves the real handoff file byte-identical (and contacts no cloud).
 AMI_SUM=$(cksum < "$TMP/generated/ami.dcf")
 MOCK_LINES=$(wc -l < "$TMP/mock.log")
 OUT=$(cd "$TMP" && "$DRAW" build aws_ami.dcf --dry-run --sign --key "$TMP/ci.key")
-[ "$(cksum < "$TMP/generated/ami.dcf")" = "$AMI_SUM" ] || fail "--dry-run overwrote the AMI handoff file"
+same_sum "$TMP/generated/ami.dcf" "$AMI_SUM" "--dry-run overwrote the AMI handoff file"
 echo "$OUT" | grep 'ARTIFACT_ID = "dry-run-aws_ami-' >/dev/null || fail "dry run did not print the would-be DCF: $OUT"
 [ "$(wc -l < "$TMP/mock.log")" = "$MOCK_LINES" ] || fail "--dry-run called the cloud API"
-(cd "$TMP" && "$DRAW" verify .draw/smoke-ami.sig.json --pub "$TMP/ci.key.pub" | grep "digest=ami-draw999" >/dev/null) || fail "--dry-run disturbed the signed build's files"
+verify_ami || fail "--dry-run disturbed the signed build's files"
 
 cat <<EOF > "$TMP/gcp_img.dcf"
 name = smoke-gcp
@@ -486,7 +521,7 @@ provisioners = [
   { kind = podman }
 ]
 EOF
-(cd "$TMP" && GCP_ACCESS_TOKEN=ya29.test "$DRAW" build gcp_img.dcf)
+gcp_build gcp_img.dcf
 grep -q 'ARTIFACT_ID = "projects/demo-proj/global/images/desk-worker-' "$TMP/generated/gcp.dcf"
 grep -q "DELETE /compute/v1/projects/demo-proj/zones/us-central1-a/instances/" "$TMP/mock.log"
 grep -q "GET /compute/v1/projects/demo-proj/global/images/desk-worker-" "$TMP/mock.log" || fail "the GCP image was not polled until READY"
@@ -495,14 +530,12 @@ if grep "POST /compute/v1/projects/demo-proj/zones/us-central1-a/instances/.*/st
 # A cloud that returns no image id, or no builder VM, fails the build; draw never invents an id or
 # images the unprovisioned base instead.
 sed -e 's/smoke-ami/smoke-noami/' -e 's#generated/ami.dcf#generated/noami.dcf#' -e 's#19811"#19811/noami/"#' "$TMP/aws_ami.dcf" > "$TMP/noami.dcf"
-if OUT=$(cd "$TMP" && AWS_ACCESS_KEY_ID=AKIATEST AWS_SECRET_ACCESS_KEY=SECRETTEST "$DRAW" build noami.dcf 2>&1); then fail "AMI build without an image id succeeded: $OUT"; fi
-echo "$OUT" | grep "CreateImage returned no imageId" >/dev/null || fail "unexpected AMI error: $OUT"
-[ ! -e "$TMP/generated/noami.dcf" ] || fail "an output DCF was written for an AMI that does not exist"
+expect_fail "AMI build without an image id" "CreateImage returned no imageId" aws_build noami.dcf
+no_file "$TMP/generated/noami.dcf" "an output DCF was written for an AMI that does not exist"
 grep "POST /noami/ .*Action=TerminateInstances" "$TMP/mock.log" >/dev/null || fail "the builder instance was not terminated"
 sed -e 's/smoke-gcp/smoke-gcp-broken/' -e 's#generated/gcp.dcf#generated/gcp-broken.dcf#' -e 's/demo-proj/broken-proj/' "$TMP/gcp_img.dcf" > "$TMP/gcp_broken.dcf"
-if OUT=$(cd "$TMP" && GCP_ACCESS_TOKEN=ya29.test "$DRAW" build gcp_broken.dcf 2>&1); then fail "GCP build without a builder VM succeeded: $OUT"; fi
-echo "$OUT" | grep "GCP create builder VM HTTP 403" >/dev/null || fail "unexpected GCP error: $OUT"
-[ ! -e "$TMP/generated/gcp-broken.dcf" ] || fail "an output DCF was written for an unbaked GCP image"
+expect_fail "GCP build without a builder VM" "GCP create builder VM HTTP 403" gcp_build gcp_broken.dcf
+no_file "$TMP/generated/gcp-broken.dcf" "an output DCF was written for an unbaked GCP image"
 if grep "POST /compute/v1/projects/broken-proj/global/images" "$TMP/mock.log" >/dev/null; then fail "imaged the unprovisioned base image"; fi
 
 # Only a builder that finished provisioning is imaged, and only an available image is a result.
@@ -515,47 +548,42 @@ gcp_variant() { # name, project, wait_secs
 }
 # DescribeImages answers 500 twice, then available: the build succeeds.
 aws_variant flaky flaky 60
-(cd "$TMP" && AWS_ACCESS_KEY_ID=AKIATEST AWS_SECRET_ACCESS_KEY=SECRETTEST "$DRAW" build flaky.dcf >/dev/null) || fail "AMI build with transient DescribeImages errors failed"
+aws_build flaky.dcf >/dev/null || fail "AMI build with transient DescribeImages errors failed"
 grep -q 'ARTIFACT_ID = "ami-draw999"' "$TMP/generated/flaky.dcf"
 [ "$(grep -c "POST /flaky/ .*Action=DescribeImages" "$TMP/mock.log")" -ge 3 ] || fail "DescribeImages errors were not retried"
 # DescribeImages keeps failing: the build fails at the deadline, terminates the builder and deregisters the AMI.
 aws_variant imgdown imgdown 1
-if OUT=$(cd "$TMP" && AWS_ACCESS_KEY_ID=AKIATEST AWS_SECRET_ACCESS_KEY=SECRETTEST "$DRAW" build imgdown.dcf 2>&1); then fail "AMI build whose AMI never became available succeeded: $OUT"; fi
-echo "$OUT" | grep "did not become available within 1s (last: DescribeImages HTTP 503" >/dev/null || fail "unexpected AMI error: $OUT"
-[ ! -e "$TMP/generated/imgdown.dcf" ] || fail "an output DCF was written for an AMI that is not available"
+expect_fail "AMI build whose AMI never became available" "did not become available within 1s (last: DescribeImages HTTP 503" aws_build imgdown.dcf
+no_file "$TMP/generated/imgdown.dcf" "an output DCF was written for an AMI that is not available"
 grep "POST /imgdown/ .*Action=TerminateInstances" "$TMP/mock.log" >/dev/null || fail "the builder instance was not terminated"
 grep "POST /imgdown/ .*Action=DeregisterImage" "$TMP/mock.log" >/dev/null || fail "the unavailable AMI was not deregistered"
-# A failed AMI fails the build.
+# A failed AMI fails the build, and is deregistered with its snapshots deleted.
 aws_variant amifail amifail 60
-if OUT=$(cd "$TMP" && AWS_ACCESS_KEY_ID=AKIATEST AWS_SECRET_ACCESS_KEY=SECRETTEST "$DRAW" build amifail.dcf 2>&1); then fail "AMI build with a failed AMI succeeded: $OUT"; fi
-echo "$OUT" | grep "entered failed state: snapshot failed" >/dev/null || fail "unexpected AMI error: $OUT"
+expect_fail "AMI build with a failed AMI" "entered failed state: snapshot failed" aws_build amifail.dcf
+echo "$OUT" | grep "the AMI deregistered with its snapshots deleted" >/dev/null || fail "unexpected AMI error: $OUT"
 grep "POST /amifail/ .*Action=DeregisterImage" "$TMP/mock.log" >/dev/null || fail "the failed AMI was not deregistered"
 grep "POST /amifail/ .*Action=DeleteSnapshot&Version=2016-11-15&SnapshotId=snap-draw1" "$TMP/mock.log" >/dev/null || fail "the failed AMI's snapshot snap-draw1 was not deleted"
 grep "POST /amifail/ .*Action=DeleteSnapshot&Version=2016-11-15&SnapshotId=snap-draw2" "$TMP/mock.log" >/dev/null || fail "the failed AMI's snapshot snap-draw2 was not deleted"
-echo "$OUT" | grep "the AMI deregistered with its snapshots deleted" >/dev/null || fail "unexpected AMI error: $OUT"
+no_file "$TMP/generated/amifail.dcf" "an output DCF was written for a failed AMI"
 # A snapshot that cannot be deleted is reported after the original error.
 aws_variant snapfail snapfail 60
-if OUT=$(cd "$TMP" && AWS_ACCESS_KEY_ID=AKIATEST AWS_SECRET_ACCESS_KEY=SECRETTEST "$DRAW" build snapfail.dcf 2>&1); then fail "AMI build with a failed AMI succeeded: $OUT"; fi
-echo "$OUT" | grep "entered failed state: snapshot failed; cleanup failed: DeleteSnapshot snap-draw2 HTTP 400" >/dev/null || fail "unexpected AMI cleanup error: $OUT"
-[ ! -e "$TMP/generated/amifail.dcf" ] || fail "an output DCF was written for a failed AMI"
+expect_fail "AMI build with an undeletable snapshot" "entered failed state: snapshot failed; cleanup failed: DeleteSnapshot snap-draw2 HTTP 400" aws_build snapfail.dcf
 # A GCP builder still provisioning when the wait ends is deleted, never imaged.
 gcp_variant gcp-busy busy-proj 1
-if OUT=$(cd "$TMP" && GCP_ACCESS_TOKEN=ya29.test "$DRAW" build gcp-busy.dcf 2>&1); then fail "GCP build of a builder still provisioning succeeded: $OUT"; fi
-echo "$OUT" | grep "did not finish provisioning within 1s (last: VM status RUNNING)" >/dev/null || fail "unexpected GCP error: $OUT"
+expect_fail "GCP build of a builder still provisioning" "did not finish provisioning within 1s (last: VM status RUNNING)" gcp_build gcp-busy.dcf
 if grep "POST /compute/v1/projects/busy-proj/global/images" "$TMP/mock.log" >/dev/null; then fail "imaged a builder that was still provisioning"; fi
 grep -q "DELETE /compute/v1/projects/busy-proj/zones/us-central1-a/instances/" "$TMP/mock.log" || fail "the builder VM was not deleted"
-[ ! -e "$TMP/generated/gcp-busy.dcf" ] || fail "an output DCF was written for an unfinished GCP image"
+no_file "$TMP/generated/gcp-busy.dcf" "an output DCF was written for an unfinished GCP image"
 # A provisioning failure reported on the serial console fails the build without waiting out the deadline.
 gcp_variant gcp-failprov failprov-proj 60
-if OUT=$(cd "$TMP" && GCP_ACCESS_TOKEN=ya29.test "$DRAW" build gcp-failprov.dcf 2>&1); then fail "GCP build with failed provisioning succeeded: $OUT"; fi
-echo "$OUT" | grep "provisioning failed on builder VM .*(draw-provision-result: failed exit=100)" >/dev/null || fail "unexpected GCP error: $OUT"
+expect_fail "GCP build with failed provisioning" "provisioning failed on builder VM .*(draw-provision-result: failed exit=100)" gcp_build gcp-failprov.dcf
 if grep "POST /compute/v1/projects/failprov-proj/global/images" "$TMP/mock.log" >/dev/null; then fail "imaged a builder whose provisioning failed"; fi
 grep -q "DELETE /compute/v1/projects/failprov-proj/zones/us-central1-a/instances/" "$TMP/mock.log" || fail "the builder VM was not deleted"
 
-echo "==> 5. SPDX 2.3 SBOM + Pure-Dyn Ed25519 sign/verify + parallel draw bake"
-grep -q '"spdxVersion":"SPDX-2.3"' "$TMP/app/.draw/smoke-oci.sbom.json"
+echo "==> 6. Pure-Dyn Ed25519 sign/verify + parallel draw bake"
 (cd "$TMP/app" && "$DRAW" sign image.dcf --key "$TMP/ci.key")
-(cd "$TMP/app" && "$DRAW" verify .draw/smoke-oci.sig.json --pub "$TMP/ci.key.pub" | grep "VERIFIED:" >/dev/null)
+verify_oci() { (cd "$TMP/app" && "$DRAW" verify .draw/smoke-oci.sig.json "$@"); }
+verify_oci --pub "$TMP/ci.key.pub" | grep "VERIFIED:" >/dev/null
 
 cat <<EOF > "$TMP/bake.dcf"
 name = smoke-bake
@@ -573,8 +601,8 @@ EOF
 IMG_SUM=$(cksum < "$TMP/generated/image.dcf")
 AMI_SUM=$(cksum < "$TMP/generated/ami.dcf")
 (cd "$TMP" && "$DRAW" bake bake.dcf --dry-run --sign --key "$TMP/ci.key" | grep "bake 'smoke-bake' complete (2 target(s))" >/dev/null)
-[ "$(cksum < "$TMP/generated/image.dcf")" = "$IMG_SUM" ] || fail "bake --dry-run overwrote the OCI handoff file"
-[ "$(cksum < "$TMP/generated/ami.dcf")" = "$AMI_SUM" ] || fail "bake --dry-run overwrote the AMI handoff file"
+same_sum "$TMP/generated/image.dcf" "$IMG_SUM" "bake --dry-run overwrote the OCI handoff file"
+same_sum "$TMP/generated/ami.dcf" "$AMI_SUM" "bake --dry-run overwrote the AMI handoff file"
 
 # Two targets building one recipe in parallel each get their own Containerfile, signature and SBOM.
 cat <<EOF > "$TMP/bake2.dcf"
@@ -596,27 +624,25 @@ for t in a b; do
   grep "draw-smoke-bake-$t-" "$TMP/.draw/smoke-oci.$t.sig.json" >/dev/null
 done
 
-echo "==> 6. Supply-chain hardening: trust root, signed SBOM, cache key, context hash, sbom gate"
+echo "==> 7. Supply-chain hardening: trust root, signed SBOM, cache key, context hash, verify checks, sbom gate"
 # verify never trusts the key embedded in the signature: no --pub, no verify.
-if OUT=$(cd "$TMP/app" && "$DRAW" verify .draw/smoke-oci.sig.json 2>&1); then fail "verify without --pub passed"; fi
-echo "$OUT" | grep "no trusted public key" >/dev/null
-(cd "$TMP/app" && DRAW_PUB_KEY="$TMP/ci.key.pub" "$DRAW" verify .draw/smoke-oci.sig.json | grep "VERIFIED:" >/dev/null)
+expect_fail "verify without --pub" "no trusted public key" verify_oci
+DRAW_PUB_KEY="$TMP/ci.key.pub" verify_oci | grep "VERIFIED:" >/dev/null
 # A signed SBOM that is missing fails verify unless --skip-sbom.
 mv "$TMP/app/.draw/smoke-oci.sbom.json" "$TMP/sbom.bak"
-if OUT=$(cd "$TMP/app" && "$DRAW" verify .draw/smoke-oci.sig.json --pub "$TMP/ci.key.pub" 2>&1); then fail "verify passed with the signed SBOM missing"; fi
-echo "$OUT" | grep "was not found" >/dev/null
-(cd "$TMP/app" && "$DRAW" verify .draw/smoke-oci.sig.json --pub "$TMP/ci.key.pub" --skip-sbom | grep "sbom=skipped" >/dev/null)
+expect_fail "verify with the signed SBOM missing" "was not found" verify_oci --pub "$TMP/ci.key.pub"
+verify_oci --pub "$TMP/ci.key.pub" --skip-sbom | grep "sbom=skipped" >/dev/null
 mv "$TMP/sbom.bak" "$TMP/app/.draw/smoke-oci.sbom.json"
 # A stale .pub next to the signing key is regenerated.
 echo "c3RhbGU=" > "$TMP/ci.key.pub"
 (cd "$TMP/app" && "$DRAW" sign image.dcf --key "$TMP/ci.key" >/dev/null)
-(cd "$TMP/app" && "$DRAW" verify .draw/smoke-oci.sig.json --pub "$TMP/ci.key.pub" | grep "VERIFIED:" >/dev/null)
+verify_oci --pub "$TMP/ci.key.pub" | grep "VERIFIED:" >/dev/null || fail "the stale .pub was not regenerated"
 # Signing needs a real image digest.
 sed "s#$IMG_TAG#localhost/draw-smoke-never-built-$$:v1#" "$TMP/app/image.dcf" > "$TMP/app/unbuilt.dcf"
 if (cd "$TMP/app" && "$DRAW" sign unbuilt.dcf --key "$TMP/ci.key" >/dev/null 2>&1); then fail "signed an image that does not exist"; fi
 rm -f "$TMP/app/unbuilt.dcf"
 
-# --arg and --platform are part of the cache key.
+# A rebuild of an unchanged recipe is a cache hit; --arg and --platform are part of the cache key.
 build_status() { (cd "$TMP/app" && "$DRAW" build image.dcf "$@" 2>&1 | grep -o "cached (up-to-date)\|^built: " || true); }
 [ "$(build_status)" = "cached (up-to-date)" ] || fail "plain rebuild not cached"
 [ "$(build_status --arg SMOKE=1)" = "built: " ] || fail "--arg reused the plain build"
@@ -653,6 +679,13 @@ echo two > "$TMP/app/logs/sub/deep.log"
 [ "$(build_status)" = "built: " ] || fail "a file the builder copies was cached"
 rm -rf "$TMP/app/.dockerignore" "$TMP/app/logs" "$TMP/app/build" "$TMP/app/current"
 
+# The recipe's verify checks run in the built image: a check whose output lacks `expect` fails the build.
+sed -e "s#localhost/checked-svc:v1#$VERIFIED_TAG#" "$TMP/checks.dcf" > "$TMP/app/verified.dcf"
+verified_build() { (cd "$TMP/app" && "$DRAW" build verified.dcf); }
+verified_build | grep "^built: " >/dev/null || fail "a build whose verify checks pass failed"
+edit_file "$TMP/app/verified.dcf" -e 's/expect = "Linux"/expect = "Plan9"/'
+expect_fail "a build with a failing verify check" "verify check #2 ('uname -s') output did not contain expected 'Plan9'" verified_build
+
 # The recipe sbom gate is case-insensitive, and ssh:// builds (which cannot enforce it) refuse it.
 cat <<EOF > "$TMP/app/gated.dcf"
 name = smoke-gated
@@ -663,10 +696,9 @@ sbom = {
   deny = ["BUSYBOX"]
 }
 EOF
-if OUT=$(cd "$TMP/app" && "$DRAW" build gated.dcf 2>&1); then fail "sbom deny gate passed busybox"; fi
-echo "$OUT" | grep "denied package 'busybox'" >/dev/null
-if OUT=$(cd "$TMP/app" && "$DRAW" build gated.dcf --builder ssh://nobody@127.0.0.1:1 2>&1); then fail "ssh build ignored the policy"; fi
-echo "$OUT" | grep "allow-unenforced-policy" >/dev/null
+gated_build() { (cd "$TMP/app" && "$DRAW" build gated.dcf "$@"); }
+expect_fail "sbom deny gate on busybox" "denied package 'busybox'" gated_build
+expect_fail "ssh build of a gated recipe" "allow-unenforced-policy" gated_build --builder ssh://nobody@127.0.0.1:1
 
 # An ssh:// build sends only what the context hash covers: no ignored files, nothing under .draw/.
 # A fake ssh runs the remote command on this host.
@@ -695,20 +727,18 @@ SENT=$("$OCI_CLI" run --rm "$SSH_TAG" find /ctx)
 echo "$SENT" | grep "/ctx/src/main.c" >/dev/null || fail "ssh build did not send the context"
 if echo "$SENT" | grep "secret.env\|private.pem\|^/ctx/\.draw$\|^/ctx/\.draw/" >/dev/null; then fail "ssh build sent ignored files: $SENT"; fi
 
-echo "==> 7. Registry attachments: push, digest-bound remote verify, replay rejection"
+echo "==> 8. Registry attachments: push, digest-bound remote verify, replay rejection, bearer token auth"
 REG_IMAGE="docker.io/library/registry:2"
 if [ "$(basename "${OCI_CLI:-none}")" = "podman" ] && { "$OCI_CLI" image exists "$REG_IMAGE" || "$OCI_CLI" pull -q "$REG_IMAGE" >/dev/null 2>&1; }; then
-  REG_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+  REG_PORT=$(free_port)
   REG_IMG_V1="localhost:$REG_PORT/smoke/app:v1"
   REG_IMG_V2="localhost:$REG_PORT/smoke/app:v2"
   REG_URL="http://127.0.0.1:$REG_PORT/v2/smoke/app"
+  REG_IMAGES+=("$REG_IMG_V1" "$REG_IMG_V2")
   "$OCI_CLI" run -d --rm --name "$REG_NAME" -p "127.0.0.1:$REG_PORT:5000" "$REG_IMAGE" >/dev/null
   REG_STARTED=1
-  for _ in $(seq 1 50); do
-    if curl -fsS "http://127.0.0.1:$REG_PORT/v2/" >/dev/null 2>&1; then break; fi
-    sleep 0.2
-  done
-  mkdir -p "$TMP/reg"
+  wait_port "$REG_PORT" /v2/
+  mkdir -p "$TMP/reg" "$TMP/elsewhere"
   echo reg-v1 > "$TMP/reg/data.txt"
   cat <<EOF > "$TMP/reg/v1.dcf"
 name = reg-v1
@@ -720,47 +750,120 @@ from = "docker.io/library/alpine:3.20"
 copy = [{ src = data.txt, dst = /data.txt }]
 EOF
   sed -e 's/reg-v1/reg-v2/' -e "s#$REG_IMG_V1#$REG_IMG_V2#" "$TMP/reg/v1.dcf" > "$TMP/reg/v2.dcf"
-  (cd "$TMP/reg" && "$DRAW" build v1.dcf --push --sign --key "$TMP/ci.key" | grep "pushed=true" >/dev/null)
+  reg() { (cd "$TMP/reg" && "$DRAW" "$@"); }
+  # Elsewhere than the signer's checkout, the signed SBOM comes from the image's .spdx attachment.
+  elsewhere() { (cd "$TMP/elsewhere" && "$DRAW" "$@"); }
+  reg build v1.dcf --push --sign --key "$TMP/ci.key" | grep "pushed=true" >/dev/null
   grep "IMAGE_DIGEST = \"localhost:$REG_PORT/smoke/app@sha256:[0-9a-f]\{64\}\"" "$TMP/reg/out/reg-v1.dcf" >/dev/null
   TAGS=$(curl -fsS "$REG_URL/tags/list")
   echo "$TAGS" | grep '"v1.sig"' >/dev/null
   echo "$TAGS" | grep '"v1.att"' >/dev/null
   echo "$TAGS" | grep '"sha256-[0-9a-f]*\.sig"' >/dev/null
-  (cd "$TMP/reg" && "$DRAW" verify "$REG_IMG_V1" --pub "$TMP/ci.key.pub" --no-tls-verify | grep "VERIFIED:" >/dev/null)
-  (cd "$TMP/reg" && "$DRAW" verify "$REG_IMG_V1" --pub "$TMP/ci.key.pub" --no-tls-verify --provenance | grep "VERIFIED (DSSE SLSA v1.0):" >/dev/null)
-  # Elsewhere than the signer's checkout, the signed SBOM comes from the image's .spdx attachment.
-  mkdir -p "$TMP/elsewhere"
-  (cd "$TMP/elsewhere" && "$DRAW" verify "$REG_IMG_V1" --pub "$TMP/ci.key.pub" --no-tls-verify | grep "sbom=SPDX SHA-256 verified" >/dev/null)
-  (cd "$TMP/elsewhere" && "$DRAW" verify "$REG_IMG_V1" --pub "$TMP/ci.key.pub" --no-tls-verify --provenance | grep "VERIFIED (DSSE SLSA v1.0):" >/dev/null)
+  reg verify "$REG_IMG_V1" --pub "$TMP/ci.key.pub" --no-tls-verify | grep "VERIFIED:" >/dev/null
+  reg verify "$REG_IMG_V1" --pub "$TMP/ci.key.pub" --no-tls-verify --provenance | grep "VERIFIED (DSSE SLSA v1.0):" >/dev/null
+  elsewhere verify "$REG_IMG_V1" --pub "$TMP/ci.key.pub" --no-tls-verify | grep "sbom=SPDX SHA-256 verified" >/dev/null
+  elsewhere verify "$REG_IMG_V1" --pub "$TMP/ci.key.pub" --no-tls-verify --provenance | grep "VERIFIED (DSSE SLSA v1.0):" >/dev/null
   # draw sign --push signs what this machine pushed, and only while the tag still points at it.
-  (cd "$TMP/reg" && "$DRAW" sign v1.dcf --push --key "$TMP/ci.key" --no-tls-verify | grep "pushed OCI attestation" >/dev/null)
-  (cd "$TMP/reg" && "$DRAW" sbom v1.dcf --push --no-tls-verify | grep "pushed OCI CycloneDX SBOM" >/dev/null)
+  reg sign v1.dcf --push --key "$TMP/ci.key" --no-tls-verify | grep "pushed OCI attestation" >/dev/null
+  reg sbom v1.dcf --push --no-tls-verify | grep "pushed OCI CycloneDX SBOM" >/dev/null
   curl -fsS "$REG_URL/tags/list" | grep '"v1.sbom"' >/dev/null
   # Replay v1's signature onto a different image: verify must reject it.
   echo reg-v2 > "$TMP/reg/data.txt"
-  (cd "$TMP/reg" && "$DRAW" build v2.dcf --push >/dev/null)
+  reg build v2.dcf --push >/dev/null
   SIG_MANIFEST=$(curl -fsS -H 'Accept: application/vnd.oci.image.manifest.v1+json' "$REG_URL/manifests/v1.sig")
   curl -fsS -X PUT -H 'Content-Type: application/vnd.oci.image.manifest.v1+json' --data-binary "$SIG_MANIFEST" "$REG_URL/manifests/v2.sig" >/dev/null
-  if OUT=$(cd "$TMP/reg" && "$DRAW" verify "$REG_IMG_V2" --pub "$TMP/ci.key.pub" --no-tls-verify --skip-sbom 2>&1); then fail "replayed signature verified"; fi
-  echo "$OUT" | grep "different image" >/dev/null
+  expect_fail "verify of a replayed signature" "different image" reg verify "$REG_IMG_V2" --pub "$TMP/ci.key.pub" --no-tls-verify --skip-sbom
   # Someone moves the v1 tag to another image: draw sign --push refuses and pushes nothing.
   V2_TYPE=$(curl -fsS -o "$TMP/v2.manifest" -w '%{content_type}' -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' "$REG_URL/manifests/v2")
   curl -fsS -X PUT -H "Content-Type: $V2_TYPE" --data-binary "@$TMP/v2.manifest" "$REG_URL/manifests/v1" >/dev/null
   SIG_BEFORE=$(curl -fsS -H 'Accept: application/vnd.oci.image.manifest.v1+json' "$REG_URL/manifests/v1.sig")
-  if OUT=$(cd "$TMP/reg" && "$DRAW" sign v1.dcf --push --key "$TMP/ci.key" --no-tls-verify 2>&1); then fail "signed a moved registry tag"; fi
-  echo "$OUT" | grep "now points at" >/dev/null || fail "unexpected sign error: $OUT"
+  expect_fail "sign --push of a moved registry tag" "now points at" reg sign v1.dcf --push --key "$TMP/ci.key" --no-tls-verify
   [ "$(curl -fsS -H 'Accept: application/vnd.oci.image.manifest.v1+json' "$REG_URL/manifests/v1.sig")" = "$SIG_BEFORE" ] || fail "a signature was pushed for the moved tag"
   # An image that was never pushed from here is not signed in the registry either.
+  REG_IMAGES+=("localhost:$REG_PORT/smoke/never:v1")
   "$OCI_CLI" tag "$IMG_TAG" "localhost:$REG_PORT/smoke/never:v1"
   sed -e 's/reg-v1/reg-never/' -e "s#$REG_IMG_V1#localhost:$REG_PORT/smoke/never:v1#" "$TMP/reg/v1.dcf" > "$TMP/reg/never.dcf"
-  if OUT=$(cd "$TMP/reg" && "$DRAW" sign never.dcf --push --key "$TMP/ci.key" --no-tls-verify 2>&1); then fail "signed an image that was never pushed"; fi
-  echo "$OUT" | grep "no record of being pushed" >/dev/null || fail "unexpected sign error: $OUT"
-  "$OCI_CLI" rmi -f "localhost:$REG_PORT/smoke/never:v1" >/dev/null 2>&1 || true
+  expect_fail "sign --push of an image never pushed from here" "no record of being pushed" reg sign never.dcf --push --key "$TMP/ci.key" --no-tls-verify
+
+  # Bearer token auth: the same registry behind a proxy that answers 401 with a
+  # `WWW-Authenticate: Bearer realm=...` challenge until the client brings a token from the realm
+  # (as Docker Hub, GHCR and Harbor do). The push, the signatures and remote verify all go through it.
+  BEARER_PORT=$(free_port)
+  python3 - "$BEARER_PORT" "$REG_PORT" "$TMP/bearer.log" <<'PY' &
+import http.client, json, sys
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+PORT, UPSTREAM = int(sys.argv[1]), int(sys.argv[2])
+log = open(sys.argv[3], "w", buffering=1)
+TOKEN = "draw-smoke-bearer-token"
+HOP = {"connection", "keep-alive", "transfer-encoding", "proxy-connection", "te", "upgrade", "authorization"}
+class Proxy(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def body(self):
+        if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
+            out = b""
+            while True:
+                size = int(self.rfile.readline().split(b";")[0].strip(), 16)
+                if size == 0:
+                    while self.rfile.readline() not in (b"\r\n", b"\n", b""): pass
+                    return out
+                out += self.rfile.read(size)
+                self.rfile.readline()
+        n = int(self.headers.get("Content-Length", "0"))
+        return self.rfile.read(n) if n else b""
+    def send(self, status, headers, data, head=False):
+        self.send_response(status)
+        length = str(len(data))
+        for k, v in headers:
+            if k.lower() == "content-length":
+                if head: length = v  # a HEAD answer keeps the size of what a GET would return
+                continue
+            if k.lower() not in HOP: self.send_header(k, v)
+        self.send_header("Content-Length", length)
+        self.end_headers()
+        if not head: self.wfile.write(data)
+    def handle_any(self, method):
+        data = self.body()
+        if self.path.startswith("/token"):
+            log.write(f"TOKEN {self.path}\n")
+            return self.send(200, [("Content-Type", "application/json")], json.dumps({"token": TOKEN}).encode())
+        authed = self.headers.get("Authorization") == f"Bearer {TOKEN}"
+        log.write(f"{method} {self.path} auth={'bearer' if authed else 'none'}\n")
+        if not authed:
+            challenge = f'Bearer realm="http://127.0.0.1:{PORT}/token",service="draw-smoke"'
+            return self.send(401, [("WWW-Authenticate", challenge), ("Content-Type", "application/json")], b'{"errors":[{"code":"UNAUTHORIZED"}]}', method == "HEAD")
+        headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP and k.lower() != "content-length"}
+        conn = http.client.HTTPConnection("127.0.0.1", UPSTREAM, timeout=60)
+        conn.request(method, self.path, body=data if method in ("PUT", "POST", "PATCH") else None, headers=headers)
+        resp = conn.getresponse()
+        payload = resp.read()
+        self.send(resp.status, resp.getheaders(), payload, method == "HEAD")
+        conn.close()
+    def do_GET(self): self.handle_any("GET")
+    def do_HEAD(self): self.handle_any("HEAD")
+    def do_PUT(self): self.handle_any("PUT")
+    def do_POST(self): self.handle_any("POST")
+    def do_PATCH(self): self.handle_any("PATCH")
+    def do_DELETE(self): self.handle_any("DELETE")
+ThreadingHTTPServer(("127.0.0.1", PORT), Proxy).serve_forever()
+PY
+  BEARER_PID=$!
+  wait_port "$BEARER_PORT" /v2/
+  BEARER_IMG="localhost:$BEARER_PORT/smoke/bearer:v1"
+  REG_IMAGES+=("$BEARER_IMG")
+  sed -e 's/reg-v1/reg-bearer/' -e "s#$REG_IMG_V1#$BEARER_IMG#" "$TMP/reg/v1.dcf" > "$TMP/reg/bearer.dcf"
+  reg build bearer.dcf --push --sign --key "$TMP/ci.key" | grep "pushed=true" >/dev/null || fail "build --push --sign through a bearer-token registry failed"
+  curl -fsS "http://127.0.0.1:$REG_PORT/v2/smoke/bearer/tags/list" | grep '"v1.sig"' >/dev/null || fail "no signature was pushed through the bearer-token registry"
+  grep '^TOKEN /token?service=draw-smoke&scope=repository:smoke/bearer:' "$TMP/bearer.log" >/dev/null || fail "draw did not ask the realm for a repository-scoped token"
+  grep '^PUT /v2/smoke/bearer/manifests/v1.sig auth=bearer' "$TMP/bearer.log" >/dev/null || fail "the signature was not pushed with the bearer token"
+  elsewhere verify "$BEARER_IMG" --pub "$TMP/ci.key.pub" --no-tls-verify | grep "VERIFIED:" >/dev/null || fail "remote verify through a bearer-token registry failed"
+  reg sign bearer.dcf --push --key "$TMP/ci.key" --no-tls-verify | grep "pushed OCI attestation" >/dev/null || fail "sign --push through a bearer-token registry failed"
+  kill "$BEARER_PID" 2>/dev/null || true
+  BEARER_PID=""
 else
   echo "skip: podman with $REG_IMAGE is not available"
 fi
 
-echo "==> 8. History"
+echo "==> 9. History"
 (cd "$TMP/app" && "$DRAW" history)
 
 echo "DRAW SMOKE TEST PASSED!"

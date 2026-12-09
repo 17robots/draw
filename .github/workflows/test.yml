@@ -35,10 +35,12 @@ jobs:
             -C "$RUNNER_TEMP/dcf" --strip-components 1
           echo "$RUNNER_TEMP/dcf/bin" >> "$GITHUB_PATH"
 
-      - name: Check, test and build
+      - name: Vet, sanitize, race-test, fuzz, and build release binary
         run: |
           dyn vet .
           dyn test core --check-memory
+          dyn test core --race
+          dyn fuzz core --iterations 2000 --check-memory
           mkdir -p build
           dyn build . --release --output build/draw
 

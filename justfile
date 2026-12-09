@@ -16,13 +16,17 @@ schemas:
     {{dcf}} check examples/aws_worker_ami.dcf
     {{dcf}} check examples/gcp_worker_image.dcf
 
-# Typecheck all Dyn packages
+# Typecheck and vet all Dyn packages
 check:
     {{dyn}} check .
+    {{dyn}} vet .
 
-# Run Dyn unit tests
+# Run Dyn unit tests (plain, sanitized, race-checked) and the fuzz targets
 test: schemas
     {{dyn}} test core
+    {{dyn}} test core --check-memory
+    {{dyn}} test core --race
+    {{dyn}} fuzz core --iterations 2000 --check-memory
 
 # Build debug binary
 build:
@@ -52,6 +56,11 @@ site:
     {{dyn}} build site --release --output build/draw-site
     ./build/draw-site . build/site
 
-# Run full verification suite (schemas, unit tests, build, and live OCI + VM smoke tests)
-verify: test build
+# Run the smoke suite (scripts/smoke.sh) against a release build
+smoke: release
     ./scripts/smoke.sh ./build/draw
+
+# Run full verification suite (schemas, unit tests, fuzz, smoke suite, docs site)
+verify: check test smoke
+    ./scripts/self_update_e2e.sh ./build/draw
+    mise exec -- python3 tests/site.py
