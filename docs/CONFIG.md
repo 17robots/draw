@@ -27,7 +27,7 @@ For single-stage images, put `from`, `workdir`, `steps`, `expose`, and `cmd` dir
 name = my-api
 tags = ["localhost/my-api:v1", "ghcr.io/org/my-api:v1"]
 context = "."
-platform = "linux/amd64"        // optional
+platforms = ["linux/amd64"]     // optional; more than one builds a manifest list
 push = false                    // or pass --push at build time
 tls_verify = true
 output_dcf = "./generated/image.dcf"
@@ -78,7 +78,7 @@ Use `draw render image.dcf` anytime to preview the generated multi-stage `Contai
 //@schema $draw/recipe
 name = desk-worker
 target = aws_ami                // aws_ami | gcp_image | qemu | do_image
-tag = "desk-worker"
+tags = ["desk-worker"]
 output_dcf = "./generated/ami.dcf"
 
 vm {
@@ -121,11 +121,11 @@ RECIPE_HASH = "..."
 CONTEXT_HASH = "..."
 PUSHED = "false"
 ```
-Import it directly in `dam` (`infra.dcf`) or `desk` (`cluster.dcf`) via pure DCF `use`, or use `draw` standalone with any other tool.
+A pushed OCI build also writes `IMAGE_DIGEST = "registry/repo@sha256:..."` and `PUSHED = "true"`. Import the file directly in `dam` (`infra.dcf`) or `desk` (`cluster.dcf`) via pure DCF `use` (`env { use "../generated/prod/api.dcf" }`; Desk pins workloads to `IMAGE_DIGEST` when `PUSHED = "true"`), or use `draw` standalone with any other tool.
 
 ---
 
-## 5. Supply-Chain Security, Container-to-VM & CLI Reference
+## 5. Verify Checks, Container-to-VM & Signing
 
 ### Post-Build Verification (`verify`)
 Run smoke assertions against the built OCI image before pushing or signing:
@@ -146,24 +146,5 @@ vm {
 }
 ```
 
-### OCI 1.1 Signing, SLSA v1.0 Provenance & CycloneDX 1.5 SBOMs
-`draw sign` signs the image's content digest and an in-toto/SLSA v1.0 provenance statement with Ed25519; `--push` attaches `sha256-<digest>.sig` and `<tag>.sig` (and `draw sbom --push` attaches `<tag>.sbom`). `draw verify` requires a trusted key (`--pub` or `$DRAW_PUB_KEY`) and, for a registry reference, that the signature covers the digest the reference resolves to. Attachments are pushed using standard OCI Registry Bearer authentication (`REGISTRY_TOKEN`, `REGISTRY_USER`/`REGISTRY_PASSWORD`, `$XDG_RUNTIME_DIR/containers/auth.json`, or `~/.docker/config.json`).
-
-### Quick CLI Reference
-
-```bash
-draw init [image.dcf] [--target oci|aws_ami|gcp_image|qemu|do_image]
-draw import <Dockerfile> [-o image.dcf] [--name NAME]
-draw schemas
-draw validate <image.dcf>
-draw render <image.dcf>
-draw build <image.dcf> [--arg K=V] [--platform P] [--cache-from C] [--cache-to C] [--builder ssh://HOST] [--sign] [--key K] [--push] [--no-cache] [--emit-dcf PATH] [--dry-run] [--allow-unenforced-policy]
-draw bake [bake.dcf] [--target NAME] [--push] [--sign] [--dry-run]
-draw sign <image.dcf> [--key PATH] [--push]
-draw verify <sig.json|registry/repo:tag> --pub KEY_PATH_OR_B64 [--provenance] [--skip-sbom] [--no-tls-verify]
-draw sbom <image.dcf> [--out FILE] [--push] [--no-inspect]
-draw watch <image.dcf> [--interval MS] [--push] [--emit-dcf PATH] [--once]
-draw prune [--keep 20] [--images]
-draw inspect <image.dcf> [build flags]
-draw history
-```
+### Signing, SBOMs and package gates
+`sign`, `signing_key` and the `sbom { deny, max_components, require_packages }` gate are described with what they sign and check in [OCI container images](oci-images.md#artifact-dcf-output-spdx-23-sbom--ed25519-signing). Commands and flags are in the [CLI reference](cli.md).

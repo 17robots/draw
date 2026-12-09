@@ -11,6 +11,8 @@ mise use -g github:17robots/dcf@latest github:17robots/draw@latest
 draw --version
 ```
 
+Without mise, `curl -fsSL https://raw.githubusercontent.com/17robots/draw/main/scripts/install.sh | bash` installs the latest release, and `just install` in a checkout builds and installs from source into `~/.local/bin`.
+
 Prebuilt releases cover Linux x86_64, Linux arm64 and macOS on Apple Silicon. On Linux it needs glibc 2.34+ (Debian 12, Ubuntu 22.04, Raspberry Pi OS bookworm or newer). Upgrade later with `draw self-update`.
 
 On first run (and automatically after every upgrade), Draw installs its DCF schemas into `~/.draw/schemas` and registers the `$draw` prefix in `~/.config/dcf/prefixes.dcf` so `dcf check` and `dcf lsp` work immediately.
@@ -26,7 +28,7 @@ draw init image.dcf --target oci
 ```dcf
 //@schema $draw/recipe
 name = my-app
-tag = "localhost/my-app:v1"
+tags = ["localhost/my-app:v1"]
 from = "docker.io/library/alpine:3.20"
 workdir = /app
 env { APP_ENV = prod }
@@ -36,7 +38,7 @@ cmd = "cat /app/banner.txt"
 output_dcf = "./generated/image.dcf"
 ```
 
-Single-stage images stay flat at the top level; when you need multi-stage builds, expand to keyed `stages { builder { ... } runtime { ... } }`.
+Single-stage images stay flat at the top level; for multi-stage builds see [OCI container images](oci-images.md).
 
 Validate, preview the compiled Containerfile, build, and inspect cache state:
 
@@ -49,13 +51,7 @@ draw inspect image.dcf
 
 ## Importing an Existing Dockerfile
 
-Convert multi-stage Dockerfiles straight into typed DCF recipes:
-
-```bash
-draw import Dockerfile -o image.dcf --name my-app
-draw validate image.dcf
-draw build image.dcf
-```
+`draw import Dockerfile -o image.dcf --name my-app` converts a multi-stage Dockerfile into a typed DCF recipe. [Migrating to Draw](migrating.md) walks through it and maps Dockerfile, Buildx Bake and Packer concepts to recipe fields.
 
 ## Watch Mode & Desk Integration
 

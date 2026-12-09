@@ -47,7 +47,7 @@ CMD ["bun", "run", "server.ts"]
 ```dcf
 //@schema $draw/recipe
 name = pulse-api
-tag = "localhost/pulse-api:dev"
+tags = ["localhost/pulse-api:dev"]
 context = "../apps/api"
 output_dcf = "../generated/dev/api.dcf"
 ignore = ["node_modules", ".git"]
@@ -65,19 +65,7 @@ expose = 8080
 cmd = "bun run server.ts"
 ```
 
-Need multi-stage builds or per-file `chown`? Expand to keyed `stages { builder { ... } runtime { ... } }` and full `{ src, dst, from, chown }` tables whenever you need them — both forms validate against the same `$draw/recipe` schema.
-
-And instead of duplicating Dockerfiles or writing `docker-bake.hcl` matrices, specialize for `prod` in 6 lines:
-
-```dcf
-//@schema $draw/recipe
-extend "../../api.dcf"
-name = pulse-api-prod
-tag = "ghcr.io/acme/pulse-api:prod"
-context = "../../../apps/api"
-output_dcf = "../../../generated/prod/api.dcf"
-push = true
-```
+Multi-stage builds, per-environment `extend` files (instead of duplicated Dockerfiles or `docker-bake.hcl` matrices) and `bake.dcf` are in [OCI container images](oci-images.md).
 
 ## From HashiCorp Packer
 
@@ -92,7 +80,7 @@ Draw replaces Packer HCL templates, manifest post-processors, and CI glue script
 | `source "qemu"` | `target = qemu` + `vm { base_image, disk_size }` |
 | `provisioner "shell"` | `{ kind = shell, name = ..., inline = [...] }` |
 | `provisioner "file"` | `{ kind = file, src = ..., dst = ... }` |
-| Custom apt/dnf + Podman + agent scripts | Built-in `{ kind = packages }`, `{ kind = podman }`, `{ kind = desk_agent, version = "..." }` |
+| Custom Podman + agent install scripts | Built-in `{ kind = podman }`, `{ kind = desk_agent, version = "..." }` |
 | `post-processor "manifest"` + `jq` into Terraform | `output_dcf` + `dam-provider-draw` (`${ref.worker_ami.artifact_id}`) |
 | `packer validate` / `packer build` | `draw validate` / `draw render` / `draw build` |
 
@@ -136,11 +124,11 @@ vm {
 }
 
 provisioners = [
-  { kind = packages, packages = ["ca-certificates", "curl", "wireguard-tools"] }
+  { kind = shell, name = packages, inline = ["apt-get update && apt-get install -y ca-certificates curl wireguard-tools"] }
   { kind = podman }
   { kind = desk_agent, version = "0.5.0" }
   { kind = shell, name = tune, inline = ["sysctl -w net.ipv4.ip_forward=1"] }
 ]
 ```
 
-Wire it directly into your Dam infrastructure stack via `kind = draw.image` so `dam plan` detects changes to your VM recipe and rolls new EC2 workers automatically.
+Wire it into a Dam stack with `kind = draw.image` ([Golden VM images](vm-images.md#wiring-golden-images-into-dam)).

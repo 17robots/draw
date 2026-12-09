@@ -33,9 +33,7 @@ With `boot = true`, cloud-init runs the provisioners through the same wrapper as
 - `qemu-img` must be on `PATH`, and `base_image` must be an existing, readable, non-empty file. `boot = true` also needs `qemu-system-x86_64` and `genisoimage` or `mkisofs`. Anything missing fails the build up front with a non-zero exit, before anything is written.
 - The disk is built at `<output_path>.partial` and moved to `output_path` only after every step (including the boot) succeeds. A failed build — a missing tool or base image, a `qemu-img` or boot failure, or a failure afterwards such as writing `output_dcf` or signing — leaves no file at `output_path` and writes no `output_dcf`.
 - The overlay records the base image by its absolute path, so a relative `base_image` (resolved from the working directory) still works wherever the disk is moved.
-- `draw build --dry-run` runs none of the qemu tools and writes nothing: no qcow2 and no `output_dcf` (it prints the DCF a build would write).
-
-In draw v0.11.2 and earlier, a build without `qemu-img` or the base image wrote a small text manifest to the `.qcow2` path and reported success. draw now removes such a file from the output path when it builds the recipe again.
+- `draw build --dry-run` runs no tool and writes nothing, for every VM target (see [`--dry-run`](cli.md#build-flags)).
 
 Cloud targets fail the same way rather than reporting an image that does not exist: an `aws_ami` build fails (and terminates its builder instance) when EC2 returns no instance or image id, and a `gcp_image` build fails when the builder VM cannot be created, instead of publishing a copy of the unprovisioned base image.
 
@@ -128,9 +126,9 @@ The build fails, and writes no `output_dcf` and no disk at `output_path`, when:
 
 Cleanup runs on every failure path: a failed multipart upload is aborted, the uploaded object is deleted (also with `keep_upload`), and once the import was requested the image is deleted too. That includes a failure after the import (writing `output_dcf`, signing), which also removes the handoff file it wrote. A cleanup step that fails is reported after the cause, as `<error>; cleanup failed: <what was left>`.
 
-Credentials come from the environment only: `DIGITALOCEAN_TOKEN` (or doctl's `DIGITALOCEAN_ACCESS_TOKEN`), `SPACES_ACCESS_KEY_ID` and `SPACES_SECRET_ACCESS_KEY`. A build without them fails before anything is built. They are never passed to the qemu tools, and every error and warning is scrubbed of them and of the presigned URL. `vm.endpoint` (DigitalOcean API, default `https://api.digitalocean.com`) and `vm.spaces_endpoint` (default `https://<spaces_region>.digitaloceanspaces.com`; objects are addressed path-style) point a build at a mock for testing.
+Credentials come from the environment only ([cloud credentials](cli.md#cloud-credentials)); a build without them fails before anything is built, and every error and warning is scrubbed of them and of the presigned URL. `vm.endpoint` (DigitalOcean API, default `https://api.digitalocean.com`) and `vm.spaces_endpoint` (default `https://<spaces_region>.digitaloceanspaces.com`; objects are addressed path-style) point a build at a mock for testing.
 
-The recipe is checked before the build: `boot = true`, `spaces_bucket`, a DigitalOcean region slug in `region` (the `us-east-1` default is rejected), and tags DigitalOcean accepts (letters, digits, `:`, `-`, `_`). `draw build --dry-run` runs no tool, uploads nothing and writes nothing.
+The recipe is checked before the build: `boot = true`, `spaces_bucket`, a DigitalOcean region slug in `region` (the `us-east-1` default is rejected), and tags DigitalOcean accepts (letters, digits, `:`, `-`, `_`).
 
 ## Base Worker AMI Recipe
 
