@@ -116,9 +116,8 @@ pub fn write_sbom_as(arena: *mem.Arena, recipe: *const RecipeSpec, stem: str, re
   digest := res.image_digest
   if digest.len == 0 { digest = res.artifact_id }
 
-  b := strings.Builder{}
-  strings.append(
-    arena,
+  b := strings.Builder{ arena: arena }
+  strings.push(
     &b,
     strings.format(
     arena,
@@ -130,8 +129,7 @@ pub fn write_sbom_as(arena: *mem.Arena, recipe: *const RecipeSpec, stem: str, re
   ),
   )
   // Root built artifact package
-  strings.append(
-    arena,
+  strings.push(
     &b,
     strings.format(
     arena,
@@ -145,8 +143,7 @@ pub fn write_sbom_as(arena: *mem.Arena, recipe: *const RecipeSpec, stem: str, re
   // Stage base image packages
   for i in 0..recipe.stages.len {
     s := &recipe.stages[i]
-    strings.append(
-      arena,
+    strings.push(
       &b,
       strings.format(
       arena,
@@ -159,8 +156,7 @@ pub fn write_sbom_as(arena: *mem.Arena, recipe: *const RecipeSpec, stem: str, re
   }
   // VM base image package when target != oci
   if recipe.vm.enabled && recipe.vm.base_image.len > 0 {
-    strings.append(
-      arena,
+    strings.push(
       &b,
       strings.format(
       arena,
@@ -171,8 +167,7 @@ pub fn write_sbom_as(arena: *mem.Arena, recipe: *const RecipeSpec, stem: str, re
     )
   }
   if scan.os_id.len > 0 {
-    strings.append(
-      arena,
+    strings.push(
       &b,
       strings.format(
       arena,
@@ -184,8 +179,7 @@ pub fn write_sbom_as(arena: *mem.Arena, recipe: *const RecipeSpec, stem: str, re
   }
   for i in 0..scan.packages.len {
     pk := &scan.packages[i]
-    strings.append(
-      arena,
+    strings.push(
       &b,
       strings.format(
       arena,
@@ -197,20 +191,18 @@ pub fn write_sbom_as(arena: *mem.Arena, recipe: *const RecipeSpec, stem: str, re
     ),
     )
   }
-  strings.append(arena, &b, "],\"relationships\":[{\"spdxElementId\":\"SPDXRef-DOCUMENT\",\"relationshipType\":\"DESCRIBES\",\"relatedSpdxElement\":\"SPDXRef-Artifact\"}")
+  strings.push(&b, "],\"relationships\":[{\"spdxElementId\":\"SPDXRef-DOCUMENT\",\"relationshipType\":\"DESCRIBES\",\"relatedSpdxElement\":\"SPDXRef-Artifact\"}")
   if scan.os_id.len > 0 {
-    strings.append(arena, &b, ",{\"spdxElementId\":\"SPDXRef-Artifact\",\"relationshipType\":\"CONTAINS\",\"relatedSpdxElement\":\"SPDXRef-OS\"}")
+    strings.push(&b, ",{\"spdxElementId\":\"SPDXRef-Artifact\",\"relationshipType\":\"CONTAINS\",\"relatedSpdxElement\":\"SPDXRef-OS\"}")
   }
   for i in 0..scan.packages.len {
-    strings.append(
-      arena,
+    strings.push(
       &b,
       strings.format(arena, ",{{\"spdxElementId\":\"SPDXRef-Artifact\",\"relationshipType\":\"CONTAINS\",\"relatedSpdxElement\":\"SPDXRef-Package-{}\"}}", i),
     )
   }
   for i in 0..recipe.stages.len {
-    strings.append(
-      arena,
+    strings.push(
       &b,
       strings.format(
       arena,
@@ -219,7 +211,7 @@ pub fn write_sbom_as(arena: *mem.Arena, recipe: *const RecipeSpec, stem: str, re
     ),
     )
   }
-  strings.append(arena, &b, "]}\n")
+  strings.push(&b, "]}\n")
   _ = fs.write_all(out_path, strings.bytes(&b)) catch {}
   return out_path
 }
@@ -288,7 +280,7 @@ pub struct PackageScan {
 const PackageScanScript: str = "if [ -r /etc/os-release ]; then . /etc/os-release; echo \"os|${ID:-}|${VERSION_ID:-}\"; fi; { if [ -r /lib/apk/db/installed ]; then awk -F: '/^P:/{p=$2} /^V:/{v=$2} /^A:/{a=$2} /^$/{if(p!=\"\")print \"apk|\" p \"|\" v \"|\" a \"|\"; p=\"\"} END{if(p!=\"\")print \"apk|\" p \"|\" v \"|\" a \"|\"}' /lib/apk/db/installed; elif command -v dpkg-query >/dev/null 2>&1; then dpkg-query -W -f='deb|${Package}|${Version}|${Architecture}|\\n'; elif command -v rpm >/dev/null 2>&1; then rpm -qa --qf 'rpm|%{NAME}|%{VERSION}-%{RELEASE}|%{ARCH}|%{EPOCH}\\n'; fi; } && echo 'end|ok'"
 
 fn split_bar(arena: *mem.Arena, line: str) []str {
-  parts := array.make<str>(arena)
+  parts := array.make_in<str>(arena)
   start: usize = 0
   for i in 0..line.len + 1 {
     if i == line.len || line[i] == '|' {
@@ -302,7 +294,7 @@ fn split_bar(arena: *mem.Arena, line: str) []str {
 /// Parses the output of `PackageScanScript`.
 pub fn parse_package_scan(arena: *mem.Arena, output: str) PackageScan {
   scan := PackageScan{}
-  pkgs := array.make<OsPackage>(arena)
+  pkgs := array.make_borrowing<OsPackage>(arena)
   pos: usize = 0
   for pos < output.len {
     nl := pos
@@ -336,15 +328,15 @@ const HexUpper: str = "0123456789ABCDEF"
 
 // Percent-encodes everything except purl-safe characters (`A-Z a-z 0-9 . - _ ~`).
 fn purl_escape(arena: *mem.Arena, s: str) str {
-  b := strings.Builder{}
+  b := strings.Builder{ arena: arena }
   for c in s {
     safe := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' || c == '~'
     if safe {
-      strings.append_byte(arena, &b, c)
+      strings.push_byte(&b, c)
     } else {
-      strings.append_byte(arena, &b, '%')
-      strings.append_byte(arena, &b, HexUpper[(c >> 4) & 0x0F])
-      strings.append_byte(arena, &b, HexUpper[c & 0x0F])
+      strings.push_byte(&b, '%')
+      strings.push_byte(&b, HexUpper[(c >> 4) & 0x0F])
+      strings.push_byte(&b, HexUpper[c & 0x0F])
     }
   }
   return strings.bytes(&b)
@@ -357,19 +349,19 @@ pub fn os_package_purl(arena: *mem.Arena, scan: *const PackageScan, p: *const Os
   if ns.len == 0 {
     if bytes.equal(p.kind, "apk") { ns = "alpine" } else if bytes.equal(p.kind, "deb") { ns = "debian" } else { ns = "redhat" }
   }
-  b := strings.Builder{}
-  strings.append(arena, &b, strings.format(arena, "pkg:{}/{}/{}@{}", p.kind, purl_escape(arena, ns), purl_escape(arena, p.name), purl_escape(arena, p.version)))
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, strings.format(arena, "pkg:{}/{}/{}@{}", p.kind, purl_escape(arena, ns), purl_escape(arena, p.name), purl_escape(arena, p.version)))
   sep: str = "?"
   if p.arch.len > 0 {
-    strings.append(arena, &b, strings.format(arena, "{}arch={}", sep, purl_escape(arena, p.arch)))
+    strings.push(&b, strings.format(arena, "{}arch={}", sep, purl_escape(arena, p.arch)))
     sep = "&"
   }
   if scan.os_id.len > 0 && scan.os_version.len > 0 {
-    strings.append(arena, &b, strings.format(arena, "{}distro={}-{}", sep, purl_escape(arena, scan.os_id), purl_escape(arena, scan.os_version)))
+    strings.push(&b, strings.format(arena, "{}distro={}-{}", sep, purl_escape(arena, scan.os_id), purl_escape(arena, scan.os_version)))
     sep = "&"
   }
   if p.epoch.len > 0 {
-    strings.append(arena, &b, strings.format(arena, "{}epoch={}", sep, purl_escape(arena, p.epoch)))
+    strings.push(&b, strings.format(arena, "{}epoch={}", sep, purl_escape(arena, p.epoch)))
   }
   return strings.bytes(&b)
 }
@@ -382,7 +374,7 @@ pub fn scan_live_oci_packages(arena: *mem.Arena, image_tag: str, platform: str) 
   if image_tag.len == 0 { return PackageScan{ error: "no image to scan" } }
   cli := detect_oci_builder(arena)
   if cli.len == 0 { return PackageScan{ error: "no OCI builder found in PATH to scan the image" } }
-  full := array.make<[]const u8>(arena)
+  full := array.make_in<[]const u8>(arena)
   array.push(&full, cli)
   array.push(&full, "run")
   array.push(&full, "--rm")
@@ -416,9 +408,8 @@ pub fn scan_live_oci_packages(arena: *mem.Arena, image_tag: str, platform: str) 
 pub fn append_os_components(arena: *mem.Arena, b: *strings.Builder, scan: *const PackageScan, count: usize) usize {
   n := count
   if scan.os_id.len > 0 {
-    if n > 0 { strings.append(arena, b, ",") }
-    strings.append(
-      arena,
+    if n > 0 { strings.push(b, ",") }
+    strings.push(
       b,
       strings.format(
       arena,
@@ -432,9 +423,8 @@ pub fn append_os_components(arena: *mem.Arena, b: *strings.Builder, scan: *const
   for i in 0..scan.packages.len {
     p := &scan.packages[i]
     purl := os_package_purl(arena, scan, p)
-    if n > 0 { strings.append(arena, b, ",") }
-    strings.append(
-      arena,
+    if n > 0 { strings.push(b, ",") }
+    strings.push(
       b,
       strings.format(
       arena,
@@ -472,9 +462,8 @@ pub fn write_cyclonedx_sbom(
   ts := strings.format(arena, "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
   comp_count: usize = 0
 
-  b := strings.Builder{}
-  strings.append(
-    arena,
+  b := strings.Builder{ arena: arena }
+  strings.push(
     &b,
     strings.format(
     arena,
@@ -489,9 +478,8 @@ pub fn write_cyclonedx_sbom(
   ),
   )
   for s in recipe.stages {
-    if comp_count > 0 { strings.append(arena, &b, ",") }
-    strings.append(
-      arena,
+    if comp_count > 0 { strings.push(&b, ",") }
+    strings.push(
       &b,
       strings.format(
       arena,
@@ -504,9 +492,8 @@ pub fn write_cyclonedx_sbom(
     comp_count += 1
   }
   if recipe.vm.enabled && recipe.vm.base_image.len > 0 {
-    if comp_count > 0 { strings.append(arena, &b, ",") }
-    strings.append(
-      arena,
+    if comp_count > 0 { strings.push(&b, ",") }
+    strings.push(
       &b,
       strings.format(
       arena,
@@ -518,9 +505,8 @@ pub fn write_cyclonedx_sbom(
     comp_count += 1
   }
   if recipe.vm.enabled && recipe.vm.from_oci.len > 0 {
-    if comp_count > 0 { strings.append(arena, &b, ",") }
-    strings.append(
-      arena,
+    if comp_count > 0 { strings.push(&b, ",") }
+    strings.push(
       &b,
       strings.format(
       arena,
@@ -537,7 +523,7 @@ pub fn write_cyclonedx_sbom(
     if !scan.complete { scan_err = scan.error }
     comp_count = append_os_components(arena, &b, &scan, comp_count)
   }
-  strings.append(arena, &b, "]}\n")
+  strings.push(&b, "]}\n")
   raw := strings.bytes(&b)
   fs.write_all(out_path, raw) catch {
     return CdxSbomResult{ ok: false, error: strings.format(arena, "cannot write CycloneDX SBOM '{}'", out_path) }
@@ -566,7 +552,7 @@ pub fn check_sbom_policy(arena: *mem.Arena, sbom_path: str, deny_pkgs: []str, ma
 
 // Like check_sbom_policy; `require_packages` also fails when the SBOM lists no apk/deb/rpm packages.
 pub fn check_sbom_policy_ext(arena: *mem.Arena, sbom_path: str, deny_pkgs: []str, max_components: usize, require_packages: bool) SbomPolicyResult {
-  vlist := array.make<str>(arena)
+  vlist := array.make_in<str>(arena)
   raw := fs.read_all(arena, sbom_path, 16 * mem.MiB) catch {
     array.push(&vlist, strings.format(arena, "cannot read SBOM '{}'", sbom_path))
     return SbomPolicyResult{ ok: false, violations: vlist.items }
@@ -610,7 +596,7 @@ pub fn check_sbom_policy_ext(arena: *mem.Arena, sbom_path: str, deny_pkgs: []str
 
 /// Applies a recipe's `sbom { ... }` gate to a live package scan of the built image.
 pub fn check_package_policy(arena: *mem.Arena, scan: *const PackageScan, policy: *const SbomPolicySpec) SbomPolicyResult {
-  vlist := array.make<str>(arena)
+  vlist := array.make_in<str>(arena)
   total := scan.packages.len
   if policy.require_packages && total == 0 {
     array.push(&vlist, "no OS package database found in the image (policy require_packages = true)")
@@ -682,7 +668,7 @@ pub fn prune_draw_dir(arena: *mem.Arena, draw_dir: str, keep_history: usize, pru
     if fs.exists(hist_path) {
       empty_b: []u8
       raw := fs.read_all(arena, hist_path, 4 * mem.MiB) catch empty_b
-      lines := array.make<str>(arena)
+      lines := array.make_in<str>(arena)
       pos: usize = 0
       for pos < raw.len {
         nl := pos
@@ -692,10 +678,10 @@ pub fn prune_draw_dir(arena: *mem.Arena, draw_dir: str, keep_history: usize, pru
       }
       if lines.items.len > keep_history {
         drop_n := lines.items.len - keep_history
-        b := strings.Builder{}
+        b := strings.Builder{ arena: arena }
         for i in drop_n..lines.items.len {
-          strings.append(arena, &b, lines.items[i])
-          strings.append(arena, &b, "\n")
+          strings.push(&b, lines.items[i])
+          strings.push(&b, "\n")
         }
         _ = fs.write_all(hist_path, strings.bytes(&b)) catch {}
         res.history_trimmed = drop_n

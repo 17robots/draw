@@ -104,7 +104,7 @@ struct IgnoreRule {
 }
 
 fn split_segments(arena: *mem.Arena, path: []const u8) []str {
-  out := array.make<str>(arena)
+  out := array.make_in<str>(arena)
   start: usize = 0
   for i in 0..path.len + 1 {
     if i == path.len || path[i] == '/' {
@@ -117,7 +117,7 @@ fn split_segments(arena: *mem.Arena, path: []const u8) []str {
 }
 
 fn compile_ignore_rules(arena: *mem.Arena, lines: []const str) []IgnoreRule {
-  rules := array.make<IgnoreRule>(arena)
+  rules := array.make_borrowing<IgnoreRule>(arena)
   for raw in lines {
     pat := trim_ascii(raw)
     if pat.len == 0 || pat[0] == '#' { continue }
@@ -229,13 +229,13 @@ fn normalize_rel_path(p: []const u8) []const u8 {
 
 // Escapes glob metacharacters so a literal path can be used as an ignore pattern.
 fn escape_glob(arena: *mem.Arena, s: []const u8) str {
-  b := strings.Builder{}
+  b := strings.Builder{ arena: arena }
   for i in 0..s.len {
     c := s[i]
     if c == '*' || c == '?' || c == '[' || c == ']' || c == '\\' || (c == '!' && i == 0) {
-      strings.append_byte(arena, &b, '\\')
+      strings.push_byte(&b, '\\')
     }
-    strings.append_byte(arena, &b, c)
+    strings.push_byte(&b, c)
   }
   return strings.bytes(&b)
 }
@@ -260,7 +260,7 @@ fn read_pattern_file(arena: *mem.Arena, path: str, list: *array.Array<str>) bool
 /// The user's ignore patterns for `context_dir`, in order: `.containerignore` (or `.dockerignore`),
 /// then `.drawignore`, then the recipe's `ignore` list.
 pub fn load_ignore_patterns(arena: *mem.Arena, context_dir: str, extra: []const str) []str {
-  list := array.make<str>(arena)
+  list := array.make_in<str>(arena)
   if !read_pattern_file(arena, strings.format(arena, "{}/.containerignore", context_dir), &list) {
     _ = read_pattern_file(arena, strings.format(arena, "{}/.dockerignore", context_dir), &list)
   }
@@ -292,7 +292,7 @@ pub fn context_relative_exclude(arena: *mem.Arena, context_dir: str, exclude_pat
 /// directory (it holds the signing key). draw hashes the context with this list and hands the same
 /// list to the builder, so the context hash covers exactly the files the builder receives.
 pub fn context_ignore_lines(arena: *mem.Arena, context_dir: str, exclude_path: str, extra: []const str) []str {
-  list := array.make<str>(arena)
+  list := array.make_in<str>(arena)
   for b in builtin_context_excludes() { array.push(&list, b) }
   ex := context_relative_exclude(arena, context_dir, exclude_path)
   if ex.len > 0 { array.push(&list, escape_glob(arena, ex)) }
@@ -306,8 +306,7 @@ pub fn context_ignore_lines(arena: *mem.Arena, context_dir: str, exclude_path: s
 pub fn sha256_file_stream_hex(arena: *mem.Arena, path: str) str {
   f := fs.open(path) catch { return "" }
   defer fs.close(&f)
-  st: sha256.State
-  sha256.init(&st)
+  st := sha256.make()
   buf: [65536]u8
   for {
     n := fs.read(&f, buf[..]) catch { return "" }
@@ -340,7 +339,7 @@ fn walk_context(arena: *mem.Arena, dir_path: str, prefix: str, rules: []const Ig
     array.push(out, ContextEntry{ rel: "", line: strings.format(arena, "{}/ unreadable\n", prefix) })
     return
   }
-  names := array.make<[]const u8>(arena)
+  names := array.make_in<[]const u8>(arena)
   for e in entries {
     if bytes.equal(e.name, ".") || bytes.equal(e.name, "..") { continue }
     array.push(&names, strings.clone(arena, e.name))
@@ -382,7 +381,7 @@ fn walk_context(arena: *mem.Arena, dir_path: str, prefix: str, rules: []const Ig
 /// matched by `context_ignore_lines` (which also excludes `exclude_path`). The context hash is
 /// computed from this list, and the ssh:// builder sends exactly these paths.
 pub fn context_entries(arena: *mem.Arena, context_dir: str, exclude_path: str, extra_ignores: []const str) []ContextEntry {
-  out := array.make<ContextEntry>(arena)
+  out := array.make_borrowing<ContextEntry>(arena)
   if context_dir.len == 0 || !fs.exists(context_dir) { return out.items }
   rules := compile_ignore_rules(arena, context_ignore_lines(arena, context_dir, exclude_path, extra_ignores))
   has_negations := false
@@ -396,7 +395,7 @@ pub fn context_entries(arena: *mem.Arena, context_dir: str, exclude_path: str, e
 /// The paths (relative to the context root) of the entries `context_entries` lists: exactly what
 /// the context hash covers, for handing to `tar` so a remote build receives the same files.
 pub fn context_send_paths(arena: *mem.Arena, context_dir: str, exclude_path: str, extra_ignores: []const str) []str {
-  out := array.make<str>(arena)
+  out := array.make_in<str>(arena)
   for e in context_entries(arena, context_dir, exclude_path, extra_ignores) {
     if e.rel.len > 0 { array.push(&out, e.rel) }
   }
@@ -409,9 +408,9 @@ pub fn hash_context_dir_with_ignores(arena: *mem.Arena, context_dir: str, exclud
   if context_dir.len == 0 || !fs.exists(context_dir) { return "0000000000000000" }
   scratch := mem.arena_alloc(0)
   defer mem.arena_release(scratch)
-  b := strings.Builder{}
+  b := strings.Builder{ arena: scratch }
   for e in context_entries(scratch, context_dir, exclude_path, extra_ignores) {
-    strings.append(scratch, &b, e.line)
+    strings.push(&b, e.line)
   }
   return sha256_short_hex(arena, strings.bytes(&b))
 }

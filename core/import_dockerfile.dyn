@@ -23,7 +23,7 @@ struct ParsedDfStage {
 }
 
 fn split_ws_tokens(arena: *mem.Arena, s: []const u8) []str {
-  list := array.make<str>(arena)
+  list := array.make_in<str>(arena)
   i: usize = 0
   for i < s.len {
     for i < s.len && (s[i] == ' ' || s[i] == '\t') { i += 1 }
@@ -40,7 +40,7 @@ fn parse_exec_or_shell_cmd(arena: *mem.Arena, rest: str) []str {
   if bytes.starts_with(t, "[") {
     parsed := json.parse(arena, t) catch &json.Nil
     if json.is_array(parsed) {
-      out := array.make<str>(arena)
+      out := array.make_in<str>(arena)
       it := parsed.first
       for it != nil {
         if json.is_string(it) { array.push(&out, it.text) }
@@ -49,7 +49,7 @@ fn parse_exec_or_shell_cmd(arena: *mem.Arena, rest: str) []str {
       if out.items.len > 0 { return out.items }
     }
   }
-  out := array.make<str>(arena)
+  out := array.make_in<str>(arena)
   array.push(&out, "/bin/sh")
   array.push(&out, "-c")
   array.push(&out, t)
@@ -68,8 +68,8 @@ fn to_upper_word(arena: *mem.Arena, s: []const u8) str {
 // Converts a Dockerfile / Containerfile into a clean, multi-stage `image.dcf` recipe.
 pub fn convert_dockerfile_to_dcf(arena: *mem.Arena, df_src: []const u8, recipe_name: str, schema_path: str) str {
   // 1. Join backslash-continued lines
-  lines := array.make<str>(arena)
-  cur := strings.Builder{}
+  lines := array.make_in<str>(arena)
+  cur := strings.Builder{ arena: arena }
   pos: usize = 0
   for pos < df_src.len {
     nl := pos
@@ -80,19 +80,20 @@ pub fn convert_dockerfile_to_dcf(arena: *mem.Arena, df_src: []const u8, recipe_n
       if strings.bytes(&cur).len == 0 { continue }
     }
     if raw_line.len > 0 && raw_line[raw_line.len - 1] == '\\' {
-      strings.append(arena, &cur, trim_ascii(raw_line[..raw_line.len - 1]))
-      strings.append(arena, &cur, " ")
+      strings.push(&cur, trim_ascii(raw_line[..raw_line.len - 1]))
+      strings.push(&cur, " ")
       continue
     }
-    strings.append(arena, &cur, raw_line)
+    strings.push(&cur, raw_line)
     full := trim_ascii(strings.bytes(&cur))
     if full.len > 0 && full[0] != '#' {
       array.push(&lines, strings.clone(arena, full))
     }
-    cur = strings.Builder{}
+    cur = strings.Builder{ arena: arena }
   }
 
-  stages := array.make<ParsedDfStage>(arena)
+  // Stages hold arrays, which cannot be copied, so each one stays at its arena address.
+  stages := array.make_borrowing<*ParsedDfStage>(arena)
   for line in lines.items {
     sp := line.len
     for i in 0..line.len {
@@ -113,21 +114,21 @@ pub fn convert_dockerfile_to_dcf(arena: *mem.Arena, df_src: []const u8, recipe_n
       if toks.len >= 3 && (bytes.equal(toks[1], "AS") || bytes.equal(toks[1], "as")) {
         st_name = toks[2]
       }
-      array.push(&stages, ParsedDfStage{
-        name: st_name,
-        from: base_img,
-        args: array.make<KvPair>(arena),
-        env: array.make<KvPair>(arena),
-        labels: array.make<KvPair>(arena),
-        expose: array.make<u16>(arena),
-        copy: array.make<CopyStepSpec>(arena),
-        run: array.make<str>(arena),
-      })
+      stage := mem.push<ParsedDfStage>(arena)
+      stage.name = st_name
+      stage.from = base_img
+      stage.args = array.make_borrowing<KvPair>(arena)
+      stage.env = array.make_borrowing<KvPair>(arena)
+      stage.labels = array.make_borrowing<KvPair>(arena)
+      stage.expose = array.make_in<u16>(arena)
+      stage.copy = array.make_borrowing<CopyStepSpec>(arena)
+      stage.run = array.make_in<str>(arena)
+      array.push(&stages, stage)
       continue
     }
 
     if stages.items.len == 0 { continue }
-    st := &stages.items[stages.items.len - 1]
+    st := stages.items[stages.items.len - 1]
 
     if bytes.equal(instr, "WORKDIR") {
       st.workdir = rest
@@ -177,7 +178,7 @@ pub fn convert_dockerfile_to_dcf(arena: *mem.Arena, df_src: []const u8, recipe_n
       toks := split_ws_tokens(arena, rest)
       from_st: str = ""
       chown_s: str = ""
-      pos_toks := array.make<str>(arena)
+      pos_toks := array.make_in<str>(arena)
       for t in toks {
         if bytes.starts_with(t, "--from=") {
           from_st = t[7..]
@@ -200,87 +201,87 @@ pub fn convert_dockerfile_to_dcf(arena: *mem.Arena, df_src: []const u8, recipe_n
     }
   }
 
-  out := strings.Builder{}
+  out := strings.Builder{ arena: arena }
   if schema_path.len > 0 {
-    strings.append(arena, &out, strings.format(arena, "//@schema {}\n", schema_path))
+    strings.push(&out, strings.format(arena, "//@schema {}\n", schema_path))
   }
-  strings.append(arena, &out, "// Imported from Dockerfile by `draw import`\n")
-  strings.append(arena, &out, strings.format(arena, "name = {}\ntarget = oci\ntags = [\"localhost/{}:latest\"]\ncontext = \".\"\n\nstages = [\n", recipe_name, recipe_name))
+  strings.push(&out, "// Imported from Dockerfile by `draw import`\n")
+  strings.push(&out, strings.format(arena, "name = {}\ntarget = oci\ntags = [\"localhost/{}:latest\"]\ncontext = \".\"\n\nstages = [\n", recipe_name, recipe_name))
 
   for st in stages.items {
-    strings.append(arena, &out, "  {\n")
-    strings.append(arena, &out, strings.format(arena, "    name = {}\n", json.write_string(arena, st.name)))
-    strings.append(arena, &out, strings.format(arena, "    from = {}\n", json.write_string(arena, st.from)))
+    strings.push(&out, "  {\n")
+    strings.push(&out, strings.format(arena, "    name = {}\n", json.write_string(arena, st.name)))
+    strings.push(&out, strings.format(arena, "    from = {}\n", json.write_string(arena, st.from)))
     if st.workdir.len > 0 {
-      strings.append(arena, &out, strings.format(arena, "    workdir = {}\n", json.write_string(arena, st.workdir)))
+      strings.push(&out, strings.format(arena, "    workdir = {}\n", json.write_string(arena, st.workdir)))
     }
     if st.args.items.len > 0 {
-      strings.append(arena, &out, "    args {\n")
+      strings.push(&out, "    args {\n")
       for a in st.args.items {
-        strings.append(arena, &out, strings.format(arena, "      {} = {}\n", a.key, json.write_string(arena, a.value)))
+        strings.push(&out, strings.format(arena, "      {} = {}\n", a.key, json.write_string(arena, a.value)))
       }
-      strings.append(arena, &out, "    }\n")
+      strings.push(&out, "    }\n")
     }
     if st.env.items.len > 0 {
-      strings.append(arena, &out, "    env {\n")
+      strings.push(&out, "    env {\n")
       for e in st.env.items {
-        strings.append(arena, &out, strings.format(arena, "      {} = {}\n", e.key, json.write_string(arena, e.value)))
+        strings.push(&out, strings.format(arena, "      {} = {}\n", e.key, json.write_string(arena, e.value)))
       }
-      strings.append(arena, &out, "    }\n")
+      strings.push(&out, "    }\n")
     }
     if st.labels.items.len > 0 {
-      strings.append(arena, &out, "    labels {\n")
+      strings.push(&out, "    labels {\n")
       for l in st.labels.items {
-        strings.append(arena, &out, strings.format(arena, "      {} = {}\n", json.write_string(arena, l.key), json.write_string(arena, l.value)))
+        strings.push(&out, strings.format(arena, "      {} = {}\n", json.write_string(arena, l.key), json.write_string(arena, l.value)))
       }
-      strings.append(arena, &out, "    }\n")
+      strings.push(&out, "    }\n")
     }
     if st.copy.items.len > 0 {
-      strings.append(arena, &out, "    copy = [\n")
+      strings.push(&out, "    copy = [\n")
       for c in st.copy.items {
-        strings.append(arena, &out, strings.format(arena, "      {{ src = {}, dst = {}", json.write_string(arena, c.src), json.write_string(arena, c.dst)))
-        if c.from.len > 0 { strings.append(arena, &out, strings.format(arena, ", from = {}", json.write_string(arena, c.from))) }
-        if c.chown.len > 0 { strings.append(arena, &out, strings.format(arena, ", chown = {}", json.write_string(arena, c.chown))) }
-        strings.append(arena, &out, " }\n")
+        strings.push(&out, strings.format(arena, "      {{ src = {}, dst = {}", json.write_string(arena, c.src), json.write_string(arena, c.dst)))
+        if c.from.len > 0 { strings.push(&out, strings.format(arena, ", from = {}", json.write_string(arena, c.from))) }
+        if c.chown.len > 0 { strings.push(&out, strings.format(arena, ", chown = {}", json.write_string(arena, c.chown))) }
+        strings.push(&out, " }\n")
       }
-      strings.append(arena, &out, "    ]\n")
+      strings.push(&out, "    ]\n")
     }
     if st.run.items.len > 0 {
-      strings.append(arena, &out, "    run = [\n")
+      strings.push(&out, "    run = [\n")
       for r in st.run.items {
-        strings.append(arena, &out, strings.format(arena, "      {}\n", json.write_string(arena, r)))
+        strings.push(&out, strings.format(arena, "      {}\n", json.write_string(arena, r)))
       }
-      strings.append(arena, &out, "    ]\n")
+      strings.push(&out, "    ]\n")
     }
     if st.expose.items.len > 0 {
-      strings.append(arena, &out, "    expose = [")
+      strings.push(&out, "    expose = [")
       for i in 0..st.expose.items.len {
-        if i > 0 { strings.append(arena, &out, ", ") }
-        strings.append(arena, &out, strings.format(arena, "{}", st.expose.items[i]))
+        if i > 0 { strings.push(&out, ", ") }
+        strings.push(&out, strings.format(arena, "{}", st.expose.items[i]))
       }
-      strings.append(arena, &out, "]\n")
+      strings.push(&out, "]\n")
     }
     if st.user.len > 0 {
-      strings.append(arena, &out, strings.format(arena, "    user = {}\n", json.write_string(arena, st.user)))
+      strings.push(&out, strings.format(arena, "    user = {}\n", json.write_string(arena, st.user)))
     }
     if st.entrypoint.len > 0 {
-      strings.append(arena, &out, "    entrypoint = [")
+      strings.push(&out, "    entrypoint = [")
       for i in 0..st.entrypoint.len {
-        if i > 0 { strings.append(arena, &out, ", ") }
-        strings.append(arena, &out, json.write_string(arena, st.entrypoint[i]))
+        if i > 0 { strings.push(&out, ", ") }
+        strings.push(&out, json.write_string(arena, st.entrypoint[i]))
       }
-      strings.append(arena, &out, "]\n")
+      strings.push(&out, "]\n")
     }
     if st.cmd.len > 0 {
-      strings.append(arena, &out, "    cmd = [")
+      strings.push(&out, "    cmd = [")
       for i in 0..st.cmd.len {
-        if i > 0 { strings.append(arena, &out, ", ") }
-        strings.append(arena, &out, json.write_string(arena, st.cmd[i]))
+        if i > 0 { strings.push(&out, ", ") }
+        strings.push(&out, json.write_string(arena, st.cmd[i]))
       }
-      strings.append(arena, &out, "]\n")
+      strings.push(&out, "]\n")
     }
-    strings.append(arena, &out, "  }\n")
+    strings.push(&out, "  }\n")
   }
-  strings.append(arena, &out, "]\n")
+  strings.push(&out, "]\n")
   return strings.bytes(&out)
 }

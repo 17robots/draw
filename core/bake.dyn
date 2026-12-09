@@ -7,6 +7,7 @@ use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
 use "std/fs"
+use "std/thread"
 use "std/thread/posix"
 use dcf "../deps/dcf"
 use schemas "../schemas"
@@ -80,10 +81,10 @@ pub fn parse_bake_source(arena: *mem.Arena, source: []const u8, filename: str) L
   }
   problems := dcf.check_all(arena, val, schema)
   if problems.len > 0 {
-    b := strings.Builder{}
+    b := strings.Builder{ arena: arena }
     for i in 0..problems.len {
-      if i > 0 { strings.append(arena, &b, "\n") }
-      strings.append(arena, &b, dcf.describe(arena, &problems[i]))
+      if i > 0 { strings.push(&b, "\n") }
+      strings.push(&b, dcf.describe(arena, &problems[i]))
     }
     return LoadBakeResult{ ok: false, error: strings.bytes(&b) }
   }
@@ -101,7 +102,7 @@ pub fn parse_bake_source(arena: *mem.Arena, source: []const u8, filename: str) L
     cache_to: decode_str_list(arena, dcf.get(resolved, "cache_to")),
   }
 
-  tlist := array.make<BakeTargetSpec>(arena)
+  tlist := array.make_borrowing<BakeTargetSpec>(arena)
   tnode := dcf.get(resolved, "targets")
   if dcf.kind(tnode) == .Table {
     it := tnode.first
@@ -188,9 +189,9 @@ pub fn plan_bake_waves(arena: *mem.Arena, bake: *const BakeSpec, selected: []con
     if needed[i] { remaining += 1 }
   }
 
-  waves := array.make<BakeWave>(arena)
+  waves := array.make_borrowing<BakeWave>(arena)
   for remaining > 0 {
-    wave_idxs := array.make<usize>(arena)
+    wave_idxs := array.make_in<usize>(arena)
     for i in 0..n {
       if !needed[i] || done[i] { continue }
       ready := true
@@ -226,22 +227,22 @@ struct BakeWorkerCtx {
 /// The `.draw/` file stem of a bake target: `<recipe>.<target>`, so targets that build the same
 /// recipe in parallel never share a Containerfile, signature, SBOM or provenance file.
 pub fn bake_artifact_stem(arena: *mem.Arena, recipe_name: str, target_name: str) str {
-  b := strings.Builder{}
-  strings.append(arena, &b, recipe_name)
-  strings.append(arena, &b, ".")
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, recipe_name)
+  strings.push(&b, ".")
   for i in 0..target_name.len {
     c := target_name[i]
     ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
     if ok {
-      strings.append(arena, &b, target_name[i..i + 1])
+      strings.push(&b, target_name[i..i + 1])
     } else {
-      strings.append(arena, &b, "_")
+      strings.push(&b, "_")
     }
   }
   return strings.bytes(&b)
 }
 
-fn bake_worker_entry(ctx: *BakeWorkerCtx) isize {
+fn bake_worker_entry(ctx: *BakeWorkerCtx) {
   arena := ctx.res_arena
   t := ctx.target
   b := ctx.bake
@@ -249,11 +250,11 @@ fn bake_worker_entry(ctx: *BakeWorkerCtx) isize {
   loaded := load_recipe_file(arena, recipe_full)
   if !loaded.ok {
     ctx.out = BuildResult{ ok: false, error: loaded.error }
-    return 1
+    return
   }
 
   // Merge args: bake global -> target -> CLI
-  merged_args := array.make<KvPair>(arena)
+  merged_args := array.make_borrowing<KvPair>(arena)
   for kv in b.args { array.push(&merged_args, kv) }
   for kv in t.args { array.push(&merged_args, kv) }
   for kv in ctx.base_opts.cli_args { array.push(&merged_args, kv) }
@@ -300,8 +301,6 @@ fn bake_worker_entry(ctx: *BakeWorkerCtx) isize {
   } else {
     ctx.out = build_vm_recipe(arena, &loaded.recipe, &opts)
   }
-  if ctx.out.ok { return 0 }
-  return 1
 }
 
 // Executes all selected bake targets in topological parallel waves.
@@ -309,7 +308,7 @@ pub fn run_bake(arena: *mem.Arena, bake: *const BakeSpec, selected: []const str,
   plan := plan_bake_waves(arena, bake, selected)
   if !plan.ok { return BakeRunResult{ ok: false, error: plan.error } }
 
-  all_res := array.make<BakeTargetResult>(arena)
+  all_res := array.make_borrowing<BakeTargetResult>(arena)
   for w in plan.waves {
     wn := w.target_indices.len
     ctxs := mem.push_array<BakeWorkerCtx>(arena, wn)
@@ -325,13 +324,13 @@ pub fn run_bake(arena: *mem.Arena, bake: *const BakeSpec, selected: []const str,
         res_arena: mem.arena_alloc(0),
       }
       if wn > 1 {
-        threads[i] = posix.spawn<BakeWorkerCtx>(arena, 512 * mem.KiB, bake_worker_entry, &ctxs[i]) catch no_t
+        threads[i] = posix.spawn<BakeWorkerCtx>(arena, bake_worker_entry, &ctxs[i], thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch no_t
         if threads[i] == nil {
-          _ = bake_worker_entry(&ctxs[i])
+          bake_worker_entry(&ctxs[i])
         }
       } else {
         threads[i] = nil
-        _ = bake_worker_entry(&ctxs[i])
+        bake_worker_entry(&ctxs[i])
       }
     }
 

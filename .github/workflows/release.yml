@@ -13,8 +13,8 @@ jobs:
   release:
     runs-on: ubuntu-24.04
     env:
-      DYN_VERSION: 0.1.0-preview.68
-      DCF_VERSION: 0.12.1
+      DYN_VERSION: 0.1.0-preview.71
+      DCF_VERSION: 0.15.0
     steps:
       - uses: actions/checkout@v7
 
@@ -116,7 +116,7 @@ jobs:
       - name: Install DCF
         env:
           GH_TOKEN: ${{ github.token }}
-          DCF_VERSION: 0.12.1
+          DCF_VERSION: 0.15.0
         run: |
           gh release download "v$DCF_VERSION" -R 17robots/dcf \
             -p "dcf-$DCF_VERSION-linux-aarch64.tar.gz" -D "$RUNNER_TEMP"

@@ -41,7 +41,7 @@ pub fn native_http_do(
     for i in 0..body.len { b[i] = body[i] }
     body_copy = b
   }
-  hdrs := array.make<http.Header>(req_arena)
+  hdrs := array.make_borrowing<http.Header>(req_arena)
   for h in headers {
     array.push(&hdrs, http.Header{
       name: strings.clone(req_arena, h.name),
@@ -92,7 +92,7 @@ fn native_resp(resp: *const http.ClientResponse) NativeHttpResp {
 }
 
 fn without_authorization(arena: *mem.Arena, headers: []const http.Header) []const http.Header {
-  out := array.make<http.Header>(arena)
+  out := array.make_borrowing<http.Header>(arena)
   for h in headers {
     if !bytes.equal_ascii_fold(h.name, "Authorization") { array.push(&out, h) }
   }

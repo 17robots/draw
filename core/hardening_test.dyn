@@ -159,21 +159,21 @@ fn test_package_scan_has_no_cap_and_fails_closed() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  b := strings.Builder{}
-  strings.append(arena, &b, "os|alpine|3.20.3\n")
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "os|alpine|3.20.3\n")
   for i in 0..6000 {
-    strings.append(arena, &b, strings.format(arena, "apk|pkg{}|1.0-r0|x86_64|\n", i))
+    strings.push(&b, strings.format(arena, "apk|pkg{}|1.0-r0|x86_64|\n", i))
   }
-  strings.append(arena, &b, "apk|OpenSSL|1.1.1w-r1|x86_64|\n")
+  strings.push(&b, "apk|OpenSSL|1.1.1w-r1|x86_64|\n")
   truncated := strings.bytes(&b)
-  strings.append(arena, &b, "end|ok\n")
+  strings.push(&b, "end|ok\n")
   full := strings.bytes(&b)
 
   scan := parse_package_scan(arena, full)
   testing.expect(scan.complete, "scan with end marker is complete")
   testing.expect(scan.packages.len == 6001, "every package is kept")
 
-  deny_a := array.make<str>(arena)
+  deny_a := array.make_in<str>(arena)
   array.push(&deny_a, "openssl@1.")
   pol := SbomPolicySpec{ deny: deny_a.items, max_components: 5000 }
   res := check_package_policy(arena, &scan, &pol)
@@ -184,14 +184,14 @@ fn test_package_scan_has_no_cap_and_fails_closed() {
 
   testing.expect(contains_ascii_fold("busybox=1.36 pkg:apk/alpine/busybox", "BusyBox"), "case-insensitive match")
   testing.expect(!contains_ascii_fold("musl", "busybox"), "no false match")
-  deny_b := array.make<str>(arena)
+  deny_b := array.make_in<str>(arena)
   array.push(&deny_b, "MUSL")
   ci := SbomPolicySpec{ deny: deny_b.items }
   small := parse_package_scan(arena, "os|alpine|3.20.3\napk|musl|1.2.5-r0|x86_64|\nend|ok\n")
   testing.expect(!check_package_policy(arena, &small, &ci).ok, "deny pattern matches regardless of case")
 
   // A scan that cannot run fails the gate, unless the caller allows unenforced policy.
-  deny_c := array.make<str>(arena)
+  deny_c := array.make_in<str>(arena)
   array.push(&deny_c, "busybox")
   gated := RecipeSpec{ sbom_policy: SbomPolicySpec{ deny: deny_c.items } }
   warn: str = ""
@@ -212,15 +212,15 @@ fn test_render_hash_covers_build_inputs() {
   ctx := "0011223344556677"
   plain := containerfile_render_hash(arena, r, ctx, &BuildOptions{})
 
-  args := array.make<KvPair>(arena)
+  args := array.make_borrowing<KvPair>(arena)
   array.push(&args, KvPair{ key: "X", value: "y" })
   with_arg := containerfile_render_hash(arena, r, ctx, &BuildOptions{ cli_args: args.items })
   testing.expect(!bytes.equal(plain, with_arg), "--arg changes the cache key")
-  args2 := array.make<KvPair>(arena)
+  args2 := array.make_borrowing<KvPair>(arena)
   array.push(&args2, KvPair{ key: "X", value: "z" })
   testing.expect(!bytes.equal(with_arg, containerfile_render_hash(arena, r, ctx, &BuildOptions{ cli_args: args2.items })), "--arg value changes the cache key")
 
-  plats := array.make<str>(arena)
+  plats := array.make_in<str>(arena)
   array.push(&plats, "linux/arm64")
   testing.expect(!bytes.equal(plain, containerfile_render_hash(arena, r, ctx, &BuildOptions{ cli_platforms: plats.items })), "--platform changes the cache key")
   testing.expect(!bytes.equal(plain, containerfile_render_hash(arena, r, ctx, &BuildOptions{ cli_cache_from: plats.items })), "--cache-from changes the cache key")

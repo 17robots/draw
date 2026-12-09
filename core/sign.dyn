@@ -45,9 +45,9 @@ pub const DsseInTotoType: str = "application/vnd.in-toto+json"
 // Standard DSSE Pre-Authentication Encoding (PAE):
 // PAE(type, body) = "DSSEv1 " + len(type) + " " + type + " " + len(body) + " " + body
 pub fn dsse_pae(arena: *mem.Arena, payload_type: str, payload: []const u8) []const u8 {
-  b := strings.Builder{}
-  strings.append(arena, &b, strings.format(arena, "DSSEv1 {} {} {} ", payload_type.len, payload_type, payload.len))
-  strings.append(arena, &b, payload)
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, strings.format(arena, "DSSEv1 {} {} {} ", payload_type.len, payload_type, payload.len))
+  strings.push(&b, payload)
   return strings.bytes(&b)
 }
 
@@ -626,16 +626,16 @@ pub fn parse_oci_ref(arena: *mem.Arena, raw: str, tls_verify: bool) OciRefParts 
   }
   if repo.len == 0 { return OciRefParts{ ok: false } }
   // Cosign / OCI-compatible attestation tag (`<tag>.sig`, replacing `:` with `-` for digest refs)
-  sig_tag_b := strings.Builder{}
+  sig_tag_b := strings.Builder{ arena: arena }
   for c in tag {
     if c == ':' {
-      strings.append(arena, &sig_tag_b, "-")
+      strings.push(&sig_tag_b, "-")
     } else {
       one: [1]u8 = [c]
-      strings.append(arena, &sig_tag_b, one[..])
+      strings.push(&sig_tag_b, one[..])
     }
   }
-  strings.append(arena, &sig_tag_b, ".sig")
+  strings.push(&sig_tag_b, ".sig")
   return OciRefParts{
     scheme: scheme,
     registry: registry,
@@ -668,7 +668,7 @@ fn load_docker_basic_auth(arena: *mem.Arena, registry: str) str {
   p := process.environment(arena, "REGISTRY_PASSWORD") catch empty_e
   if u.len > 0 && p.len > 0 { return base64.encode(arena, strings.format(arena, "{}:{}", u, p)) }
   // 2. Standard Podman/Docker auth files
-  paths := array.make<str>(arena)
+  paths := array.make_in<str>(arena)
   xdg_rt := process.environment(arena, "XDG_RUNTIME_DIR") catch empty_e
   if xdg_rt.len > 0 { array.push(&paths, strings.format(arena, "{}/containers/auth.json", xdg_rt)) }
   home := process.environment(arena, "HOME") catch empty_e
@@ -720,7 +720,7 @@ pub fn oci_resolve_registry_auth(arena: *mem.Arena, parts: *const OciRefParts, a
   if svc.len > 0 {
     tok_url = strings.format(arena, "{}?service={}&scope={}", realm, svc, scope)
   }
-  thdrs := array.make<http.Header>(arena)
+  thdrs := array.make_borrowing<http.Header>(arena)
   if basic_b64.len > 0 {
     array.push(&thdrs, http.Header{ name: "Authorization", value: strings.format(arena, "Basic {}", basic_b64) })
   }
@@ -741,7 +741,7 @@ pub fn oci_resolve_registry_auth(arena: *mem.Arena, parts: *const OciRefParts, a
 }
 
 fn oci_http(arena: *mem.Arena, method: str, url: str, content_type: str, body: []const u8, tls_verify: bool, accept: str, auth_hdr: str) NativeHttpResp!io.IoErr {
-  hdrs := array.make<http.Header>(arena)
+  hdrs := array.make_borrowing<http.Header>(arena)
   if auth_hdr.len > 0 {
     array.push(&hdrs, http.Header{ name: "Authorization", value: auth_hdr })
   }
@@ -870,7 +870,7 @@ fn oci_upload_blob(arena: *mem.Arena, parts: *const OciRefParts, data: []const u
 // Tags an attachment is stored under: `sha256-<hex>.<suffix>` for the image digest (the cosign
 // convention, so it follows the image content), then `<tag>.<suffix>` for the reference itself.
 fn attachment_tags(arena: *mem.Arena, parts: *const OciRefParts, image_digest: str, suffix: str) []str {
-  out := array.make<str>(arena)
+  out := array.make_in<str>(arena)
   d := normalize_image_digest(arena, image_digest)
   if d.len > 0 { array.push(&out, strings.format(arena, "sha256-{}.{}", d[7..], suffix)) }
   by_ref := strings.format(arena, "{}.{}", parts.sig_tag[..parts.sig_tag.len - 4], suffix)
