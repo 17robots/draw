@@ -48,7 +48,7 @@ jobs:
         run: ./scripts/smoke.sh ./build/draw
 
       - name: Self-update against the published release
-        run: ./scripts/self_update_e2e.sh ./build/draw
+        run: bash deps/kit/scripts/self_update_e2e.sh ./build/draw
 
   macos:
     # Release builds for macOS are otherwise only compiled; run them for real.
@@ -99,4 +99,4 @@ jobs:
         run: ./scripts/smoke.sh ./build/draw
 
       - name: Self-update against the published release
-        run: ./scripts/self_update_e2e.sh ./build/draw
+        run: bash deps/kit/scripts/self_update_e2e.sh ./build/draw

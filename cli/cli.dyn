@@ -10,6 +10,7 @@ use "std/fs"
 use "std/process"
 use "std/time"
 use core "../core"
+use kit "../deps/kit"
 use dcf "../deps/dcf"
 use schemas "../schemas"
 
@@ -31,7 +32,7 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
     return 0
   }
   if bytes.equal(cmd, "self-update") {
-    return core.run_self_update(arena, "17robots/draw", "draw", core.draw_version(), rest, "")
+    return kit.run_self_update(arena, "17robots/draw", "draw", core.draw_version(), rest, "")
   }
   ensure_draw_schemas(arena)
   if bytes.equal(cmd, "init") { return cmd_init(arena, rest) }

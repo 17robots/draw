@@ -1,5 +1,6 @@
 name: release
 
+# The build, arm64 check and publish steps live in kit (github.com/17robots/kit).
 on:
   push:
     tags:
@@ -11,144 +12,13 @@ permissions:
 
 jobs:
   release:
-    runs-on: ubuntu-24.04
-    env:
-      DYN_VERSION: 0.1.0-preview.72
-      DCF_VERSION: 0.15.0
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install Dyn and DCF
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release download "v$DYN_VERSION" -R 17robots/dyn \
-            -p "dyn-$DYN_VERSION-linux-x86_64-glibc2.39.tar.gz" -D "$RUNNER_TEMP"
-          mkdir -p "$RUNNER_TEMP/dyn"
-          tar -xzf "$RUNNER_TEMP/dyn-$DYN_VERSION-linux-x86_64-glibc2.39.tar.gz" \
-            -C "$RUNNER_TEMP/dyn" --strip-components 1
-          echo "$RUNNER_TEMP/dyn/bin" >> "$GITHUB_PATH"
-
-          gh release download "v$DCF_VERSION" -R 17robots/dcf \
-            -p "dcf-$DCF_VERSION-linux-x86_64.tar.gz" -D "$RUNNER_TEMP"
-          mkdir -p "$RUNNER_TEMP/dcf"
-          tar -xzf "$RUNNER_TEMP/dcf-$DCF_VERSION-linux-x86_64.tar.gz" \
-            -C "$RUNNER_TEMP/dcf" --strip-components 1
-          echo "$RUNNER_TEMP/dcf/bin" >> "$GITHUB_PATH"
-
-      - name: Verify suite and build release binary
-        run: |
-          dyn check .
-          dyn test core
-          mkdir -p build
-          dyn build . --release --output build/draw
-          ./scripts/smoke.sh ./build/draw
-
-      - name: Prepare linux-aarch64 cross sysroot
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-user
-          echo "ARM_LIBRARY_PATH=$(./scripts/arm64_sysroot.sh "$RUNNER_TEMP/arm64-sysroot")" >> "$GITHUB_ENV"
-
-      - name: Package release archives (linux-x86_64, linux-aarch64, macos-aarch64)
-        run: |
-          # core/VERSION is the single source of truth (embedded into the binary).
-          VERSION="$(tr -d '[:space:]' < core/VERSION)"
-          VERSION="${VERSION#v}"
-          case "$GITHUB_REF" in
-            refs/tags/*)
-              if [ "${GITHUB_REF_NAME#v}" != "$VERSION" ]; then
-                echo "::error::tag $GITHUB_REF_NAME does not match core/VERSION ($VERSION)"
-                exit 1
-              fi
-              ;;
-          esac
-          if [ "$(./build/draw version | awk '{print $2}')" != "$VERSION" ]; then
-            echo "::error::built draw reports a version other than core/VERSION ($VERSION)"
-            exit 1
-          fi
-          mkdir -p dist
-          for pair in \
-            "native:linux-x86_64" \
-            "aarch64-linux:linux-aarch64" \
-            "aarch64-macos:macos-aarch64"; do
-            IFS=':' read -r target label <<< "$pair"
-            stage="dist/draw-${VERSION}-${label}"
-            mkdir -p "$stage/bin" "$stage/docs"
-            if [ "$target" = "native" ]; then
-              cp build/draw "$stage/bin/draw"
-            elif [ "$target" = "aarch64-linux" ]; then
-              # Cross-compiled against a Debian 12 arm64 sysroot, then checked under qemu.
-              DYN_LIBRARY_PATH="$ARM_LIBRARY_PATH" dyn build . --release --target "$target" --output "$stage/bin/draw"
-              got="$(qemu-aarch64 -L "$RUNNER_TEMP/arm64-sysroot" "$stage/bin/draw" version | awk '{print $2}')"
-              if [ "$got" != "$VERSION" ]; then
-                echo "::error::linux-aarch64 draw reports '$got', expected $VERSION"
-                exit 1
-              fi
-            else
-              dyn build . --release --target "$target" --output "$stage/bin/draw"
-            fi
-            cp LICENSE README.md "$stage/"
-            cp docs/CONFIG.md "$stage/docs/"
-            tar -C dist -czf "dist/draw-${VERSION}-${label}.tar.gz" "draw-${VERSION}-${label}"
-            rm -rf "$stage"
-          done
-          (cd dist && sha256sum draw-* > SHA256SUMS.txt)
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: draw-dist
-          path: dist/
-
-  verify-linux-aarch64:
-    # The arm64 build is cross-compiled and only spot-checked under qemu; run the
-    # smoke suite on real arm64 hardware before anything is published.
-    needs: release
-    runs-on: ubuntu-24.04-arm
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/download-artifact@v8
-        with:
-          name: draw-dist
-          path: dist
-
-      - name: Install DCF
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DCF_VERSION: 0.15.0
-        run: |
-          gh release download "v$DCF_VERSION" -R 17robots/dcf \
-            -p "dcf-$DCF_VERSION-linux-aarch64.tar.gz" -D "$RUNNER_TEMP"
-          mkdir -p "$RUNNER_TEMP/dcf"
-          tar -xzf "$RUNNER_TEMP/dcf-$DCF_VERSION-linux-aarch64.tar.gz" \
-            -C "$RUNNER_TEMP/dcf" --strip-components 1
-          echo "$RUNNER_TEMP/dcf/bin" >> "$GITHUB_PATH"
-
-      - name: Run smoke suite natively on arm64
-        run: |
-          (cd dist && sha256sum -c SHA256SUMS.txt)
-          tar -xzf dist/draw-*-linux-aarch64.tar.gz -C dist
-          bin="$(echo "$PWD"/dist/draw-*-linux-aarch64/bin/draw)"
-          file "$bin"
-          "$bin" version
-          ./scripts/smoke.sh "$bin"
-
-  publish:
-    needs: [release, verify-linux-aarch64]
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: draw-dist
-          path: dist
-
-      - name: Publish GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "$GITHUB_REF_NAME" dist/* \
-            -R "$GITHUB_REPOSITORY" \
-            --title "draw $GITHUB_REF_NAME" \
-            --generate-notes
+    uses: 17robots/kit/.github/workflows/release.yml@v0.1.2
+    with:
+      tool: draw
+      dyn_version: 0.1.0-preview.72
+      dcf_version: 0.15.0
+      # draw links no native libraries, so macOS is cross-compiled on Linux.
+      macos_cross: true
+      apt_packages: ""
+      arm64_runtime_packages: ""
+      docs: docs/CONFIG.md
