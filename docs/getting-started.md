@@ -17,7 +17,7 @@ On first run (and automatically after every upgrade), Draw installs its DCF sche
 
 ## Quickstart
 
-Scaffold a starter OCI or VM recipe (`--target oci|aws_ami|gcp_image|qemu`):
+Scaffold a starter OCI or VM recipe (`--target oci|aws_ami|gcp_image|qemu|do_image`):
 
 ```bash
 draw init image.dcf --target oci

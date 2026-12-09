@@ -72,22 +72,23 @@ Use `draw render image.dcf` anytime to preview the generated multi-stage `Contai
 
 ---
 
-## 3. Golden VM Image Recipe (`target = aws_ami | gcp_image | qemu`)
+## 3. Golden VM Image Recipe (`target = aws_ami | gcp_image | qemu | do_image`)
 
 ```dcf
 //@schema $draw/recipe
 name = desk-worker
-target = aws_ami                // aws_ami | gcp_image | qemu
+target = aws_ami                // aws_ami | gcp_image | qemu | do_image
 tag = "desk-worker"
 output_dcf = "./generated/ami.dcf"
 
 vm {
   base_image = "ami-0c55b159cbfafe1f0"
-  region = us-east-1            // GCP: also set `project` and `zone`
+  region = us-east-1            // GCP: also set `project` and `zone`; do_image: see docs/vm-images.md
   instance_type = t3.small
   disk_size = 20GB
   ssh_user = ubuntu
   // endpoint = "http://127.0.0.1:4566"  // optional LocalStack/mock endpoint
+  // generalize = false            // keep machine-id, SSH host keys and cloud-init state (default: generalize)
 }
 
 provisioners = [
@@ -114,7 +115,7 @@ Use `draw render image.dcf` to inspect the generated provisioning script before 
 When `output_dcf = "./generated/image.dcf"` is set, `draw build` writes:
 ```dcf
 IMAGE = "localhost/my-api:v1"
-ARTIFACT_ID = "sha256:..."      // or "ami-..." / "projects/.../global/images/..."
+ARTIFACT_ID = "sha256:..."      // or "ami-..." / "projects/.../global/images/..." / a DigitalOcean image id
 TARGET = "oci"
 RECIPE_HASH = "..."
 CONTEXT_HASH = "..."
@@ -151,7 +152,7 @@ vm {
 ### Quick CLI Reference
 
 ```bash
-draw init [image.dcf] [--target oci|aws_ami|gcp_image|qemu]
+draw init [image.dcf] [--target oci|aws_ami|gcp_image|qemu|do_image]
 draw import <Dockerfile> [-o image.dcf] [--name NAME]
 draw schemas
 draw validate <image.dcf>

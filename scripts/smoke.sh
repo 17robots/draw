@@ -10,6 +10,7 @@ SSH_TAG="localhost/draw-smoke-ssh-$$:v1"
 BAKE_TAG_A="localhost/draw-smoke-bake-a-$$:v1"
 BAKE_TAG_B="localhost/draw-smoke-bake-b-$$:v1"
 MOCK_PID=""
+DO_MOCK_PID=""
 REG_NAME="draw-smoke-registry-$$"
 REG_STARTED=""
 REG_IMG_V1=""
@@ -27,6 +28,7 @@ run_dcf() {
 
 cleanup() {
   if [ -n "${MOCK_PID:-}" ]; then kill "$MOCK_PID" 2>/dev/null || true; fi
+  if [ -n "${DO_MOCK_PID:-}" ]; then kill "$DO_MOCK_PID" 2>/dev/null || true; fi
   if [ -n "$REG_STARTED" ]; then
     "$OCI_CLI" rm -f "$REG_NAME" >/dev/null 2>&1 || true
     "$OCI_CLI" rmi -f "$REG_IMG_V1" "$REG_IMG_V2" >/dev/null 2>&1 || true
@@ -41,6 +43,8 @@ echo "==> 1. version / schemas / init / validate / render"
 "$DRAW" schemas
 (cd "$TMP" && "$DRAW" init starter.dcf && "$DRAW" validate starter.dcf)
 run_dcf check "$TMP/starter.dcf"
+(cd "$TMP" && "$DRAW" init do-starter.dcf --target do_image && "$DRAW" validate do-starter.dcf)
+run_dcf check "$TMP/do-starter.dcf"
 
 echo "==> 2. draw import Dockerfile (multi-stage)"
 cat <<'EOF' > "$TMP/Dockerfile"
@@ -134,6 +138,159 @@ echo "$OUT" | grep "ended without reporting a provisioning result" >/dev/null ||
 [ ! -e "$TMP/qemu/out/boot.qcow2" ] || fail "a boot without a provisioning result left a disk"
 (printf '%s\n' "draw-provision-result: ok exit=0" > "$TMP/qemu/bootbin/console"; cd "$TMP/qemu" && PATH="$TMP/qemu/bootbin" "$DRAW" build boot.dcf | grep "^built: " >/dev/null) || fail "qemu boot with successful provisioning failed"
 [ -e "$TMP/qemu/out/boot.qcow2" ] || fail "the provisioned disk is missing"
+
+echo "==> 2c. DigitalOcean custom image: qemu boot -> flattened qcow2 -> Spaces -> POST /v2/images"
+# A mock DigitalOcean API (path prefix = scenario) and Spaces (bucket = scenario) on one port.
+python3 - "$TMP/do-mock.log" <<'PY' &
+import json, sys
+from http.server import HTTPServer, BaseHTTPRequestHandler
+log = open(sys.argv[1], "w", buffering=1)
+calls = {}
+def count(key):
+    calls[key] = calls.get(key, 0) + 1
+    return calls[key]
+IMG = 424242
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def reply(self, status, body=b"", headers=()):
+        self.send_response(status)
+        for k, v in headers: self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body if isinstance(body, bytes) else body.encode())
+    def handle_any(self, method):
+        n = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(n).decode("utf-8", "replace") if n else ""
+        auth = self.headers.get("Authorization", "")
+        sc, _, rest = self.path.lstrip("/").partition("/")
+        log.write(f"{method} {self.path} body={body[:2000]}\n")
+        if rest.startswith("v2/images"):
+            if auth != "Bearer dop_v1_smoketoken":
+                return self.reply(401, '{"id":"Unauthorized"}')
+            if method == "POST":
+                return self.reply(202, json.dumps({"image": {"id": IMG, "name": "x", "status": "NEW", "error_message": ""}}))
+            if method == "DELETE":
+                return self.reply(204)
+            if (sc == "flaky" and count("flaky") <= 2) or sc == "down":
+                return self.reply(503, '{"id":"service_unavailable"}')
+            state = {"status": "available", "error_message": ""}
+            if sc == "importfail":
+                state = {"status": "NEW", "error_message": "Unsupported image format"}
+            return self.reply(200, json.dumps({"image": dict(id=IMG, **state)}))
+        # Spaces, path-style: /<bucket>/<key>
+        signed = auth.startswith("AWS4-HMAC-SHA256 Credential=SMOKEKEYID/") and "x-amz-content-sha256" in {k.lower() for k in self.headers.keys()}
+        if not signed:
+            return self.reply(403, b"<Error><Code>SignatureDoesNotMatch</Code></Error>")
+        if method == "PUT":
+            return self.reply(200, headers=[("ETag", '"smoke-etag"')])
+        if method == "DELETE":
+            return self.reply(204)
+        return self.reply(400, b"<Error><Code>InvalidRequest</Code></Error>")
+    def do_GET(self): self.handle_any("GET")
+    def do_PUT(self): self.handle_any("PUT")
+    def do_POST(self): self.handle_any("POST")
+    def do_DELETE(self): self.handle_any("DELETE")
+HTTPServer(("127.0.0.1", 19812), H).serve_forever()
+PY
+DO_MOCK_PID=$!
+sleep 0.5
+printf '%s\n' "draw-provision-result: ok exit=0" > "$TMP/qemu/bootbin/console"
+cat <<EOF > "$TMP/qemu/do-ok.dcf"
+name = smoke-do-ok
+target = do_image
+tags = ["cloudlab"]
+output_dcf = "$TMP/qemu/generated/do-ok.dcf"
+vm {
+  base_image = "$TMP/qemu/base.qcow2"
+  boot = true
+  region = nyc3
+  spaces_bucket = "ok"
+  distribution = "Ubuntu"
+  output_path = "$TMP/qemu/out/do-ok.qcow2"
+  endpoint = "http://127.0.0.1:19812/ok"
+  spaces_endpoint = "http://127.0.0.1:19812"
+}
+provisioners = ["echo baked"]
+EOF
+do_variant() { # scenario, wait_secs
+  sed -e "s/do-ok/do-$1/g" -e "s#spaces_bucket = \"ok\"#spaces_bucket = \"$1\"#" -e "s#19812/ok\"#19812/$1\"#" -e "s#^  boot = true#  boot = true, wait_secs = $2#" "$TMP/qemu/do-ok.dcf" > "$TMP/qemu/do-$1.dcf"
+}
+do_build() { # recipe; prints the build's output. The credentials are set for this command only.
+  (cd "$TMP/qemu" && PATH="$TMP/qemu/bootbin" DIGITALOCEAN_TOKEN=dop_v1_smoketoken SPACES_ACCESS_KEY_ID=SMOKEKEYID SPACES_SECRET_ACCESS_KEY=SMOKESECRET "$DRAW" build "$1" 2>&1)
+}
+no_secrets() { # output
+  if printf '%s' "$1" | grep -e dop_v1_smoketoken -e SMOKESECRET -e SMOKEKEYID -e X-Amz-Signature >/dev/null; then fail "a credential or presigned URL leaked into draw's output: $1"; fi
+}
+# Without credentials nothing is built, uploaded or written.
+if OUT=$(cd "$TMP/qemu" && env -u DIGITALOCEAN_TOKEN -u DIGITALOCEAN_ACCESS_TOKEN -u SPACES_ACCESS_KEY_ID -u SPACES_SECRET_ACCESS_KEY PATH="$TMP/qemu/bootbin" "$DRAW" build do-ok.dcf 2>&1); then fail "do_image build without credentials succeeded: $OUT"; fi
+echo "$OUT" | grep "requires DIGITALOCEAN_TOKEN, SPACES_ACCESS_KEY_ID, SPACES_SECRET_ACCESS_KEY in the environment" >/dev/null || fail "unexpected do_image error: $OUT"
+[ ! -s "$TMP/do-mock.log" ] || fail "a build without credentials called the API"
+[ ! -e "$TMP/qemu/out/do-ok.qcow2" ] || fail "a build without credentials wrote a disk"
+# Happy path: one PUT, the import from a presigned URL, the upload deleted once the image is available.
+OUT=$(do_build do-ok.dcf) || fail "do_image build failed: $OUT"
+no_secrets "$OUT"
+grep -q 'ARTIFACT_ID = "424242"' "$TMP/qemu/generated/do-ok.dcf" || fail "the output DCF does not name the image id"
+grep -q 'TARGET = "do_image"' "$TMP/qemu/generated/do-ok.dcf"
+[ "$(cat "$TMP/qemu/out/do-ok.qcow2")" = "$(printf 'QFI\373stub-overlay')" ] || fail "the flattened disk is not what qemu-img convert wrote"
+[ ! -e "$TMP/qemu/out/do-ok.qcow2.overlay.partial" ] && [ ! -e "$TMP/qemu/out/do-ok.qcow2.partial" ] || fail "intermediate disks were left behind"
+grep "^PUT /ok/draw/cloudlab-[0-9a-f]*-[0-9]*t[0-9]*z-[0-9a-f]*\.qcow2 " "$TMP/do-mock.log" >/dev/null || fail "the disk was not uploaded to Spaces under a per-build key"
+grep '^POST /ok/v2/images body=.*"url":"http://127.0.0.1:19812/ok/draw/cloudlab-[0-9a-z-]*\.qcow2?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=SMOKEKEYID%2F' "$TMP/do-mock.log" >/dev/null || fail "the image was not imported from a presigned URL"
+grep '^POST /ok/v2/images body=.*"region":"nyc3","distribution":"Ubuntu"' "$TMP/do-mock.log" >/dev/null || fail "the import did not name region and distribution"
+grep -q "^GET /ok/v2/images/424242 " "$TMP/do-mock.log" || fail "the image was not polled"
+grep -q "^DELETE /ok/draw/cloudlab-" "$TMP/do-mock.log" || fail "the upload was not deleted"
+if grep "^DELETE /ok/v2/images" "$TMP/do-mock.log" >/dev/null; then fail "a good image was deleted"; fi
+if grep SMOKESECRET "$TMP/do-mock.log" >/dev/null; then fail "the Spaces secret key was sent"; fi
+# The boot generalizes the image (cloud-init clean, machine-id, SSH host keys) unless vm.generalize = false.
+seed_wrapper() { python3 -c 'import base64,re,sys; print(base64.b64decode(re.search(r"content: (\S+)", open(sys.argv[1]).read()).group(1)).decode())' "$TMP/qemu/.draw/$1-seed/user-data"; }
+seed_wrapper smoke-do-ok | grep -q "cloud-init clean --logs --seed" || fail "the do_image boot does not generalize the image"
+seed_wrapper smoke-do-ok | grep -q ": > /etc/machine-id" || fail "the do_image boot does not reset the machine id"
+# A second build of the same recipe uploads to its own key and deletes only that.
+OUT=$(do_build do-ok.dcf) || fail "second do_image build failed: $OUT"
+[ "$(grep -c "^PUT /ok/draw/" "$TMP/do-mock.log")" = 2 ] || fail "expected two uploads"
+[ "$(grep "^PUT /ok/draw/" "$TMP/do-mock.log" | cut -d' ' -f2 | sort -u | wc -l)" = 2 ] || fail "two builds of one recipe uploaded to the same key"
+[ "$(grep "^DELETE /ok/draw/" "$TMP/do-mock.log" | cut -d' ' -f2 | sort -u | wc -l)" = 2 ] || fail "each build must delete its own upload"
+sed -e 's/smoke-do-ok/smoke-do-raw/' -e 's#generated/do-ok.dcf#generated/do-raw.dcf#' -e 's#out/do-ok.qcow2#out/do-raw.qcow2#' -e 's#^  boot = true#  boot = true, generalize = false#' "$TMP/qemu/do-ok.dcf" > "$TMP/qemu/do-raw.dcf"
+OUT=$(do_build do-raw.dcf) || fail "do_image build with generalize = false failed: $OUT"
+if seed_wrapper smoke-do-raw | grep -e "cloud-init clean" -e machine-id -e ssh_host_ >/dev/null; then fail "generalize = false still generalized the image"; fi
+# A dry run leaves the handoff file byte-identical, calls nothing and writes no disk.
+DO_SUM=$(cksum < "$TMP/qemu/generated/do-ok.dcf")
+DO_LINES=$(wc -l < "$TMP/do-mock.log")
+rm -f "$TMP/qemu/out/do-ok.qcow2"
+OUT=$(cd "$TMP/qemu" && PATH="$TMP/qemu/nobin" "$DRAW" build do-ok.dcf --dry-run)
+echo "$OUT" | grep 'ARTIFACT_ID = "dry-run-do_image-' >/dev/null || fail "dry run did not print the would-be DCF: $OUT"
+[ "$(cksum < "$TMP/qemu/generated/do-ok.dcf")" = "$DO_SUM" ] || fail "--dry-run overwrote the do_image handoff file"
+[ "$(wc -l < "$TMP/do-mock.log")" = "$DO_LINES" ] || fail "--dry-run called the DigitalOcean API or Spaces"
+[ ! -e "$TMP/qemu/out/do-ok.qcow2" ] || fail "--dry-run wrote a disk"
+# The image poll answers 503 twice, then available: the build succeeds.
+do_variant flaky 60
+OUT=$(do_build do-flaky.dcf) || fail "do_image build with transient API errors failed: $OUT"
+grep -q 'ARTIFACT_ID = "424242"' "$TMP/qemu/generated/do-flaky.dcf"
+[ "$(grep -c "^GET /flaky/v2/images/424242 " "$TMP/do-mock.log")" -ge 3 ] || fail "image poll errors were not retried"
+# The import fails: the image and the upload are deleted, and nothing is left behind.
+do_variant importfail 60
+if OUT=$(do_build do-importfail.dcf); then fail "do_image build with a failed import succeeded: $OUT"; fi
+no_secrets "$OUT"
+echo "$OUT" | grep "DigitalOcean image 424242 failed to import: Unsupported image format; the image and the uploaded object were deleted" >/dev/null || fail "unexpected do_image error: $OUT"
+grep -q "^DELETE /importfail/v2/images/424242 " "$TMP/do-mock.log" || fail "the failed image was not deleted"
+grep -q "^DELETE /importfail/draw/cloudlab-" "$TMP/do-mock.log" || fail "the upload of a failed import was not deleted"
+[ ! -e "$TMP/qemu/generated/do-importfail.dcf" ] || fail "an output DCF was written for a failed import"
+[ ! -e "$TMP/qemu/out/do-importfail.qcow2" ] || fail "a failed import left a disk"
+# The image poll keeps failing: the build fails at the deadline and cleans up.
+do_variant down 1
+if OUT=$(do_build do-down.dcf); then fail "do_image build whose image never became available succeeded: $OUT"; fi
+no_secrets "$OUT"
+echo "$OUT" | grep "DigitalOcean image 424242 did not become available within 1s (last: DigitalOcean GET image HTTP 503" >/dev/null || fail "unexpected do_image error: $OUT"
+grep -q "^DELETE /down/v2/images/424242 " "$TMP/do-mock.log" || fail "the unfinished image was not deleted"
+grep -q "^DELETE /down/draw/cloudlab-" "$TMP/do-mock.log" || fail "the upload was not deleted"
+[ ! -e "$TMP/qemu/generated/do-down.dcf" ] || fail "an output DCF was written for an image that never became available"
+[ ! -e "$TMP/qemu/out/do-down.qcow2" ] || fail "a timed-out import left a disk"
+# A failed provisioning run uploads nothing.
+do_variant provfail 60
+if OUT=$(printf '%s\n' "draw-provision-result: failed exit=7" > "$TMP/qemu/bootbin/console"; do_build do-provfail.dcf); then fail "do_image build with failed provisioning succeeded: $OUT"; fi
+echo "$OUT" | grep "provisioning failed in the QEMU boot (draw-provision-result: failed exit=7" >/dev/null || fail "unexpected do_image error: $OUT"
+if grep " /provfail/" "$TMP/do-mock.log" >/dev/null; then fail "a disk whose provisioning failed was uploaded"; fi
+kill "$DO_MOCK_PID" 2>/dev/null || true
+DO_MOCK_PID=""
 
 # Everything below builds real images. macOS CI runners have no podman or docker, so skip
 # there; set DRAW_SMOKE_REQUIRE_OCI=1 to make a missing builder a failure instead.

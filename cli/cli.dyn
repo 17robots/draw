@@ -58,7 +58,7 @@ fn print_usage() {
   console.println("draw {} — DCF-native container & golden VM image baker", core.draw_version())
   console.println("")
   console.println("Usage:")
-  console.println("  draw init     [image.dcf] [--target oci|aws_ami|gcp_image|qemu]  Scaffold a starter recipe")
+  console.println("  draw init     [image.dcf] [--target oci|aws_ami|gcp_image|qemu|do_image]  Scaffold a starter recipe")
   console.println("  draw import   <Dockerfile> [-o image.dcf]                        Convert Dockerfile to image.dcf")
   console.println("  draw schemas  [install]                                          Install DCF schemas for dcf lsp")
   console.println("  draw validate <image.dcf>                                        Validate recipe & stage graph")
@@ -304,6 +304,8 @@ fn cmd_init(arena: *mem.Arena, args: [][]const u8) i32 {
     body = "// Golden AWS EC2 worker AMI recipe (Podman + desk agent pre-baked)\nname = desk-worker-ami\ntarget = aws_ami\ntags = [\"desk-worker\"]\noutput_dcf = \"./generated/ami.dcf\"\n\nvm {\n  base_image = \"ami-0c55b159cbfafe1f0\"\n  region = us-east-1\n  instance_type = t3.small\n  disk_size = 20GB\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent, version = \"0.1.0\" }\n  { kind = shell, name = tune, inline = [\"sysctl -w net.ipv4.ip_forward=1\"] }\n]\n"
   } else if bytes.equal(tgt, "gcp_image") {
     body = "// Golden GCP Compute worker image recipe (Podman + desk agent pre-baked)\nname = desk-worker-gcp\ntarget = gcp_image\ntags = [\"desk-worker\"]\noutput_dcf = \"./generated/gcp_image.dcf\"\n\nvm {\n  base_image = \"projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64\"\n  project = \"my-gcp-project\"\n  region = us-central1\n  zone = us-central1-a\n  instance_type = e2-small\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent, version = \"0.1.0\" }\n]\n"
+  } else if bytes.equal(tgt, "do_image") {
+    body = "// Golden DigitalOcean custom image recipe: a local QEMU boot runs the provisioners, then draw flattens the\n// disk, uploads it to Spaces and imports it (needs `qemu-img`, `qemu-system-x86_64`, `genisoimage` or `mkisofs`,\n// and DIGITALOCEAN_TOKEN, SPACES_ACCESS_KEY_ID, SPACES_SECRET_ACCESS_KEY in the environment)\nname = desk-worker-do\ntarget = do_image\ntags = [\"desk-worker\"]\noutput_dcf = \"./generated/do_image.dcf\"\n\nvm {\n  base_image = \"./noble-server-cloudimg-amd64.img\"\n  boot = true\n  region = nyc3\n  spaces_bucket = \"my-images\"\n  distribution = \"Ubuntu\"\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent, version = \"0.1.0\" }\n]\n"
   } else if bytes.equal(tgt, "qemu") {
     body = "// Local QEMU qcow2 golden VM recipe (needs `qemu-img` on PATH and an existing base_image)\nname = local-vm\ntarget = qemu\ntags = [\"local-vm\"]\noutput_dcf = \"./generated/vm.dcf\"\n\nvm {\n  base_image = \"./base-ubuntu.qcow2\"\n  disk_size = 10GB\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent }\n]\n"
   } else {

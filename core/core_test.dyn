@@ -338,7 +338,7 @@ fn test_vm_cloud_init_user_data_and_qemu_seed() {
   testing.expect(has_substr(ud, "#cloud-config"), "NoCloud cloud-config header")
   testing.expect(has_substr(ud, "poweroff"), "cloud-init auto-poweroff after baking")
   testing.expect(has_substr(ud, "/var/lib/draw/build.sh"), "runs the builder wrapper")
-  wrapper_b64 := base64.encode(arena, render_cloud_builder_script(arena, render_vm_provision_script(arena, &loaded.recipe)))
+  wrapper_b64 := base64.encode(arena, render_cloud_builder_script(arena, render_vm_provision_script(arena, &loaded.recipe), false))
   testing.expect(has_substr(ud, wrapper_b64), "the wrapper reports the provisioning result on the serial console")
 
   // A missing base image (or qemu-img) is a failed build, never a stand-in file at the disk path.

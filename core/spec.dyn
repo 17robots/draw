@@ -79,6 +79,19 @@ pub struct VmConfigSpec {
   /// 0 when unset: each wait then uses its own default (see vm.dyn).
   wait_secs: u32,
   from_oci: str,
+  /// `target = do_image`: the Spaces bucket the flattened disk is uploaded to for the import.
+  spaces_bucket: str,
+  /// `target = do_image`: the Spaces region ("" means `region`).
+  spaces_region: str,
+  /// `target = do_image`: the Spaces endpoint ("" means `https://<spaces_region>.digitaloceanspaces.com`).
+  spaces_endpoint: str,
+  /// `target = do_image`: keep the uploaded disk in the bucket after a successful import.
+  keep_upload: bool,
+  /// `target = do_image`: the image's distribution label ("" sends none).
+  distribution: str,
+  /// Generalize the image after provisioning (cloud-init clean, machine-id, SSH host keys); on
+  /// unless the recipe sets `generalize = false`. See `vm_generalizes`.
+  generalize: bool,
 }
 
 /// Recipe-level supply-chain gate (`sbom { ... }`). `draw build` enforces it against the
@@ -624,6 +637,12 @@ fn decode_recipe(arena: *mem.Arena, root: *const dcf.Value) LoadRecipeResult {
       boot: val_bool(dcf.get(vm_node, "boot"), false),
       wait_secs: val_u32(dcf.get(vm_node, "wait_secs"), 0),
       from_oci: val_str(dcf.get(vm_node, "from_oci"), ""),
+      spaces_bucket: val_str(dcf.get(vm_node, "spaces_bucket"), ""),
+      spaces_region: val_str(dcf.get(vm_node, "spaces_region"), ""),
+      spaces_endpoint: val_str(dcf.get(vm_node, "spaces_endpoint"), ""),
+      keep_upload: val_bool(dcf.get(vm_node, "keep_upload"), false),
+      distribution: val_str(dcf.get(vm_node, "distribution"), ""),
+      generalize: val_bool(dcf.get(vm_node, "generalize"), true),
     }
   }
 
@@ -693,7 +712,50 @@ fn decode_recipe(arena: *mem.Arena, root: *const dcf.Value) LoadRecipeResult {
     if bytes.equal(rec.target, "gcp_image") && rec.vm.project.len == 0 {
       return LoadRecipeResult{ ok: false, error: "target = gcp_image requires `vm.project`" }
     }
+    if bytes.equal(rec.target, "do_image") {
+      why := do_image_recipe_problem(arena, &rec)
+      if why.len > 0 { return LoadRecipeResult{ ok: false, error: why } }
+    }
   }
 
   return LoadRecipeResult{ recipe: rec, ok: true }
+}
+
+// A DigitalOcean slug: lowercase letters then digits (`nyc3`, `fra1`).
+fn is_do_region_slug(s: str) bool {
+  i: usize = 0
+  for i < s.len && s[i] >= 'a' && s[i] <= 'z' { i += 1 }
+  if i == 0 || i == s.len { return false }
+  for i < s.len {
+    if s[i] < '0' || s[i] > '9' { return false }
+    i += 1
+  }
+  return true
+}
+
+// Why a `target = do_image` recipe cannot be built, or "".
+fn do_image_recipe_problem(arena: *mem.Arena, rec: *const RecipeSpec) str {
+  if !rec.vm.boot {
+    return "target = do_image requires `vm.boot = true` (the provisioners run in a local QEMU boot before the disk is uploaded)"
+  }
+  if rec.vm.spaces_bucket.len == 0 {
+    return "target = do_image requires `vm.spaces_bucket` (DigitalOcean imports custom images only from a URL; draw uploads the disk there)"
+  }
+  if !is_do_region_slug(rec.vm.region) {
+    return strings.format(arena, "target = do_image requires `vm.region` to be a DigitalOcean region slug such as nyc3 (got '{}')", rec.vm.region)
+  }
+  if rec.vm.spaces_region.len > 0 && !is_do_region_slug(rec.vm.spaces_region) {
+    return strings.format(arena, "`vm.spaces_region` must be a DigitalOcean region slug such as nyc3 (got '{}')", rec.vm.spaces_region)
+  }
+  // DigitalOcean tag names: letters, digits, `:`, `-` and `_`, at most 255 bytes.
+  for t in rec.tags {
+    ok := t.len > 0 && t.len <= 255
+    for ch in t {
+      if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == ':' || ch == '-' || ch == '_') { ok = false }
+    }
+    if !ok {
+      return strings.format(arena, "target = do_image: tag '{}' is not a valid DigitalOcean tag (letters, digits, ':', '-' and '_', at most 255)", t)
+    }
+  }
+  return ""
 }

@@ -1,9 +1,9 @@
 // Top-level image recipe schema for draw (OCI containers + Packer-style VM golden images).
 
 type VmTargetConfig = {
-  /// Base AMI ID, GCP source image family, or local base qcow2 path (`qemu`: must exist; relative to the working directory).
+  /// Base AMI ID, GCP source image family, or local base qcow2 path (`qemu` / `do_image`: must exist; relative to the working directory).
   base_image: string min 1
-  /// Cloud region (e.g. "us-east-1" or "us-central1").
+  /// Cloud region (e.g. "us-east-1" or "us-central1"; `do_image`: the DigitalOcean region slug the image is imported into, e.g. "nyc3").
   region: string = us-east-1 min 1
   /// Cloud availability zone (GCP / EC2).
   zone?: string min 1
@@ -15,16 +15,28 @@ type VmTargetConfig = {
   disk_size: size = 20GB min 1GB
   /// SSH user on the builder VM.
   ssh_user: string = ubuntu min 1
-  /// Optional custom API endpoint (LocalStack / mock testing).
+  /// Optional custom API endpoint (LocalStack / mock testing; `do_image`: the DigitalOcean API, default `https://api.digitalocean.com`).
   endpoint?: string min 1
-  /// Output disk path (for `target = qemu`; default `.draw/<name>-<recipe hash>.qcow2`). Written only when the build succeeds.
+  /// Output disk path (`qemu`: the overlay; `do_image`: the flattened disk that is uploaded; default `.draw/<name>-<recipe hash>.qcow2`). Written only when the build succeeds.
   output_path?: string min 1
-  /// Boot QEMU headless with NoCloud cloud-init seed ISO to bake provisioners live into the qcow2 disk (needs `qemu-system-x86_64` and `genisoimage` or `mkisofs`).
+  /// Boot QEMU headless with NoCloud cloud-init seed ISO to bake provisioners live into the qcow2 disk (needs `qemu-system-x86_64` and `genisoimage` or `mkisofs`). Required by `do_image`.
   boot: bool = false
-  /// Maximum seconds each wait may take; a wait that times out fails the build. Unset: 1800 for the builder VM (or `qemu` boot) running the provisioners, and 3600 for the `aws_ami` / `gcp_image` image becoming available. Set, it applies to each wait.
+  /// Maximum seconds each wait may take; a wait that times out fails the build. Unset: 1800 for the builder VM (or `qemu` / `do_image` boot and flatten) running the provisioners, and 3600 for the `aws_ami` / `gcp_image` / `do_image` image becoming available (and for the `do_image` upload). Set, it applies to each wait.
   wait_secs?: u32 min 1
   /// Optional OCI image reference to pre-pull and bake into the VM as a systemd service (`draw-app.service`).
   from_oci?: string min 1
+  /// Generalize the image once the provisioners succeeded (default true; `qemu` only with `boot = true`): `cloud-init clean --logs --seed`, empty `/etc/machine-id` (with `/var/lib/dbus/machine-id` a link to it), and, where cloud-init is installed, remove the SSH host keys. `false` keeps the raw state of the build.
+  generalize?: bool
+  /// `do_image`: the DigitalOcean Spaces bucket the flattened disk is uploaded to (DigitalOcean imports custom images only from a URL). Credentials: `SPACES_ACCESS_KEY_ID`, `SPACES_SECRET_ACCESS_KEY`.
+  spaces_bucket?: string min 1
+  /// `do_image`: the Spaces region of `spaces_bucket` (default: `region`).
+  spaces_region?: string min 1
+  /// `do_image`: custom Spaces endpoint (default `https://<spaces_region>.digitaloceanspaces.com`; objects are addressed path-style).
+  spaces_endpoint?: string min 1
+  /// `do_image`: keep the uploaded disk in the bucket after a successful import (default: delete it). A failed build always deletes it.
+  keep_upload?: bool
+  /// `do_image`: the image's distribution label, e.g. "Ubuntu" or "Debian".
+  distribution?: string min 1
 }
 
 type CopyStep = {
@@ -68,8 +80,8 @@ type VerifyCheck = {
 /// Unique recipe name.
 name: string min 1 max 128
 
-/// Build target: OCI container image or golden VM image (AWS AMI, GCP Image, QEMU qcow2).
-target: oci | aws_ami | gcp_image | qemu = oci
+/// Build target: OCI container image or golden VM image (AWS AMI, GCP Image, QEMU qcow2, DigitalOcean custom image).
+target: oci | aws_ami | gcp_image | qemu | do_image = oci
 
 /// Single output tag shorthand (e.g. "localhost/my-app:dev").
 tag?: string min 1
@@ -168,7 +180,7 @@ verify?: [string min 1 | VerifyCheck]
 /// Single-arch local OCI builds only; for multi-arch or remote builds run `draw sbom` after the build.
 sbom?: SbomPolicy
 
-/// VM builder configuration (required when `target = aws_ami | gcp_image | qemu`).
+/// VM builder configuration (required when `target = aws_ami | gcp_image | qemu | do_image`).
 vm?: VmTargetConfig
 
 /// Ordered VM provisioning steps: bare string (shell command) or full provisioner table.

@@ -12,7 +12,7 @@ Single native binary replacing both **Dockerfiles** and **HashiCorp Packer** wit
 
 - **Typed Multi-Stage OCI Recipes (`target = oci`):** Replace untyped Dockerfiles with schema-validated stages (`from`, `copy` with `--from=` & `--chown=`, `run`, `steps`, `env`, `args`, `expose`, `user`, `healthcheck`, `entrypoint`, `cmd`, multi-arch `platforms`, `cache_from`/`cache_to`, and post-build `verify` smoke checks) with live `dcf lsp` autocomplete.
 - **Supply-Chain Security (Ed25519 + SLSA v1.0 + SPDX & CycloneDX 1.5 SBOMs):** Pure-Dyn RFC 8032 Ed25519 signing with embedded in-toto/SLSA v1.0 provenance, SPDX 2.3 and CycloneDX 1.5 SBOMs (`draw sbom`), and OCI 1.1 registry push/verify (`<tag>.sig` & `<tag>.sbom`, bound to the image digest; `draw verify` requires a trusted `--pub` key) with full **OCI Registry Bearer Auth** (`~/.docker/config.json`, `containers/auth.json`, `REGISTRY_*`).
-- **Packer-Style Golden VM Baking (`target = aws_ami | gcp_image | qemu`):** Pre-bake `podman`, `desk_agent` (systemd unit), `vm.from_oci` container-to-VM systemd services, `file`, and `shell` provisioners into AWS AMIs (pure-Dyn **AWS SigV4**), GCP Compute Images, or local QEMU `.qcow2` disks.
+- **Packer-Style Golden VM Baking (`target = aws_ami | gcp_image | qemu | do_image`):** Pre-bake `podman`, `desk_agent` (systemd unit), `vm.from_oci` container-to-VM systemd services, `file`, and `shell` provisioners into AWS AMIs (pure-Dyn **AWS SigV4**), GCP Compute Images, local QEMU `.qcow2` disks, or DigitalOcean custom images (a QEMU boot uploaded to Spaces and imported).
 - **Parallel Bake, Watch, Remote SSH Builder & Prune:** `draw bake` builds multi-recipe dependency waves in parallel; `draw watch` rebuilds on save; `--builder ssh://user@host` offloads builds; `draw prune` cleans scratch files and build history.
 - **Instant Migration & Zero-Glue Handoff:** `draw import Dockerfile -o image.dcf` converts multi-stage Dockerfiles, and `output_dcf = "./generated/image.dcf"` writes immutable tags/digests/AMI IDs as valid DCF for `dam` and `desk`.
 
@@ -27,7 +27,7 @@ just install
 # Upgrade later to the newest release (SHA-256 verified; mise installs use `mise upgrade`)
 draw self-update            # or: draw self-update --check, draw self-update 1.2.3
 
-# Scaffold a starter recipe (oci | aws_ami | gcp_image | qemu)
+# Scaffold a starter recipe (oci | aws_ami | gcp_image | qemu | do_image)
 draw init image.dcf
 # or convert an existing Dockerfile:
 draw import Dockerfile -o image.dcf

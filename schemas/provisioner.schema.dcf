@@ -1,4 +1,4 @@
-// Packer-style VM provisioner schema for draw (`aws_ami`, `gcp_image`, `qemu`).
+// Packer-style VM provisioner schema for draw (`aws_ami`, `gcp_image`, `qemu`, `do_image`).
 
 /// Provisioner type: shell commands, file upload, Podman install, or pre-baked desk agent.
 kind: shell | file | podman | desk_agent

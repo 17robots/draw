@@ -1,0 +1,204 @@
+// Regression tests for image generalization (`vm.generalize`, on by default): the builder wrapper
+// cleans cloud-init, empties the machine id and removes the SSH host keys only after the
+// provisioners succeeded, before it reports the result and powers off; `generalize = false` leaves
+// the raw state. The wrapper is also run for real, against a scratch root: its paths, the serial
+// port, `cloud-init` and `shutdown` are rewritten to files under that root first, so the test never
+// touches this machine.
+
+use "core/bytes"
+use "heap/encoding/base64"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/process"
+use "std/time"
+use "std/testing"
+
+const GenTestDir: str = "/tmp/draw-generalize-test"
+
+fn index_of(hay: str, needle: str) usize {
+  return bytes.find(hay, needle) catch hay.len
+}
+
+fn test_wrapper_generalizes_after_provisioning_and_before_the_result() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  w := render_cloud_builder_script(arena, "#!/usr/bin/env bash\necho baked\n", true)
+  steps: [8]str = [
+    "/var/lib/draw/provision.sh || rc=$?\n",
+    "if [ \"$rc\" -eq 0 ]; then\n  echo \"==> [draw] generalizing the image",
+    "    cloud-init clean --logs --seed || rc=$?\n",
+    "    rm -f /etc/ssh/ssh_host_* || rc=$?\n",
+    "if [ -e /etc/machine-id ]; then : > /etc/machine-id || rc=$?; fi\n",
+    "ln -sf /etc/machine-id /var/lib/dbus/machine-id || rc=$?",
+    "line=\"draw-provision-result: ${outcome} exit=${rc}\"",
+    "if [ \"$rc\" -eq 0 ]; then sync; shutdown -h now || poweroff; fi",
+  ]
+  prev: usize = 0
+  for i in 0..steps.len {
+    at := index_of(w, steps[i])
+    testing.expect(at < w.len, strings.format(arena, "the wrapper has step {}: {}", i, steps[i]))
+    if i > 0 { testing.expect(at > prev, strings.format(arena, "step {} comes after step {}: {}", i, i - 1, steps[i])) }
+    prev = at
+  }
+  // The host keys are removed only where cloud-init will regenerate them.
+  testing.expect(index_of(w, "rm -f /etc/ssh/ssh_host_*") > index_of(w, "if command -v cloud-init >/dev/null 2>&1; then"), "host keys are removed inside the cloud-init branch")
+  testing.expect(index_of(w, "rm -f /etc/ssh/ssh_host_*") < index_of(w, "  fi\n  if [ -e /etc/machine-id ]"), "and only there")
+
+  raw := render_cloud_builder_script(arena, "#!/usr/bin/env bash\necho baked\n", false)
+  absent: [4]str = ["cloud-init clean", "/etc/machine-id", "ssh_host_", "generalizing"]
+  for a in absent {
+    testing.expect(!contains(raw, a), strings.format(arena, "generalize = false leaves out '{}'", a))
+  }
+  testing.expect(contains(raw, "if [ \"$rc\" -eq 0 ]; then sync; shutdown -h now || poweroff; fi"), "generalize = false still powers off after success")
+}
+
+fn gen_recipe(arena: *mem.Arena, target: str, vm: str) RecipeSpec {
+  src := strings.format(arena, "name = gen\ntarget = {}\nvm {{ {} }}\nprovisioners = [\"echo baked\"]\n", target, vm)
+  loaded := parse_recipe_source(arena, src, "gen.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  return loaded.recipe
+}
+
+fn test_generalize_defaults_and_opt_out_per_target() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  do_vm := "base_image = \"b.qcow2\", boot = true, region = nyc3, spaces_bucket = \"bk\""
+  aws := gen_recipe(arena, "aws_ami", "base_image = ami-1")
+  testing.expect(aws.vm.generalize && vm_generalizes(&aws), "aws_ami generalizes by default")
+  aws_raw := gen_recipe(arena, "aws_ami", "base_image = ami-1, generalize = false")
+  testing.expect(!vm_generalizes(&aws_raw), "generalize = false opts out")
+  gcp := gen_recipe(arena, "gcp_image", "base_image = \"img\", project = p")
+  testing.expect(vm_generalizes(&gcp), "gcp_image generalizes by default")
+  q := gen_recipe(arena, "qemu", "base_image = \"b.qcow2\"")
+  testing.expect(!vm_generalizes(&q), "qemu without boot is not booted by draw, so not generalized")
+  qb := gen_recipe(arena, "qemu", "base_image = \"b.qcow2\", boot = true")
+  testing.expect(vm_generalizes(&qb), "qemu with boot generalizes")
+  qr := gen_recipe(arena, "qemu", "base_image = \"b.qcow2\", boot = true, generalize = false")
+  testing.expect(!vm_generalizes(&qr), "qemu boot opts out")
+  d := gen_recipe(arena, "do_image", do_vm)
+  testing.expect(vm_generalizes(&d), "do_image generalizes by default")
+  d_raw := gen_recipe(arena, "do_image", strings.format(arena, "{}, generalize = false", do_vm))
+  testing.expect(!vm_generalizes(&d_raw), "do_image opts out")
+  // The opt-out does not change the hash of a recipe that leaves it unset.
+  testing.expect(bytes.equal(aws.recipe_hash, gen_recipe(arena, "aws_ami", "base_image = ami-1").recipe_hash), "hash is stable")
+
+  // The qemu / do_image boot runs the generalizing wrapper from its cloud-init seed.
+  script := render_vm_provision_script(arena, &d)
+  ud := render_cloud_init_user_data(arena, &d, script)
+  testing.expect(contains(ud, base64.encode(arena, render_cloud_builder_script(arena, script, true))), "do_image's seed carries the generalizing wrapper")
+  ud_raw := render_cloud_init_user_data(arena, &d_raw, script)
+  testing.expect(contains(ud_raw, base64.encode(arena, render_cloud_builder_script(arena, script, false))), "the opt-out's seed carries the raw wrapper")
+}
+
+struct GenRun {
+  ok: bool,
+  output: str,
+  root: str,
+}
+
+// Runs the wrapper of `script` under `<GenTestDir>/<case>` as its root. `cloud_init` is the body of
+// the stub `cloud-init`, or "" for a machine without it.
+fn run_wrapper(arena: *mem.Arena, case_name: str, script: str, generalize: bool, cloud_init: str) GenRun {
+  root := strings.format(arena, "{}/{}", GenTestDir, case_name)
+  _ = fs.remove_tree_in(arena, root) catch {}
+  dirs: [4]str = ["etc/ssh", "var/lib/dbus", "var/lib/draw", "bin"]
+  for d in dirs {
+    _ = fs.make_directory_all(strings.format(arena, "{}/{}", root, d)) catch {}
+  }
+  _ = fs.write_all(strings.format(arena, "{}/etc/machine-id", root), "0123456789abcdef0123456789abcdef\n") catch {}
+  _ = fs.write_all(strings.format(arena, "{}/var/lib/dbus/machine-id", root), "0123456789abcdef0123456789abcdef\n") catch {}
+  _ = fs.write_all(strings.format(arena, "{}/etc/ssh/ssh_host_ed25519_key", root), "key") catch {}
+  _ = fs.write_all(strings.format(arena, "{}/etc/ssh/ssh_host_rsa_key.pub", root), "pub") catch {}
+  _ = fs.write_all(strings.format(arena, "{}/etc/ssh/sshd_config", root), "Port 22\n") catch {}
+  ci := strings.format(arena, "{}/bin/cloud-init", root)
+  if cloud_init.len > 0 { testing.expect(write_stub_tool(ci, cloud_init), "stub cloud-init written") }
+
+  w := render_cloud_builder_script(arena, script, generalize)
+  // Everything the wrapper touches is moved under the scratch root.
+  w = strings.replace(arena, w, "shutdown -h now || poweroff", strings.format(arena, "echo poweroff >> {}/power.log", root))
+  w = strings.replace(arena, w, "/dev/ttyS0", strings.format(arena, "{}/ttyS0", root))
+  w = strings.replace(arena, w, "command -v cloud-init", strings.format(arena, "command -v {}", ci))
+  w = strings.replace(arena, w, "    cloud-init clean", strings.format(arena, "    {} clean", ci))
+  w = strings.replace(arena, w, "/var/lib/", strings.format(arena, "{}/var/lib/", root))
+  w = strings.replace(arena, w, "/etc/", strings.format(arena, "{}/etc/", root))
+  testing.expect(!contains(w, "shutdown") && !contains(w, " /etc/") && !contains(w, " /var/lib/") && !contains(w, "/dev/ttyS0"), "the wrapper under test touches only the scratch root")
+  if contains(w, "shutdown") || contains(w, " /etc/") || contains(w, "/dev/ttyS0") { return GenRun{ root: root } }
+  path := strings.format(arena, "{}/wrapper.sh", root)
+  _ = fs.write_all(path, w) catch {}
+
+  empty_e: []u8
+  bash := process.find_executable(arena, "bash") catch empty_e
+  testing.expect(bash.len > 0, "bash is installed")
+  args: [2][]const u8 = [bash, path]
+  cap := process.capture(
+    arena,
+    bash,
+    args[..],
+    process.Options{ environment: inherit_env(arena), group: true },
+    process.CaptureOptions{ timeout: 20 * time.Second, output_limit: 64 * 1024, error_limit: 64 * 1024 },
+  ) catch {
+    testing.expect(false, "the wrapper ran")
+    return GenRun{ root: root }
+  }
+  return GenRun{ ok: cap.exit.finished && cap.exit.code == 0, output: strings.format(arena, "{}{}", cap.output, cap.errors), root: root }
+}
+
+fn root_file(arena: *mem.Arena, run: *const GenRun, rel: str) str {
+  return strings.format(arena, "{}/{}", run.root, rel)
+}
+
+fn expect_raw_state(arena: *mem.Arena, run: *const GenRun, what: str) {
+  testing.expect(bytes.equal(read_text(arena, root_file(arena, run, "etc/machine-id")), "0123456789abcdef0123456789abcdef\n"), strings.format(arena, "{}: machine-id kept", what))
+  testing.expect(fs.exists(root_file(arena, run, "etc/ssh/ssh_host_ed25519_key")), strings.format(arena, "{}: host keys kept", what))
+  testing.expect(!fs.exists(root_file(arena, run, "cloud-init.log")), strings.format(arena, "{}: cloud-init not cleaned", what))
+}
+
+fn test_wrapper_run_generalizes_only_a_successful_build() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  defer {
+    _ = fs.remove_tree_in(arena, GenTestDir) catch {}
+  }
+  ok_script := "#!/usr/bin/env bash\necho provisioned\n"
+  stub := strings.format(arena, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${{0%/bin/cloud-init}}/cloud-init.log\"\n")
+
+  // Success: generalized, then the ok line, then poweroff.
+  run := run_wrapper(arena, "ok", ok_script, true, stub)
+  testing.expect(run.ok, run.output)
+  testing.expect(bytes.equal(read_text(arena, root_file(arena, &run, "cloud-init.log")), "clean --logs --seed\n"), "cloud-init clean --logs --seed ran")
+  mid := fs.metadata(root_file(arena, &run, "etc/machine-id")) catch fs.Metadata{ size: 99 }
+  testing.expect(fs.exists(root_file(arena, &run, "etc/machine-id")) && mid.size == 0, "machine-id is emptied, not removed")
+  empty_l: []u8
+  link := fs.read_link(arena, root_file(arena, &run, "var/lib/dbus/machine-id")) catch empty_l
+  testing.expect(bytes.equal(link, root_file(arena, &run, "etc/machine-id")), "the dbus machine-id links to /etc/machine-id")
+  testing.expect(!fs.exists(root_file(arena, &run, "etc/ssh/ssh_host_ed25519_key")) && !fs.exists(root_file(arena, &run, "etc/ssh/ssh_host_rsa_key.pub")), "the SSH host keys are removed")
+  testing.expect(fs.exists(root_file(arena, &run, "etc/ssh/sshd_config")), "the rest of /etc/ssh stays")
+  testing.expect(index_of(run.output, "generalizing the image") < index_of(run.output, "draw-provision-result: ok exit=0"), "generalized before the result is reported")
+  testing.expect(contains(read_text(arena, root_file(arena, &run, "ttyS0")), "draw-provision-result: ok exit=0"), "the result is on the serial console")
+  testing.expect(contains(read_text(arena, root_file(arena, &run, "power.log")), "poweroff"), "the builder powers off")
+
+  // Provisioning fails: nothing is generalized and the builder stays up.
+  fail := run_wrapper(arena, "fail", "#!/usr/bin/env bash\nexit 7\n", true, stub)
+  testing.expect(!fail.ok && contains(fail.output, "draw-provision-result: failed exit=7"), fail.output)
+  expect_raw_state(arena, &fail, "failed provisioning")
+  testing.expect(!fs.exists(root_file(arena, &fail, "power.log")), "a failed build does not power off")
+
+  // The opt-out keeps the raw state.
+  raw := run_wrapper(arena, "raw", ok_script, false, stub)
+  testing.expect(raw.ok && contains(raw.output, "draw-provision-result: ok exit=0"), raw.output)
+  expect_raw_state(arena, &raw, "generalize = false")
+  testing.expect(contains(read_text(arena, root_file(arena, &raw, "power.log")), "poweroff"), "the opt-out still powers off")
+
+  // A generalization step that fails fails the build.
+  bad := run_wrapper(arena, "badclean", ok_script, true, "#!/bin/sh\nexit 3\n")
+  testing.expect(!bad.ok && contains(bad.output, "draw-provision-result: failed exit=3"), bad.output)
+  testing.expect(!fs.exists(root_file(arena, &bad, "power.log")), "a failed generalization does not power off")
+
+  // Without cloud-init nothing would regenerate the host keys: they stay; the machine id is still emptied.
+  nocloud := run_wrapper(arena, "nocloudinit", ok_script, true, "")
+  testing.expect(nocloud.ok, nocloud.output)
+  testing.expect(fs.exists(root_file(arena, &nocloud, "etc/ssh/ssh_host_ed25519_key")), "host keys kept without cloud-init")
+  nmid := fs.metadata(root_file(arena, &nocloud, "etc/machine-id")) catch fs.Metadata{ size: 99 }
+  testing.expect(nmid.size == 0, "machine-id emptied without cloud-init")
+}

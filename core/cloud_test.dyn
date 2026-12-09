@@ -21,9 +21,11 @@ struct MockReply {
   body: str,
   // Close the connection without answering (a network failure).
   drop: bool,
+  // Extra response header lines, each ending in CRLF.
+  headers: str,
 }
 
-// A scripted AWS / GCP API on 127.0.0.1. The server thread owns everything but `scenario` until
+// A scripted AWS / GCP / DigitalOcean + Spaces API on 127.0.0.1. The server thread owns everything but `scenario` until
 // `mock_stop` joins it; then `log` holds one "METHOD path body" line per request.
 struct MockCloud {
   scenario: str,
@@ -47,6 +49,14 @@ struct MockCalls {
   serial_reads: u32,
   image_gets: u32,
   delete_snapshots: u32,
+  // DigitalOcean API and Spaces (do_image_test.dyn).
+  do_image_gets: u32,
+  do_image_posts: u32,
+  do_image_deletes: u32,
+  spaces_puts: u32,
+  spaces_completes: u32,
+  spaces_object_deletes: u32,
+  spaces_aborts: u32,
 }
 
 fn xml(arena: *mem.Arena, body: str) MockReply {
@@ -224,13 +234,17 @@ fn mock_handle(arena: *mem.Arena, m: *MockCloud, conn: *net.Connection) bool {
   }
   strings.push(&m.log, strings.format(arena, "{} {} {}\n", method, path, body))
   reply := MockReply{}
-  if bytes.starts_with(path, "/compute/") {
+  if bytes.starts_with(path, "/v2/") {
+    reply = do_api_reply(arena, m, method, path, body, req[..head_end])
+  } else if bytes.starts_with(path, "/mock-bucket/") {
+    reply = spaces_reply(arena, m, method, path, body, req[..head_end])
+  } else if bytes.starts_with(path, "/compute/") {
     reply = gcp_reply(arena, m, method, path)
   } else {
     reply = aws_reply(arena, m, body)
   }
   if reply.drop { return false }
-  net.connection_write(conn, strings.format(arena, "HTTP/1.1 {} Mock\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", reply.status, reply.body.len, reply.body)) catch {}
+  net.connection_write(conn, strings.format(arena, "HTTP/1.1 {} Mock\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n{}", reply.status, reply.body.len, reply.headers, reply.body)) catch {}
   return false
 }
 
@@ -355,7 +369,7 @@ fn test_cloud_builder_script_powers_off_only_after_provisioning_succeeds() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   script := "#!/usr/bin/env bash\nset -euo pipefail\necho baked\nDRAW_PROVISION_EOF\n"
-  w := render_cloud_builder_script(arena, script)
+  w := render_cloud_builder_script(arena, script, true)
   testing.expect(bytes.starts_with(w, "#!/usr/bin/env bash\n"), "user data / startup-script is a script")
   testing.expect(contains(w, "echo baked\nDRAW_PROVISION_EOF\n"), "the provisioning script is embedded verbatim")
   testing.expect(contains(w, strings.format(arena, "<<'DRAW_PROVISION_EOF_{}'", sha256_short_hex(arena, script))), "the heredoc delimiter is unique to the script")
@@ -484,6 +498,7 @@ fn test_gcp_images_only_after_the_builder_powers_off_and_waits_for_ready() {
   testing.expect(run.calls.instance_gets >= 6, "the instance was polled through 404, STAGING, RUNNING and a dropped answer")
   testing.expect(run.calls.image_gets >= 4, "the image was polled through 404, 502 and PENDING until READY")
   testing.expect(contains(run.log, "startup-script") && contains(run.log, "draw-provision-result: ${outcome}"), "the startup-script is the builder wrapper")
+  testing.expect(contains(run.log, "cloud-init clean --logs --seed"), "the GCE builder generalizes the image by default")
   testing.expect(!contains(run.log, "/stop"), "the builder stops itself; draw does not stop it mid-provisioning")
   post_img := bytes.find(run.log, "POST /compute/v1/projects/mock-proj/global/images ") catch 0
   testing.expect(post_img > 0 && count_of(run.log[..post_img], "GET /compute/v1/projects/mock-proj/zones/us-central1-a/instances/draw-builder-") == run.calls.instance_gets + run.calls.serial_reads, "the image was requested only after the builder powered off")

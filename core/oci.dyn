@@ -43,12 +43,15 @@ pub struct BuildOptions {
   /// Internal: directories (PATH syntax) to look up the qemu target's tools in (`qemu-img`,
   /// `qemu-system-x86_64`, `genisoimage`/`mkisofs`). "" means `$PATH`. Tests point it at stubs.
   vm_tool_path: str,
-  /// Internal: the interval between `aws_ami` / `gcp_image` polls of the cloud API. 0 means 2 seconds.
+  /// Internal: the interval between `aws_ami` / `gcp_image` / `do_image` polls of the cloud API. 0 means 2 seconds.
   /// Tests shorten it.
   cloud_poll_interval: i64,
-  /// Internal: how long each `aws_ami` / `gcp_image` wait (builder provisioning, image creation) may
+  /// Internal: how long each `aws_ami` / `gcp_image` / `do_image` wait (builder provisioning, image creation) may
   /// take, in nanoseconds, in place of `vm.wait_secs` and its defaults. 0 means those. Tests shorten it.
   cloud_wait: i64,
+  /// Internal: the part size of a `do_image` multipart upload to Spaces, in bytes. 0 means 64 MiB.
+  /// Tests shrink it.
+  upload_part_size: u64,
 }
 
 /// Where a build writes its output DCF: `--emit-dcf`, else the bake target's `output_dcf`, else the
