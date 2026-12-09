@@ -1,0 +1,557 @@
+// Regression tests for the `aws_ami` and `gcp_image` builders' polling: only a builder that has
+// powered itself off after provisioning is imaged, a provisioning failure fails the build, only an
+// `available` / `READY` image is a result, and API errors are retried until the deadline instead of
+// being taken as success. Each test points `vm.endpoint` at an in-process mock cloud API and
+// shortens the waits with `BuildOptions.cloud_poll_interval` / `cloud_wait`.
+
+use "core/bytes"
+use "heap/encoding/base64"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use net "std/net"
+use socket "std/net/socket"
+use "std/thread"
+use "std/thread/posix"
+use "std/time"
+use "std/testing"
+
+struct MockReply {
+  status: u16,
+  body: str,
+  // Close the connection without answering (a network failure).
+  drop: bool,
+}
+
+// A scripted AWS / GCP API on 127.0.0.1. The server thread owns everything but `scenario` until
+// `mock_stop` joins it; then `log` holds one "METHOD path body" line per request.
+struct MockCloud {
+  scenario: str,
+  listener: net.Listener,
+  port: u16,
+  log_arena: *mem.Arena,
+  log: strings.Builder,
+  // Each request is answered in a buffer arena over this storage, allocated before the server
+  // starts: an arena of its own would map pages the other thread unmapped, which the race detector
+  // cannot see as handed over.
+  storage: []u8,
+  calls: MockCalls,
+}
+
+// How often the mock answered each kind of request.
+struct MockCalls {
+  describe_instances: u32,
+  console_reads: u32,
+  describe_images: u32,
+  instance_gets: u32,
+  serial_reads: u32,
+  image_gets: u32,
+  delete_snapshots: u32,
+}
+
+fn xml(arena: *mem.Arena, body: str) MockReply {
+  return MockReply{ status: 200, body: strings.clone(arena, body) }
+}
+
+fn console_reply(arena: *mem.Arena, text: str) MockReply {
+  return xml(arena, strings.format(arena, "<GetConsoleOutputResponse><instanceId>i-mock1</instanceId><output>{}</output></GetConsoleOutputResponse>", base64.encode(arena, text)))
+}
+
+fn instance_state(arena: *mem.Arena, st: str) MockReply {
+  // A real answer has other <name> elements before the state's.
+  return xml(arena, strings.format(arena, "<DescribeInstancesResponse><reservationSet><item><groupSet><item><groupName>default</groupName></item></groupSet><instancesSet><item><instanceId>i-mock1</instanceId><instanceState><code>0</code><name>{}</name></instanceState></item></instancesSet></item></reservationSet></DescribeInstancesResponse>", st))
+}
+
+fn image_state(arena: *mem.Arena, st: str) MockReply {
+  return xml(arena, strings.format(arena, "<DescribeImagesResponse><imagesSet><item><imageId>ami-mock9</imageId><imageState>{}</imageState><blockDeviceMapping><item><deviceName>/dev/sda1</deviceName><ebs><snapshotId>snap-mock1</snapshotId><volumeSize>200</volumeSize></ebs></item><item><deviceName>/dev/sdb</deviceName><ebs><snapshotId>snap-mock2</snapshotId></ebs></item><item><deviceName>/dev/sdc</deviceName><virtualName>ephemeral0</virtualName></item></blockDeviceMapping><stateReason><code>Client.SnapshotCopyFailed</code><message>snapshot copy failed</message></stateReason></item></imagesSet></DescribeImagesResponse>", st))
+}
+
+fn aws_reply(arena: *mem.Arena, m: *MockCloud, body: str) MockReply {
+  sc := m.scenario
+  if bytes.contains(body, "Action=RunInstances") {
+    return xml(arena, "<RunInstancesResponse><instancesSet><item><instanceId>i-mock1</instanceId></item></instancesSet></RunInstancesResponse>")
+  }
+  if bytes.contains(body, "Action=DescribeInstances") {
+    m.calls.describe_instances += 1
+    if bytes.equal(sc, "aws-instance-errors") { return MockReply{ status: 500, body: "<Response><Errors><Error><Code>InternalError</Code></Error></Errors></Response>" } }
+    if bytes.equal(sc, "aws-still-provisioning") || bytes.equal(sc, "aws-provision-failed") { return instance_state(arena, "running") }
+    if bytes.equal(sc, "aws-terminated") { return instance_state(arena, "terminated") }
+    // Booting, then provisioning, then powered off by the wrapper.
+    if m.calls.describe_instances == 1 { return instance_state(arena, "pending") }
+    if m.calls.describe_instances == 2 { return instance_state(arena, "running") }
+    if m.calls.describe_instances == 3 { return MockReply{ status: 503, body: "slow down" } }
+    return instance_state(arena, "stopped")
+  }
+  if bytes.contains(body, "Action=GetConsoleOutput") {
+    m.calls.console_reads += 1
+    if bytes.equal(sc, "aws-provision-failed") && m.calls.console_reads >= 2 {
+      return console_reply(arena, "==> [draw provisioner 1/1] shell\napt-get: unable to locate package\ndraw-provision-result: failed exit=100\n")
+    }
+    return console_reply(arena, "==> [draw provisioner 1/1] shell\n")
+  }
+  if bytes.contains(body, "Action=CreateImage") {
+    return xml(arena, "<CreateImageResponse><imageId>ami-mock9</imageId></CreateImageResponse>")
+  }
+  if bytes.contains(body, "Action=DescribeImages") {
+    m.calls.describe_images += 1
+    if bytes.equal(sc, "aws-images-down") { return MockReply{ status: 503, body: "<Response><Errors><Error><Code>Unavailable</Code></Error></Errors></Response>" } }
+    if bytes.equal(sc, "aws-image-failed") || bytes.equal(sc, "aws-snapshot-cleanup-fails") { return image_state(arena, "failed") }
+    if bytes.equal(sc, "aws-image-pending-forever") { return image_state(arena, "pending") }
+    if bytes.equal(sc, "aws-image-error") { return image_state(arena, "error") }
+    // 500s, a dropped connection, an answer without a state, pending, then available.
+    if m.calls.describe_images <= 2 { return MockReply{ status: 500, body: "<Response><Errors><Error><Code>InternalError</Code></Error></Errors></Response>" } }
+    if m.calls.describe_images == 3 { return MockReply{ drop: true } }
+    if m.calls.describe_images == 4 { return xml(arena, "<DescribeImagesResponse><imagesSet/></DescribeImagesResponse>") }
+    if m.calls.describe_images == 5 { return image_state(arena, "pending") }
+    return image_state(arena, "available")
+  }
+  if bytes.contains(body, "Action=TerminateInstances") { return xml(arena, "<TerminateInstancesResponse/>") }
+  if bytes.contains(body, "Action=DeleteSnapshot") {
+    m.calls.delete_snapshots += 1
+    if bytes.equal(sc, "aws-snapshot-cleanup-fails") && bytes.contains(body, "snap-mock2") {
+      return MockReply{ status: 400, body: "<Response><Errors><Error><Code>InvalidSnapshot.InUse</Code></Error></Errors></Response>" }
+    }
+    return xml(arena, "<DeleteSnapshotResponse><return>true</return></DeleteSnapshotResponse>")
+  }
+  if bytes.contains(body, "Action=DeregisterImage") { return xml(arena, "<DeregisterImageResponse><return>true</return></DeregisterImageResponse>") }
+  return MockReply{ status: 400, body: "unknown action" }
+}
+
+fn gcp_reply(arena: *mem.Arena, m: *MockCloud, method: str, path: str) MockReply {
+  sc := m.scenario
+  if bytes.equal(method, "DELETE") { return xml(arena, "{\"status\":\"RUNNING\",\"kind\":\"compute#operation\"}") }
+  if bytes.equal(method, "POST") { return xml(arena, "{\"status\":\"RUNNING\",\"kind\":\"compute#operation\"}") }
+  if bytes.contains(path, "/serialPort") {
+    m.calls.serial_reads += 1
+    if bytes.equal(sc, "gcp-provision-failed") {
+      // The failure line arrives split across two reads.
+      if m.calls.serial_reads == 2 { return xml(arena, "{\"contents\":\"google_metadata_script_runner: startup-script: draw-provision-res\",\"start\":\"9\",\"next\":\"75\"}") }
+      if m.calls.serial_reads >= 3 { return xml(arena, "{\"contents\":\"ult: failed exit=2\\n\",\"start\":\"75\",\"next\":\"94\"}") }
+    }
+    return xml(arena, "{\"contents\":\"booting\\n\",\"start\":\"0\",\"next\":\"8\"}")
+  }
+  if bytes.contains(path, "/instances/") {
+    m.calls.instance_gets += 1
+    if bytes.equal(sc, "gcp-instance-errors") { return MockReply{ status: 503, body: "{\"error\":{\"code\":503}}" } }
+    if bytes.equal(sc, "gcp-still-provisioning") || bytes.equal(sc, "gcp-provision-failed") { return xml(arena, "{\"name\":\"b\",\"status\":\"RUNNING\",\"scheduling\":{\"status\":\"TERMINATED\"}}") }
+    if bytes.equal(sc, "gcp-suspended") { return xml(arena, "{\"name\":\"b\",\"status\":\"SUSPENDED\"}") }
+    // Not visible yet, staging, running (twice, one answer lost), then powered off by the wrapper.
+    if m.calls.instance_gets == 1 { return MockReply{ status: 404, body: "{\"error\":{\"code\":404}}" } }
+    if m.calls.instance_gets == 2 { return xml(arena, "{\"name\":\"b\",\"status\":\"STAGING\"}") }
+    if m.calls.instance_gets == 3 { return xml(arena, "{\"name\":\"b\",\"status\":\"RUNNING\"}") }
+    if m.calls.instance_gets == 4 { return MockReply{ drop: true } }
+    if m.calls.instance_gets == 5 { return xml(arena, "{\"name\":\"b\",\"status\":\"RUNNING\"}") }
+    return xml(arena, "{\"name\":\"b\",\"status\":\"TERMINATED\"}")
+  }
+  if bytes.contains(path, "/global/images/") {
+    m.calls.image_gets += 1
+    if bytes.equal(sc, "gcp-image-errors") { return MockReply{ status: 500, body: "{\"error\":{\"code\":500}}" } }
+    if bytes.equal(sc, "gcp-image-failed") { return xml(arena, "{\"name\":\"i\",\"status\":\"FAILED\"}") }
+    if m.calls.image_gets == 1 { return MockReply{ status: 404, body: "{\"error\":{\"code\":404}}" } }
+    if m.calls.image_gets == 2 { return MockReply{ status: 502, body: "bad gateway" } }
+    if m.calls.image_gets == 3 { return xml(arena, "{\"name\":\"i\",\"status\":\"PENDING\"}") }
+    return xml(arena, "{\"name\":\"i\",\"status\":\"READY\"}")
+  }
+  return MockReply{ status: 404, body: "{}" }
+}
+
+fn find_header_end(buf: []const u8) usize {
+  if buf.len < 4 { return 0 }
+  for i in 0..buf.len - 3 {
+    if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' { return i + 4 }
+  }
+  return 0
+}
+
+fn lower(c: u8) u8 {
+  if c >= 'A' && c <= 'Z' { return c + 32 }
+  return c
+}
+
+fn content_length(head: []const u8) usize {
+  key := "content-length:"
+  if head.len < key.len { return 0 }
+  for i in 0..head.len - key.len + 1 {
+    hit := true
+    for k in 0..key.len {
+      if lower(head[i + k]) != key[k] {
+        hit = false
+        break
+      }
+    }
+    if !hit { continue }
+    j := i + key.len
+    for j < head.len && head[j] == ' ' {
+      j += 1
+    }
+    n: usize = 0
+    for j < head.len && head[j] >= '0' && head[j] <= '9' {
+      n = n * 10 + (head[j] - '0')
+      j += 1
+    }
+    return n
+  }
+  return 0
+}
+
+// Answers one request; true when it asked the server to stop.
+fn mock_handle(arena: *mem.Arena, m: *MockCloud, conn: *net.Connection) bool {
+  buf := mem.push_bytes(arena, 1024 * 1024)
+  got: usize = 0
+  head_end: usize = 0
+  want: usize = 0
+  for {
+    n := net.connection_read(conn, buf[got..]) catch 0
+    if n == 0 { return false }
+    got += n
+    if head_end == 0 {
+      head_end = find_header_end(buf[..got])
+      if head_end > 0 { want = head_end + content_length(buf[..head_end]) }
+    }
+    if head_end > 0 && got >= want { break }
+    if got == buf.len { return false }
+  }
+  req := buf[..got]
+  sp1 := bytes.find(req, " ") catch 0
+  rest := req[sp1 + 1..]
+  sp2 := bytes.find(rest, " ") catch 0
+  method := req[..sp1]
+  path := rest[..sp2]
+  body := req[head_end..want]
+  if bytes.equal(path, "/__stop") {
+    net.connection_write(conn, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") catch {}
+    return true
+  }
+  strings.push(&m.log, strings.format(arena, "{} {} {}\n", method, path, body))
+  reply := MockReply{}
+  if bytes.starts_with(path, "/compute/") {
+    reply = gcp_reply(arena, m, method, path)
+  } else {
+    reply = aws_reply(arena, m, body)
+  }
+  if reply.drop { return false }
+  net.connection_write(conn, strings.format(arena, "HTTP/1.1 {} Mock\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", reply.status, reply.body.len, reply.body)) catch {}
+  return false
+}
+
+fn mock_serve(m: *MockCloud) {
+  mem.arena_transfer(m.log_arena)
+  for {
+    conn := net.listener_accept(&m.listener) catch { return }
+    req_arena := mem.arena_from_buffer(m.storage)
+    stop := mock_handle(req_arena, m, &conn)
+    net.connection_close(&conn)
+    mem.arena_release(req_arena)
+    if stop { return }
+  }
+}
+
+// Starts the mock cloud for `scenario`; nil when it cannot listen.
+fn mock_start(arena: *mem.Arena, scenario: str, m: *MockCloud) *posix.Thread {
+  no_t: *posix.Thread = nil
+  addr := socket.ipv4(127, 0, 0, 1, 0)
+  listener := net.listen_tcp_ipv4(&addr, 16) catch { return no_t }
+  bound := socket.Address{}
+  socket.local_address(listener.descriptor, &bound) catch {
+    net.listener_close(&listener)
+    return no_t
+  }
+  log_arena := mem.arena_alloc(0)
+  m.* = MockCloud{
+    scenario: scenario,
+    listener: listener,
+    port: (#cast(u16, bound.bytes[2]) << 8) | #cast(u16, bound.bytes[3]),
+    log_arena: log_arena,
+    log: strings.Builder{ arena: log_arena },
+    storage: mem.push_bytes(arena, 4 * 1024 * 1024),
+  }
+  t := posix.spawn<MockCloud>(arena, mock_serve, m, thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch no_t
+  if t == nil {
+    net.listener_close(&m.listener)
+    mem.arena_release(log_arena)
+  }
+  return t
+}
+
+// Stops the mock and returns its request log (copied into `arena`).
+fn mock_stop(arena: *mem.Arena, m: *MockCloud, t: *posix.Thread) str {
+  no_h: []KvPair
+  _ = curl_request(arena, "GET", strings.format(arena, "http://127.0.0.1:{}/__stop", m.port), no_h, "")
+  _ = posix.join(t) catch {}
+  mem.arena_transfer(m.log_arena)
+  log := strings.clone(arena, strings.bytes(&m.log))
+  net.listener_close(&m.listener)
+  mem.arena_release(m.log_arena)
+  return log
+}
+
+fn count_of(hay: str, needle: str) usize {
+  n: usize = 0
+  rest := hay
+  for {
+    i := bytes.find(rest, needle) catch { return n }
+    n += 1
+    rest = rest[i + needle.len..]
+  }
+  return n
+}
+
+fn fast_cloud_opts(wait: i64) BuildOptions {
+  return BuildOptions{ cloud_poll_interval: 5 * time.Millisecond, cloud_wait: wait }
+}
+
+const CloudTestDir: str = "/tmp/draw-cloud-test"
+
+fn cloud_recipe(arena: *mem.Arena, name: str, target: str, port: u16) RecipeSpec {
+  vm := strings.format(arena, "base_image = \"ami-base1\", region = us-east-1, endpoint = \"http://127.0.0.1:{}/\"", port)
+  if bytes.equal(target, "gcp_image") {
+    vm = strings.format(arena, "base_image = \"projects/debian-cloud/global/images/family/debian-12\", project = \"mock-proj\", zone = us-central1-a, endpoint = \"http://127.0.0.1:{}\"", port)
+  }
+  src := strings.format(arena, "name = {}\ntarget = {}\ntags = [\"worker\"]\noutput_dcf = \"{}/{}.dcf\"\nvm {{ {} }}\nprovisioners = [\"echo baked\"]\n", name, target, CloudTestDir, name, vm)
+  loaded := parse_recipe_source(arena, src, "cloud.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  return loaded.recipe
+}
+
+struct CloudRun {
+  res: BuildResult,
+  log: str,
+  calls: MockCalls,
+  elapsed: i64,
+}
+
+// Builds `target` against a mock cloud playing `scenario`.
+fn run_cloud(arena: *mem.Arena, target: str, scenario: str, wait: i64) CloudRun {
+  _ = fs.make_directory_all(CloudTestDir) catch {}
+  m := mem.push<MockCloud>(arena)
+  t := mock_start(arena, scenario, m)
+  testing.expect(t != nil, "mock cloud started")
+  if t == nil { return CloudRun{} }
+  name := strings.format(arena, "cloud-{}", scenario)
+  r := cloud_recipe(arena, name, target, m.port)
+  _ = fs.remove(r.output_dcf) catch {}
+  opts := fast_cloud_opts(wait)
+  script := render_vm_provision_script(arena, &r)
+  start := time.monotonic_now()
+  res := BuildResult{}
+  if bytes.equal(target, "aws_ami") {
+    api := AwsApi{ endpoint: r.vm.endpoint, region: r.vm.region, access_key: "AKIAMOCK", secret_key: "mock-secret" }
+    res = bake_aws_ami(arena, &r, &opts, &api, script, "ctx0", "worker")
+  } else {
+    res = bake_gcp_image(arena, &r, &opts, "ya29.mock", script, "ctx0", "worker")
+  }
+  elapsed := time.since(start)
+  log := mock_stop(arena, m, t)
+  _ = fs.remove(strings.format(arena, ".draw/{}.sbom.json", name)) catch {}
+  return CloudRun{ res: res, log: log, calls: m.calls, elapsed: elapsed }
+}
+
+fn expect_no_output_dcf(arena: *mem.Arena, scenario: str) {
+  p := strings.format(arena, "{}/cloud-{}.dcf", CloudTestDir, scenario)
+  testing.expect(!fs.exists(p), strings.format(arena, "{}: no output DCF for a failed build", scenario))
+}
+
+fn test_cloud_builder_script_powers_off_only_after_provisioning_succeeds() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  script := "#!/usr/bin/env bash\nset -euo pipefail\necho baked\nDRAW_PROVISION_EOF\n"
+  w := render_cloud_builder_script(arena, script)
+  testing.expect(bytes.starts_with(w, "#!/usr/bin/env bash\n"), "user data / startup-script is a script")
+  testing.expect(contains(w, "echo baked\nDRAW_PROVISION_EOF\n"), "the provisioning script is embedded verbatim")
+  testing.expect(contains(w, strings.format(arena, "<<'DRAW_PROVISION_EOF_{}'", sha256_short_hex(arena, script))), "the heredoc delimiter is unique to the script")
+  testing.expect(contains(w, "if [ \"$rc\" -eq 0 ]; then sync; shutdown -h now || poweroff; fi"), "the builder powers off only when provisioning succeeded")
+  testing.expect(contains(w, "> /dev/ttyS0"), "the result is reported on the serial console")
+  testing.expect(!contains(w, ProvisionFailedMarker), "the script text never contains the failure line it prints")
+  testing.expect(bytes.equal(provision_failure_line("x\r\nstartup-script: draw-provision-result: failed exit=7\r\nmore"), "draw-provision-result: failed exit=7"), "failure line extracted")
+  testing.expect(provision_failure_line("draw-provision-result: ok exit=0\n").len == 0, "success is no failure")
+}
+
+fn test_aws_transient_describe_images_errors_then_available_succeeds() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run := run_cloud(arena, "aws_ami", "aws-ok", 5 * time.Second)
+  testing.expect(run.res.ok, run.res.error)
+  testing.expect(bytes.equal(run.res.artifact_id, "ami-mock9"), run.res.artifact_id)
+  testing.expect(run.calls.describe_images >= 6, "DescribeImages was retried through 500s, a dropped connection and pending")
+  testing.expect(run.calls.describe_instances >= 4, "DescribeInstances was retried through a 503 until the builder stopped")
+  // CreateImage only after the builder stopped itself; terminate after the AMI is available.
+  ci := bytes.find(run.log, "Action=CreateImage") catch 0
+  testing.expect(ci > 0 && count_of(run.log[..ci], "Action=DescribeInstances") == run.calls.describe_instances, "CreateImage came after the builder stopped")
+  testing.expect(contains(run.log, "InstanceInitiatedShutdownBehavior=stop"), "the builder stops (not terminates) when it powers off")
+  testing.expect(count_of(run.log, "Action=TerminateInstances") == 1, "the builder was terminated")
+  testing.expect(!contains(run.log, "Action=DeregisterImage") && run.calls.delete_snapshots == 0, "a good AMI and its snapshots are kept")
+  testing.expect(contains(read_text(arena, strings.format(arena, "{}/cloud-aws-ok.dcf", CloudTestDir)), "ARTIFACT_ID = \"ami-mock9\""), "output DCF names the AMI")
+}
+
+fn test_aws_persistent_describe_images_errors_fail_after_deadline() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run := run_cloud(arena, "aws_ami", "aws-images-down", 300 * time.Millisecond)
+  testing.expect(!run.res.ok, "an AMI that never reports available is no result")
+  testing.expect(contains(run.res.error, "EC2 AMI ami-mock9 did not become available within 300ms"), run.res.error)
+  testing.expect(contains(run.res.error, "DescribeImages HTTP 503"), run.res.error)
+  testing.expect(run.calls.describe_images >= 3, "DescribeImages was retried until the deadline")
+  testing.expect(run.elapsed >= 300 * time.Millisecond, "the build waited for the deadline")
+  testing.expect(contains(run.log, "Action=TerminateInstances"), "the builder was terminated")
+  testing.expect(contains(run.log, "Action=DeregisterImage&Version=2016-11-15&ImageId=ami-mock9"), "the unfinished AMI was deregistered")
+  // DescribeImages is down, so the AMI's snapshots cannot be listed: that is reported after the cause.
+  testing.expect(contains(run.res.error, "; cleanup failed: cannot list the snapshots of AMI ami-mock9 (DescribeImages HTTP 503"), run.res.error)
+  testing.expect(bytes.starts_with(run.res.error, "EC2 AMI ami-mock9 did not become available within 300ms"), "the original error comes first")
+  expect_no_output_dcf(arena, "aws-images-down")
+}
+
+// The AMI is deregistered first, then both of its EBS snapshots are deleted (the ephemeral mapping
+// has none).
+fn expect_ami_and_snapshots_deleted(log: str) {
+  dereg := bytes.find(log, "Action=DeregisterImage&Version=2016-11-15&ImageId=ami-mock9") catch 0
+  s1 := bytes.find(log, "Action=DeleteSnapshot&Version=2016-11-15&SnapshotId=snap-mock1") catch 0
+  s2 := bytes.find(log, "Action=DeleteSnapshot&Version=2016-11-15&SnapshotId=snap-mock2") catch 0
+  testing.expect(dereg > 0 && s1 > dereg && s2 > dereg, "the AMI was deregistered, then its snapshots deleted")
+  testing.expect(count_of(log, "Action=DeleteSnapshot") == 2, "exactly the AMI's two snapshots were deleted")
+}
+
+fn test_aws_abandoned_ami_and_its_snapshots_are_deleted() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  // Still pending at the deadline: deregistered and its snapshots deleted.
+  run := run_cloud(arena, "aws_ami", "aws-image-pending-forever", 200 * time.Millisecond)
+  testing.expect(!run.res.ok && contains(run.res.error, "did not become available within 200ms (last: imageState pending)"), run.res.error)
+  testing.expect(contains(run.res.error, "the AMI deregistered with its snapshots deleted"), run.res.error)
+  expect_ami_and_snapshots_deleted(run.log)
+  expect_no_output_dcf(arena, "aws-image-pending-forever")
+
+  // A snapshot that cannot be deleted is reported after the cause, which it does not replace.
+  run2 := run_cloud(arena, "aws_ami", "aws-snapshot-cleanup-fails", 30 * time.Second)
+  testing.expect(!run2.res.ok, "a failed AMI is no result")
+  testing.expect(bytes.starts_with(run2.res.error, "EC2 AMI ami-mock9 entered failed state: snapshot copy failed; cleanup failed: DeleteSnapshot snap-mock2 HTTP 400: "), run2.res.error)
+  testing.expect(contains(run2.res.error, "InvalidSnapshot.InUse"), run2.res.error)
+  testing.expect(!contains(run2.res.error, "snap-mock1"), "the snapshot that was deleted is not reported")
+  testing.expect(run2.calls.delete_snapshots == 2, "every snapshot is tried even after one fails")
+  expect_no_output_dcf(arena, "aws-snapshot-cleanup-fails")
+}
+
+fn test_aws_failed_or_error_image_state_fails() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run := run_cloud(arena, "aws_ami", "aws-image-failed", 30 * time.Second)
+  testing.expect(!run.res.ok, "a failed AMI is no result")
+  testing.expect(contains(run.res.error, "EC2 AMI ami-mock9 entered failed state: snapshot copy failed"), run.res.error)
+  testing.expect(run.calls.describe_images == 2, "a failed state ends the wait at once (one poll, one read of its snapshots)")
+  testing.expect(contains(run.log, "Action=TerminateInstances") && contains(run.log, "Action=DeregisterImage"), "builder terminated and AMI deregistered")
+  testing.expect(contains(run.res.error, "the AMI deregistered with its snapshots deleted"), run.res.error)
+  expect_ami_and_snapshots_deleted(run.log)
+  expect_no_output_dcf(arena, "aws-image-failed")
+
+  run2 := run_cloud(arena, "aws_ami", "aws-image-error", 30 * time.Second)
+  testing.expect(!run2.res.ok && contains(run2.res.error, "entered error state"), run2.res.error)
+  testing.expect(contains(run2.log, "Action=DeregisterImage"), "AMI deregistered")
+}
+
+fn test_aws_unfinished_or_failed_provisioning_is_not_imaged() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  // Still running its provisioners when the wait ends.
+  run := run_cloud(arena, "aws_ami", "aws-still-provisioning", 200 * time.Millisecond)
+  testing.expect(!run.res.ok && contains(run.res.error, "builder instance i-mock1 did not finish provisioning within 200ms (last: instance state running)"), run.res.error)
+  testing.expect(!contains(run.log, "Action=CreateImage"), "a builder still provisioning is not imaged")
+  testing.expect(contains(run.log, "Action=TerminateInstances"), "the builder was terminated")
+  expect_no_output_dcf(arena, "aws-still-provisioning")
+
+  // DescribeInstances errors are not "running".
+  run2 := run_cloud(arena, "aws_ami", "aws-instance-errors", 200 * time.Millisecond)
+  testing.expect(!run2.res.ok && contains(run2.res.error, "DescribeInstances HTTP 500"), run2.res.error)
+  testing.expect(!contains(run2.log, "Action=CreateImage"), "a builder whose state is unknown is not imaged")
+
+  // The provisioning script fails: the console reports it and the build fails before the deadline.
+  run3 := run_cloud(arena, "aws_ami", "aws-provision-failed", 30 * time.Second)
+  testing.expect(!run3.res.ok && contains(run3.res.error, "provisioning failed on builder instance i-mock1 (draw-provision-result: failed exit=100)"), run3.res.error)
+  testing.expect(run3.elapsed < 10 * time.Second, "a reported failure does not wait for the deadline")
+  testing.expect(!contains(run3.log, "Action=CreateImage"), "a failed builder is not imaged")
+  testing.expect(contains(run3.log, "Action=TerminateInstances"), "the builder was terminated")
+
+  // Terminated under the build.
+  run4 := run_cloud(arena, "aws_ami", "aws-terminated", 30 * time.Second)
+  testing.expect(!run4.res.ok && contains(run4.res.error, "is terminated before provisioning finished"), run4.res.error)
+  testing.expect(!contains(run4.log, "Action=CreateImage"), "a terminated builder is not imaged")
+}
+
+fn test_gcp_images_only_after_the_builder_powers_off_and_waits_for_ready() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run := run_cloud(arena, "gcp_image", "gcp-ok", 5 * time.Second)
+  testing.expect(run.res.ok, run.res.error)
+  testing.expect(contains(run.res.artifact_id, "projects/mock-proj/global/images/worker-"), run.res.artifact_id)
+  testing.expect(run.calls.instance_gets >= 6, "the instance was polled through 404, STAGING, RUNNING and a dropped answer")
+  testing.expect(run.calls.image_gets >= 4, "the image was polled through 404, 502 and PENDING until READY")
+  testing.expect(contains(run.log, "startup-script") && contains(run.log, "draw-provision-result: ${outcome}"), "the startup-script is the builder wrapper")
+  testing.expect(!contains(run.log, "/stop"), "the builder stops itself; draw does not stop it mid-provisioning")
+  post_img := bytes.find(run.log, "POST /compute/v1/projects/mock-proj/global/images ") catch 0
+  testing.expect(post_img > 0 && count_of(run.log[..post_img], "GET /compute/v1/projects/mock-proj/zones/us-central1-a/instances/draw-builder-") == run.calls.instance_gets + run.calls.serial_reads, "the image was requested only after the builder powered off")
+  del_vm := bytes.find(run.log, "DELETE /compute/v1/projects/mock-proj/zones/us-central1-a/instances/") catch 0
+  testing.expect(del_vm > post_img && count_of(run.log[..del_vm], "GET /compute/v1/projects/mock-proj/global/images/") == run.calls.image_gets, "the builder is deleted only once the image is READY")
+  testing.expect(!contains(run.log, "DELETE /compute/v1/projects/mock-proj/global/images/"), "a READY image is kept")
+}
+
+fn test_gcp_unfinished_or_failed_provisioning_is_not_imaged() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run := run_cloud(arena, "gcp_image", "gcp-still-provisioning", 200 * time.Millisecond)
+  testing.expect(!run.res.ok && contains(run.res.error, "did not finish provisioning within 200ms (last: VM status RUNNING)"), run.res.error)
+  testing.expect(!contains(run.log, "/projects/mock-proj/global/images"), "a builder still provisioning is not imaged")
+  testing.expect(contains(run.log, "DELETE /compute/v1/projects/mock-proj/zones/us-central1-a/instances/draw-builder-"), "the builder VM was deleted")
+  expect_no_output_dcf(arena, "gcp-still-provisioning")
+
+  run2 := run_cloud(arena, "gcp_image", "gcp-instance-errors", 200 * time.Millisecond)
+  testing.expect(!run2.res.ok && contains(run2.res.error, "GCP get builder VM HTTP 503"), run2.res.error)
+  testing.expect(!contains(run2.log, "/projects/mock-proj/global/images"), "a builder whose status is unknown is not imaged")
+  testing.expect(contains(run2.log, "DELETE /compute/"), "the builder VM was deleted")
+
+  run3 := run_cloud(arena, "gcp_image", "gcp-provision-failed", 30 * time.Second)
+  testing.expect(!run3.res.ok && contains(run3.res.error, "provisioning failed on builder VM draw-builder-cloud-gcp-provision-failed-"), run3.res.error)
+  testing.expect(contains(run3.res.error, "(draw-provision-result: failed exit=2)"), run3.res.error)
+  testing.expect(contains(run3.log, "serialPort?port=1&start=75"), "the serial console is read incrementally")
+  testing.expect(run3.elapsed < 10 * time.Second, "a reported failure does not wait for the deadline")
+  testing.expect(!contains(run3.log, "/projects/mock-proj/global/images"), "a failed builder is not imaged")
+  testing.expect(contains(run3.log, "DELETE /compute/"), "the builder VM was deleted")
+  expect_no_output_dcf(arena, "gcp-provision-failed")
+
+  run4 := run_cloud(arena, "gcp_image", "gcp-suspended", 30 * time.Second)
+  testing.expect(!run4.res.ok && contains(run4.res.error, "is SUSPENDED before provisioning finished"), run4.res.error)
+  testing.expect(!contains(run4.log, "/projects/mock-proj/global/images"), "a suspended builder is not imaged")
+}
+
+fn test_gcp_image_failure_or_errors_fail_and_clean_up() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  run := run_cloud(arena, "gcp_image", "gcp-image-failed", 30 * time.Second)
+  testing.expect(!run.res.ok && contains(run.res.error, "entered FAILED state"), run.res.error)
+  testing.expect(run.calls.image_gets == 1, "FAILED ends the wait at once")
+  testing.expect(contains(run.log, "DELETE /compute/v1/projects/mock-proj/global/images/worker-"), "the failed image was deleted")
+  testing.expect(contains(run.log, "DELETE /compute/v1/projects/mock-proj/zones/"), "the builder VM was deleted")
+  expect_no_output_dcf(arena, "gcp-image-failed")
+
+  run2 := run_cloud(arena, "gcp_image", "gcp-image-errors", 300 * time.Millisecond)
+  testing.expect(!run2.res.ok && contains(run2.res.error, "did not become READY within 300ms (last: GCP get image HTTP 500"), run2.res.error)
+  testing.expect(run2.calls.image_gets >= 3, "the image was polled until the deadline")
+  testing.expect(contains(run2.log, "DELETE /compute/v1/projects/mock-proj/global/images/worker-"), "the unfinished image was deleted")
+  testing.expect(contains(run2.log, "DELETE /compute/v1/projects/mock-proj/zones/"), "the builder VM was deleted")
+  expect_no_output_dcf(arena, "gcp-image-errors")
+}
+
+fn test_cloud_wait_defaults_and_override() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  unset := cloud_recipe(arena, "wait-unset", "aws_ami", 1)
+  none := BuildOptions{}
+  testing.expect(unset.vm.wait_secs == 0, "wait_secs is unset unless the recipe sets it")
+  testing.expect(cloud_wait(&unset, &none, DefaultProvisionWaitSecs) == 1800 * time.Second, "provisioning waits 30 minutes by default")
+  testing.expect(cloud_wait(&unset, &none, DefaultImageWaitSecs) == 3600 * time.Second, "the image waits an hour by default")
+
+  src := "name = wait-set\ntarget = gcp_image\nvm { base_image = \"b\", project = \"p\", wait_secs = 90 }\nprovisioners = [\"echo baked\"]\n"
+  loaded := parse_recipe_source(arena, src, "wait.dcf")
+  testing.expect(loaded.ok, loaded.error)
+  testing.expect(cloud_wait(&loaded.recipe, &none, DefaultProvisionWaitSecs) == 90 * time.Second, "vm.wait_secs applies to provisioning")
+  testing.expect(cloud_wait(&loaded.recipe, &none, DefaultImageWaitSecs) == 90 * time.Second, "and to the image")
+  fast := fast_cloud_opts(250 * time.Millisecond)
+  testing.expect(cloud_wait(&loaded.recipe, &fast, DefaultImageWaitSecs) == 250 * time.Millisecond, "the test seam overrides both")
+}

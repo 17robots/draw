@@ -251,11 +251,15 @@ fn test_spdx_sbom_and_ed25519_sign_verify_tamper() {
   src := "name = signed-unit\ntag = \"localhost/signed-unit:v1\"\nfrom = \"docker.io/library/alpine:3.20\"\nsign = true\nsigning_key = \"/tmp/draw-unit-sign.key\"\n"
   loaded := parse_recipe_source(arena, src, "signed.dcf")
   testing.expect(loaded.ok, loaded.error)
+  _ = fs.remove(".draw/signed-unit.sbom.json") catch {}
   opts := BuildOptions{ dry_run: true }
   res := build_oci_recipe(arena, &loaded.recipe, &opts)
   testing.expect(res.ok, res.error)
-  testing.expect(res.sbom_path.len > 0 && fs.exists(res.sbom_path), "SPDX SBOM written")
   testing.expect(res.signature_path.len == 0, "a dry run has no image digest, so it is not signed")
+  testing.expect(res.sbom_path.len == 0 && !fs.exists(".draw/signed-unit.sbom.json"), "a dry run writes no SBOM")
+  no_scan := PackageScan{}
+  res.sbom_path = write_sbom(arena, &loaded.recipe, &res, &no_scan)
+  testing.expect(res.sbom_path.len > 0 && fs.exists(res.sbom_path), "SPDX SBOM written")
 
   // Sign a result with a real image digest.
   res.image_digest = TestDigest
@@ -333,6 +337,9 @@ fn test_vm_cloud_init_user_data_and_qemu_seed() {
   ud := render_cloud_init_user_data(arena, &loaded.recipe, render_vm_provision_script(arena, &loaded.recipe))
   testing.expect(has_substr(ud, "#cloud-config"), "NoCloud cloud-config header")
   testing.expect(has_substr(ud, "poweroff"), "cloud-init auto-poweroff after baking")
+  testing.expect(has_substr(ud, "/var/lib/draw/build.sh"), "runs the builder wrapper")
+  wrapper_b64 := base64.encode(arena, render_cloud_builder_script(arena, render_vm_provision_script(arena, &loaded.recipe)))
+  testing.expect(has_substr(ud, wrapper_b64), "the wrapper reports the provisioning result on the serial console")
 
   // A missing base image (or qemu-img) is a failed build, never a stand-in file at the disk path.
   opts := BuildOptions{}
@@ -426,6 +433,8 @@ fn test_dsse_slsa_provenance_and_sbom_policy() {
   opts := BuildOptions{ dry_run: true }
   res := build_oci_recipe(arena, &loaded.recipe, &opts)
   testing.expect(res.ok, res.error)
+  no_scan := PackageScan{}
+  res.sbom_path = write_sbom(arena, &loaded.recipe, &res, &no_scan)
   res.image_digest = strings.format(arena, "ghcr.io/17robots/slsa-unit@{}", TestDigest)
   _ = sign_build_result(arena, loaded.recipe.name, &res, key_path) catch ""
   res.provenance_path = ".draw/slsa-unit.slsa.intoto.json"

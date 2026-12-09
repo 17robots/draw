@@ -27,14 +27,33 @@ vm {
 
 `draw build` makes a qcow2 overlay backed by `base_image` with `qemu-img create`, writes the NoCloud cloud-init seed (`.draw/<name>-seed/user-data` and `meta-data`, plus `.draw/<name>-seed.iso` when `genisoimage` or `mkisofs` is installed), and with `boot = true` boots the disk headless with `qemu-system-x86_64` so cloud-init bakes the provisioners into it. Without `boot`, the disk is the unprovisioned overlay; boot it with the seed ISO to provision it.
 
+With `boot = true`, cloud-init runs the provisioners through the same wrapper as the cloud builders (below): it prints `draw-provision-result: ok exit=0` or `draw-provision-result: failed exit=N` on the serial console, and the guest powers off either way. The serial console is written to `.draw/<name>-serial.log`. The build succeeds only when that log reports `ok`; a `failed` result, no result at all, a qemu error, or a boot that runs past `vm.wait_secs` (default 1800 seconds) fails the build and leaves no disk.
+
 - `qemu-img` must be on `PATH`, and `base_image` must be an existing, readable, non-empty file. `boot = true` also needs `qemu-system-x86_64` and `genisoimage` or `mkisofs`. Anything missing fails the build up front with a non-zero exit, before anything is written.
 - The disk is built at `<output_path>.partial` and moved to `output_path` only after every step (including the boot) succeeds. A failed build — a missing tool or base image, a `qemu-img` or boot failure, or a failure afterwards such as writing `output_dcf` or signing — leaves no file at `output_path` and writes no `output_dcf`.
 - The overlay records the base image by its absolute path, so a relative `base_image` (resolved from the working directory) still works wherever the disk is moved.
-- `draw build --dry-run` runs none of the qemu tools and never writes the qcow2.
+- `draw build --dry-run` runs none of the qemu tools and writes nothing: no qcow2 and no `output_dcf` (it prints the DCF a build would write).
 
 In draw v0.11.2 and earlier, a build without `qemu-img` or the base image wrote a small text manifest to the `.qcow2` path and reported success. draw now removes such a file from the output path when it builds the recipe again.
 
 Cloud targets fail the same way rather than reporting an image that does not exist: an `aws_ami` build fails (and terminates its builder instance) when EC2 returns no instance or image id, and a `gcp_image` build fails when the builder VM cannot be created, instead of publishing a copy of the unprovisioned base image.
+
+## Cloud Builders (`aws_ami`, `gcp_image`)
+
+draw launches a temporary builder VM from `base_image` and hands it a wrapper script as EC2 user data or as the GCE `startup-script`. The wrapper runs the provisioning script (`draw render` shows it), prints `draw-provision-result: ok exit=0` or `draw-provision-result: failed exit=N` on the serial console, and powers the VM off **only when provisioning succeeded**. draw then:
+
+1. Waits for the builder to stop itself: EC2 state `stopped` (the instance is launched with `InstanceInitiatedShutdownBehavior=stop`), GCE status `TERMINATED`. A builder that is still running its provisioners is never imaged.
+2. Images the stopped builder (`CreateImage`, or a GCE image of the builder's boot disk).
+3. Waits for the image to be ready: AMI `imageState` `available`, GCE image `status` `READY`.
+4. Deletes the builder (`TerminateInstances`, or deletes the VM and its disk).
+
+The build fails, and writes no `output_dcf`, when:
+
+- the serial console reports `draw-provision-result: failed` (read with `GetConsoleOutput` and the GCE `serialPort` API on every poll), or the builder is terminated or suspended before it finished;
+- the AMI enters `failed`, `error`, `invalid`, `deregistered` or `disabled`, or the GCE image enters `FAILED`;
+- a wait runs past its deadline. Unset, `vm.wait_secs` gives the builder 1800 seconds to provision and the image 3600 seconds to become available (an AMI of a large volume can take 45 minutes). Set, `vm.wait_secs` applies to each of the two waits.
+
+API errors while polling (HTTP errors, timeouts, an answer without a state) are retried every 2 seconds until the wait's deadline; they never count as success. On any failure draw terminates or deletes the builder. Once an image was requested, draw also deletes it: a failed or abandoned AMI is deregistered and the EBS snapshots in its block device mappings are deleted, and a GCE image is deleted. A cleanup step that fails (for example a snapshot that cannot be deleted) is reported after the build's own error, as `<error>; cleanup failed: <what was left>`, so it can be removed by hand.
 
 ## Base Worker AMI Recipe
 

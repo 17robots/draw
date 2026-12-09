@@ -1,7 +1,7 @@
 // Packer-style Golden VM Image Baker for `draw`:
 // - Renders deterministic cloud-init / shell provisioner scripts (including `podman` & `desk_agent`)
-// - `target = aws_ami`: pure-Dyn AWS SigV4 over HTTPS (RunInstances -> poll running -> CreateImage -> poll available -> TerminateInstances)
-// - `target = gcp_image`: GCP Compute REST API over HTTPS (create builder VM with startup-script -> poll -> stop -> create image from boot disk -> delete VM)
+// - `target = aws_ami`: pure-Dyn AWS SigV4 over HTTPS (RunInstances -> poll until the builder stops itself after provisioning -> CreateImage -> poll available -> TerminateInstances)
+// - `target = gcp_image`: GCP Compute REST API over HTTPS (create builder VM with startup-script -> poll until it powers itself off after provisioning -> create image from boot disk -> poll READY -> delete VM)
 // - `target = qemu`: local qcow2 overlay + NoCloud cloud-init seed ISO + optional headless QEMU live boot baking
 
 use "core/bytes"
@@ -78,12 +78,16 @@ pub fn render_vm_provision_script(arena: *mem.Arena, recipe: *const RecipeSpec) 
   return strings.bytes(&b)
 }
 
-// Renders a standard NoCloud `#cloud-config` user-data document embedding the provisioner script.
+// Renders a standard NoCloud `#cloud-config` user-data document that runs the provisioner script
+// through the builder wrapper (`render_cloud_builder_script`), which reports
+// `draw-provision-result: ok|failed exit=N` on the serial console. cloud-init powers the VM off
+// afterwards whether provisioning succeeded or not, so a failed boot ends at once; draw reads the
+// result from the serial console.
 pub fn render_cloud_init_user_data(arena: *mem.Arena, recipe: *const RecipeSpec, script: str) str {
-  b64 := base64.encode(arena, script)
+  b64 := base64.encode(arena, render_cloud_builder_script(arena, script))
   return strings.format(
     arena,
-    "#cloud-config\nwrite_files:\n  - path: /var/lib/draw/provision.sh\n    permissions: '0755'\n    encoding: b64\n    content: {}\nruncmd:\n  - ['/var/lib/draw/provision.sh']\npower_state:\n  mode: poweroff\n  message: draw golden image baking complete\n  condition: true\n",
+    "#cloud-config\nwrite_files:\n  - path: /var/lib/draw/build.sh\n    permissions: '0755'\n    encoding: b64\n    content: {}\nruncmd:\n  - ['/var/lib/draw/build.sh']\npower_state:\n  mode: poweroff\n  message: draw golden image baking complete\n  condition: true\n",
     b64,
   )
 }
@@ -352,31 +356,57 @@ fn build_qemu_image(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const B
 
   // Optional live headless QEMU boot that runs the cloud-init provisioners into the disk.
   if recipe.vm.boot {
+    // The serial console goes to a file draw reads the provisioning result from (and that a verbose
+    // boot cannot overflow).
+    serial_log := strings.format(arena, ".draw/{}-serial.log", recipe.name)
+    _ = fs.remove(serial_log) catch {}
     boot_args := array.make_in<[]const u8>(arena)
     array.push(&boot_args, qsys)
     array.push(&boot_args, "-m")
     array.push(&boot_args, "1024")
-    array.push(&boot_args, "-nographic")
+    array.push(&boot_args, "-display")
+    array.push(&boot_args, "none")
+    array.push(&boot_args, "-monitor")
+    array.push(&boot_args, "none")
+    array.push(&boot_args, "-serial")
+    array.push(&boot_args, strings.format(arena, "file:{}", serial_log))
     array.push(&boot_args, "-no-reboot")
     array.push(&boot_args, "-drive")
     array.push(&boot_args, strings.format(arena, "file={},format=qcow2", partial))
     array.push(&boot_args, "-cdrom")
     array.push(&boot_args, seed_iso)
     wait_s := recipe.vm.wait_secs
-    if wait_s == 0 { wait_s = 300 }
+    if wait_s == 0 { wait_s = DefaultProvisionWaitSecs }
     bcap := process.capture(
       arena,
       qsys,
       boot_args.items,
       process.Options{ environment: inherit_env(arena), group: true },
-      process.CaptureOptions{ timeout: wait_s * time.Second, output_limit: 256 * 1024, error_limit: 64 * 1024 },
+      process.CaptureOptions{ timeout: wait_s * time.Second, output_limit: 1024 * 1024, error_limit: 64 * 1024 },
     ) catch {
       _ = fs.remove(partial) catch {}
       return qemu_failure(arena, out_disk, "failed to boot qemu-system-x86_64 for VM baking")
     }
-    if bcap.timed_out || !bcap.exit.finished || bcap.exit.code != 0 {
+    if bcap.timed_out {
+      _ = fs.remove(partial) catch {}
+      return qemu_failure(arena, out_disk, strings.format(arena, "QEMU headless VM baking did not finish within {}s (serial log: {})", wait_s, serial_log))
+    }
+    if !bcap.exit.finished || bcap.exit.code != 0 {
       _ = fs.remove(partial) catch {}
       return qemu_failure(arena, out_disk, strings.format(arena, "QEMU headless VM baking failed: {}", trim_ascii(bcap.errors)))
+    }
+    // qemu exits 0 once the guest powers off, whatever provisioning did: only the serial console's
+    // result line says it succeeded.
+    empty_s: []u8
+    serial := fs.read_all(arena, serial_log, 256 * mem.MiB) catch empty_s
+    fl := provision_failure_line(serial)
+    if fl.len > 0 {
+      _ = fs.remove(partial) catch {}
+      return qemu_failure(arena, out_disk, strings.format(arena, "provisioning failed in the QEMU boot ({}; serial log: {})", fl, serial_log))
+    }
+    if !bytes.contains(serial, ProvisionOkMarker) {
+      _ = fs.remove(partial) catch {}
+      return qemu_failure(arena, out_disk, strings.format(arena, "the QEMU boot ended without reporting a provisioning result on the serial console (serial log: {})", serial_log))
     }
   }
 
@@ -398,6 +428,523 @@ fn build_qemu_image(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const B
     _ = fs.remove(out_disk) catch {}
   }
   return final
+}
+
+// --- Cloud builders (aws_ami, gcp_image) ---
+//
+// A cloud builder VM runs `render_cloud_builder_script` at first boot (EC2 user data, GCE
+// `startup-script`). The wrapper runs the provisioning script, prints its result on the serial
+// console, and powers the VM off only when provisioning succeeded. draw waits for the builder to
+// stop (EC2 `stopped`, GCE `TERMINATED`) before imaging it, and fails the build when the console
+// reports a provisioning failure, the builder is terminated or suspended, or the wait times out.
+// Every poll retries API errors (HTTP errors, timeouts, an answer without a state) until its
+// deadline: an error is never taken to mean the wait is over.
+
+// What the builder prints on its serial console when provisioning fails (the script builds the line
+// from a variable, so the script text itself never contains it).
+const ProvisionFailedMarker: str = "draw-provision-result: failed"
+const ProvisionOkMarker: str = "draw-provision-result: ok"
+
+/// The first-boot script of a cloud builder VM: runs the provisioning `script`, reports its result
+/// on the serial console, and powers the VM off only when it succeeded.
+pub fn render_cloud_builder_script(arena: *mem.Arena, script: str) str {
+  // A heredoc keeps the script readable and unencoded (EC2 user data is limited to 16 KB); its
+  // delimiter carries the script's own hash, so no line of the script can end it early.
+  delim := strings.format(arena, "DRAW_PROVISION_EOF_{}", sha256_short_hex(arena, script))
+  body := script
+  if body.len > 0 && body[body.len - 1] != '\n' { body = strings.format(arena, "{}\n", body) }
+  return strings.format(
+    arena,
+    "#!/usr/bin/env bash\n# Generated by draw: cloud builder wrapper. Runs the provisioning script, reports the result on the\n# serial console, and powers the builder off only when provisioning succeeded (draw images it then).\nmkdir -p /var/lib/draw\ncat > /var/lib/draw/provision.sh <<'{}'\n{}{}\nchmod 0755 /var/lib/draw/provision.sh\nrc=0\n/var/lib/draw/provision.sh || rc=$?\noutcome=ok\nif [ \"$rc\" -ne 0 ]; then outcome=failed; fi\nline=\"draw-provision-result: ${{outcome}} exit=${{rc}}\"\necho \"$line\"\necho \"$line\" > /dev/ttyS0 2>/dev/null || true\nif [ \"$rc\" -eq 0 ]; then sync; shutdown -h now || poweroff; fi\nexit \"$rc\"\n",
+    delim,
+    body,
+    delim,
+  )
+}
+
+// The provisioning-failure line in builder console output, or "" when there is none.
+fn provision_failure_line(text: str) str {
+  i := bytes.find(text, ProvisionFailedMarker) catch { return "" }
+  end := i
+  for end < text.len && text[end] != '\n' && text[end] != '\r' {
+    end += 1
+  }
+  return trim_ascii(text[i..end])
+}
+
+const PollWaiting: u8 = 0
+const PollDone: u8 = 1
+const PollFailed: u8 = 2
+const PollTimedOut: u8 = 3
+
+// One poll of a cloud wait: still waiting (with what was seen, for a timeout message), done, or
+// failed (with why).
+struct PollStep {
+  state: u8,
+  detail: str,
+}
+
+// The interval between cloud API polls.
+fn cloud_poll_interval(opts: *const BuildOptions) i64 {
+  if opts.cloud_poll_interval > 0 { return opts.cloud_poll_interval }
+  return 2 * time.Second
+}
+
+// The defaults of the two waits when `vm.wait_secs` is unset: the builder running the provisioners
+// (also the qemu boot), and the image becoming available (an AMI of a large volume can take 45 minutes).
+const DefaultProvisionWaitSecs: u32 = 1800
+const DefaultImageWaitSecs: u32 = 3600
+
+// How long one cloud wait may take: `vm.wait_secs` when set (it applies to each wait), else
+// `default_secs`.
+fn cloud_wait(recipe: *const RecipeSpec, opts: *const BuildOptions, default_secs: u32) i64 {
+  if opts.cloud_wait > 0 { return opts.cloud_wait }
+  wait_s := recipe.vm.wait_secs
+  if wait_s == 0 { wait_s = default_secs }
+  return wait_s * time.Second
+}
+
+fn describe_wait(arena: *mem.Arena, ns: i64) str {
+  if ns % time.Second == 0 { return strings.format(arena, "{}s", ns / time.Second) }
+  return strings.format(arena, "{}ms", ns / time.Millisecond)
+}
+
+// Runs `step` every `interval` until it reports done or failed, or `wait` passes (PollTimedOut, with
+// the last thing a step saw). Each step gets a scratch arena; its detail is copied into `arena`.
+fn poll_until<C>(arena: *mem.Arena, wait: i64, interval: i64, step: fn(*mem.Arena, *C) PollStep, ctx: *C) PollStep {
+  deadline := time.deadline_after(wait)
+  last: str = ""
+  for {
+    scratch := mem.arena_alloc(0)
+    r := step(scratch, ctx)
+    detail := strings.clone(arena, r.detail)
+    mem.arena_release(scratch)
+    if r.state != PollWaiting { return PollStep{ state: r.state, detail: detail } }
+    if detail.len > 0 { last = detail }
+    if time.deadline_expired(&deadline) { return PollStep{ state: PollTimedOut, detail: last } }
+    pause := interval
+    left := time.deadline_remaining(&deadline)
+    if left < pause { pause = left }
+    if pause > 0 { time.sleep(pause) }
+  }
+  return PollStep{ state: PollTimedOut, detail: last }
+}
+
+fn http_failure_detail(arena: *mem.Arena, what: str, r: *const HttpResp) str {
+  if r.status == 0 { return strings.format(arena, "{}: {}", what, trim_ascii(r.body)) }
+  return strings.format(arena, "{} HTTP {}: {}", what, r.status, trim_ascii(r.body))
+}
+
+struct AwsApi {
+  endpoint: str,
+  region: str,
+  access_key: str,
+  secret_key: str,
+}
+
+fn aws_ec2(arena: *mem.Arena, api: *const AwsApi, form_body: str) HttpResp {
+  return aws_sigv4_post(arena, api.endpoint, api.region, "ec2", form_body, api.access_key, api.secret_key)
+}
+
+// Terminates the builder instance; "" when done, else what went wrong.
+fn aws_terminate(arena: *mem.Arena, api: *const AwsApi, inst_id: str) str {
+  r := aws_ec2(arena, api, strings.format(arena, "Action=TerminateInstances&Version=2016-11-15&InstanceId.1={}", url_encode_form(arena, inst_id)))
+  if r.ok { return "" }
+  return http_failure_detail(arena, strings.format(arena, "TerminateInstances {}", inst_id), &r)
+}
+
+// Every `<snapshotId>` in `xml` (an AMI's block device mappings).
+fn xml_snapshot_ids(arena: *mem.Arena, xml: str) []str {
+  ids := array.make_in<str>(arena)
+  rest := xml
+  for {
+    id := extract_xml_tag(rest, "<snapshotId>", "</snapshotId>")
+    if id.len == 0 { break }
+    array.push(&ids, id)
+    at := bytes.find(rest, "</snapshotId>") catch { break }
+    rest = rest[at + 13..]
+  }
+  return ids.items
+}
+
+// Deletes a failed or abandoned AMI with the EBS snapshots it created: reads its block device
+// mappings (DescribeImages, retried a few times), deregisters it, then deletes each snapshot (EC2
+// refuses to delete a snapshot a registered AMI still uses). Returns "" when all of it was done,
+// else what was not, for the build error.
+fn aws_delete_ami(arena: *mem.Arena, api: *const AwsApi, ami_id: str, interval: i64) str {
+  problems := array.make_in<str>(arena)
+  snaps: []str
+  listed := false
+  last: str = ""
+  for attempt in 0..3 {
+    if attempt > 0 { time.sleep(interval) }
+    di := aws_ec2(arena, api, strings.format(arena, "Action=DescribeImages&Version=2016-11-15&ImageId.1={}", url_encode_form(arena, ami_id)))
+    if di.ok {
+      snaps = xml_snapshot_ids(arena, di.body)
+      listed = true
+      break
+    }
+    last = http_failure_detail(arena, "DescribeImages", &di)
+  }
+  if !listed {
+    array.push(&problems, strings.format(arena, "cannot list the snapshots of AMI {} ({}); delete them by hand", ami_id, last))
+  }
+  dr := aws_ec2(arena, api, strings.format(arena, "Action=DeregisterImage&Version=2016-11-15&ImageId={}", url_encode_form(arena, ami_id)))
+  if !dr.ok {
+    array.push(&problems, http_failure_detail(arena, strings.format(arena, "DeregisterImage {}", ami_id), &dr))
+  } else {
+    for snap in snaps {
+      sr := aws_ec2(arena, api, strings.format(arena, "Action=DeleteSnapshot&Version=2016-11-15&SnapshotId={}", url_encode_form(arena, snap)))
+      if !sr.ok {
+        array.push(&problems, http_failure_detail(arena, strings.format(arena, "DeleteSnapshot {}", snap), &sr))
+      }
+    }
+  }
+  return strings.join(arena, problems.items, "; ")
+}
+
+// `why`, then what the cleanup did, or what it could not do.
+fn aws_failure(arena: *mem.Arena, why: str, cleaned: str, problems: []const str) BuildResult {
+  left := array.make_in<str>(arena)
+  for p in problems {
+    if p.len > 0 { array.push(&left, p) }
+  }
+  if left.items.len == 0 {
+    return BuildResult{ ok: false, target: "aws_ami", error: strings.format(arena, "{}; {}", why, cleaned) }
+  }
+  return BuildResult{ ok: false, target: "aws_ami", error: strings.format(arena, "{}; cleanup failed: {}", why, strings.join(arena, left.items, "; ")) }
+}
+
+// The provisioning-failure line in the builder's console output ("" when none, or when EC2 has none
+// to give yet).
+fn aws_console_failure(arena: *mem.Arena, api: *const AwsApi, inst_id: str) str {
+  r := aws_ec2(arena, api, strings.format(arena, "Action=GetConsoleOutput&Version=2016-11-15&InstanceId={}&Latest=true", url_encode_form(arena, inst_id)))
+  if !r.ok { return "" }
+  enc := extract_xml_tag(r.body, "<output>", "</output>")
+  if enc.len == 0 { return "" }
+  empty_d: []u8
+  text := base64.decode(arena, enc) catch empty_d
+  return provision_failure_line(text)
+}
+
+struct AwsInstanceWait {
+  api: *const AwsApi,
+  inst_id: str,
+}
+
+// Provisioning is finished when the builder has stopped itself (the wrapper powers it off only
+// after the provisioning script succeeded).
+fn aws_instance_step(arena: *mem.Arena, w: *AwsInstanceWait) PollStep {
+  dr := aws_ec2(arena, w.api, strings.format(arena, "Action=DescribeInstances&Version=2016-11-15&InstanceId.1={}", url_encode_form(arena, w.inst_id)))
+  seen: str = ""
+  if dr.ok {
+    st := extract_xml_tag(extract_xml_tag(dr.body, "<instanceState>", "</instanceState>"), "<name>", "</name>")
+    if bytes.equal(st, "stopped") {
+      // EC2 posts the console output when an instance stops: a failure report there still wins.
+      fl := aws_console_failure(arena, w.api, w.inst_id)
+      if fl.len > 0 { return PollStep{ state: PollFailed, detail: strings.format(arena, "provisioning failed on builder instance {} ({})", w.inst_id, fl) } }
+      return PollStep{ state: PollDone }
+    }
+    if bytes.equal(st, "shutting-down") || bytes.equal(st, "terminated") {
+      return PollStep{ state: PollFailed, detail: strings.format(arena, "builder instance {} is {} before provisioning finished", w.inst_id, st) }
+    }
+    if st.len == 0 {
+      seen = "DescribeInstances returned no instance state"
+    } else {
+      seen = strings.format(arena, "instance state {}", st)
+    }
+  } else {
+    seen = http_failure_detail(arena, "DescribeInstances", &dr)
+  }
+  fl := aws_console_failure(arena, w.api, w.inst_id)
+  if fl.len > 0 { return PollStep{ state: PollFailed, detail: strings.format(arena, "provisioning failed on builder instance {} ({})", w.inst_id, fl) } }
+  return PollStep{ state: PollWaiting, detail: seen }
+}
+
+struct AwsImageWait {
+  api: *const AwsApi,
+  ami_id: str,
+}
+
+fn aws_image_step(arena: *mem.Arena, w: *AwsImageWait) PollStep {
+  di := aws_ec2(arena, w.api, strings.format(arena, "Action=DescribeImages&Version=2016-11-15&ImageId.1={}", url_encode_form(arena, w.ami_id)))
+  if !di.ok { return PollStep{ state: PollWaiting, detail: http_failure_detail(arena, "DescribeImages", &di) } }
+  ist := extract_xml_tag(di.body, "<imageState>", "</imageState>")
+  if bytes.equal(ist, "available") { return PollStep{ state: PollDone } }
+  if bytes.equal(ist, "failed") || bytes.equal(ist, "error") || bytes.equal(ist, "invalid") || bytes.equal(ist, "deregistered") || bytes.equal(ist, "disabled") {
+    why := extract_xml_tag(extract_xml_tag(di.body, "<stateReason>", "</stateReason>"), "<message>", "</message>")
+    if why.len == 0 { return PollStep{ state: PollFailed, detail: strings.format(arena, "EC2 AMI {} entered {} state", w.ami_id, ist) } }
+    return PollStep{ state: PollFailed, detail: strings.format(arena, "EC2 AMI {} entered {} state: {}", w.ami_id, ist, why) }
+  }
+  if ist.len == 0 { return PollStep{ state: PollWaiting, detail: "DescribeImages returned no imageState" } }
+  return PollStep{ state: PollWaiting, detail: strings.format(arena, "imageState {}", ist) }
+}
+
+// `target = aws_ami`: RunInstances (user data = builder wrapper) -> wait until the builder stops
+// itself after provisioning -> CreateImage -> wait until the AMI is `available` -> TerminateInstances.
+// Any failure after RunInstances terminates the builder; any after CreateImage also deregisters the AMI
+// and deletes its snapshots. A cleanup step that fails is reported after the build's own error.
+fn build_aws_ami(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const BuildOptions, script: str, ctx_hash: str, tag_name: str) BuildResult {
+  empty_e: []u8
+  ak := process.environment(arena, "AWS_ACCESS_KEY_ID") catch empty_e
+  sk := process.environment(arena, "AWS_SECRET_ACCESS_KEY") catch empty_e
+  if ak.len == 0 || sk.len == 0 {
+    return BuildResult{ ok: false, target: "aws_ami", error: "target = aws_ami requires AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY" }
+  }
+  ep := recipe.vm.endpoint
+  if ep.len == 0 {
+    ep = strings.format(arena, "https://ec2.{}.amazonaws.com/", recipe.vm.region)
+  }
+  api := AwsApi{ endpoint: ep, region: recipe.vm.region, access_key: ak, secret_key: sk }
+  return bake_aws_ami(arena, recipe, opts, &api, script, ctx_hash, tag_name)
+}
+
+fn bake_aws_ami(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const BuildOptions, api_in: *const AwsApi, script: str, ctx_hash: str, tag_name: str) BuildResult {
+  api := api_in.*
+  prov_wait := cloud_wait(recipe, opts, DefaultProvisionWaitSecs)
+  img_wait := cloud_wait(recipe, opts, DefaultImageWaitSecs)
+  interval := cloud_poll_interval(opts)
+
+  ud_enc := url_encode_form(arena, base64.encode(arena, render_cloud_builder_script(arena, script)))
+  run_body := strings.format(
+    arena,
+    "Action=RunInstances&Version=2016-11-15&ImageId={}&InstanceType={}&MinCount=1&MaxCount=1&InstanceInitiatedShutdownBehavior=stop&UserData={}",
+    url_encode_form(arena, recipe.vm.base_image),
+    url_encode_form(arena, recipe.vm.instance_type),
+    ud_enc,
+  )
+  r1 := aws_ec2(arena, &api, run_body)
+  if !r1.ok {
+    return BuildResult{ ok: false, target: "aws_ami", error: strings.format(arena, "EC2 RunInstances HTTP {}: {}", r1.status, trim_ascii(r1.body)) }
+  }
+  inst_id := extract_xml_tag(r1.body, "<instanceId>", "</instanceId>")
+  if inst_id.len == 0 {
+    // Without an instance id there is no builder to image (or to terminate): never invent one.
+    return BuildResult{ ok: false, target: "aws_ami", error: strings.format(arena, "EC2 RunInstances returned no instanceId (check the account for a stray builder instance): {}", trim_ascii(r1.body)) }
+  }
+
+  // 1. Wait until the builder has run the provisioners and powered itself off.
+  iw := AwsInstanceWait{ api: &api, inst_id: inst_id }
+  prov := poll_until<AwsInstanceWait>(arena, prov_wait, interval, aws_instance_step, &iw)
+  if prov.state != PollDone {
+    why := prov.detail
+    if prov.state == PollTimedOut {
+      why = strings.format(arena, "builder instance {} did not finish provisioning within {} (last: {})", inst_id, describe_wait(arena, prov_wait), prov.detail)
+    }
+    cleanup: [1]str = [aws_terminate(arena, &api, inst_id)]
+    return aws_failure(arena, why, "the builder was terminated and no AMI was created", cleanup[..])
+  }
+
+  // 2. Image the stopped builder.
+  ami_name := strings.format(arena, "{}-{}", tag_name, recipe.recipe_hash[..8])
+  img_body := strings.format(arena, "Action=CreateImage&Version=2016-11-15&InstanceId={}&Name={}", url_encode_form(arena, inst_id), url_encode_form(arena, ami_name))
+  r2 := aws_ec2(arena, &api, img_body)
+  if !r2.ok {
+    cleanup: [1]str = [aws_terminate(arena, &api, inst_id)]
+    return aws_failure(arena, strings.format(arena, "EC2 CreateImage HTTP {}: {}", r2.status, trim_ascii(r2.body)), "the builder was terminated", cleanup[..])
+  }
+  ami_id := extract_xml_tag(r2.body, "<imageId>", "</imageId>")
+  if ami_id.len == 0 {
+    // Never report an AMI id that EC2 did not return.
+    cleanup: [1]str = [aws_terminate(arena, &api, inst_id)]
+    return aws_failure(arena, strings.format(arena, "EC2 CreateImage returned no imageId: {}", trim_ascii(r2.body)), "the builder was terminated", cleanup[..])
+  }
+
+  // 3. Only an `available` AMI is a result.
+  mw := AwsImageWait{ api: &api, ami_id: ami_id }
+  img := poll_until<AwsImageWait>(arena, img_wait, interval, aws_image_step, &mw)
+  if img.state != PollDone {
+    why := img.detail
+    if img.state == PollTimedOut {
+      why = strings.format(arena, "EC2 AMI {} did not become available within {} (last: {})", ami_id, describe_wait(arena, img_wait), img.detail)
+    }
+    cleanup: [2]str = [aws_terminate(arena, &api, inst_id), aws_delete_ami(arena, &api, ami_id, interval)]
+    return aws_failure(arena, why, "the builder was terminated and the AMI deregistered with its snapshots deleted", cleanup[..])
+  }
+
+  term := aws_terminate(arena, &api, inst_id)
+  res := BuildResult{
+    ok: true,
+    target: "aws_ami",
+    primary_tag: ami_name,
+    artifact_id: ami_id,
+    recipe_hash: recipe.recipe_hash,
+    context_hash: ctx_hash,
+  }
+  if term.len > 0 { res.warning = strings.format(arena, "the builder instance was not terminated: {}", term) }
+  return finalize_build(arena, recipe, opts, res)
+}
+
+struct GcpApi {
+  headers: []const KvPair,
+}
+
+// The top-level `status` of a GCE resource (instance or image), or "".
+fn gcp_status(arena: *mem.Arena, body: str) str {
+  doc := json.parse(arena, body) catch { return "" }
+  return json.get<str>(doc, "status") catch ""
+}
+
+struct GcpInstanceWait {
+  api: *const GcpApi,
+  inst_url: str,
+  vm_name: str,
+  // Serial console read position (GCE's `next`), and the end of what was read before it, so a
+  // failure line split across two reads is still found. Both live in `keep`.
+  keep: *mem.Arena,
+  serial_next: str,
+  serial_tail: str,
+}
+
+// Reads the builder's new serial console output; returns its provisioning-failure line, or "".
+fn gcp_serial_failure(arena: *mem.Arena, w: *GcpInstanceWait) str {
+  url := strings.format(arena, "{}/serialPort?port=1", w.inst_url)
+  if w.serial_next.len > 0 { url = strings.format(arena, "{}&start={}", url, w.serial_next) }
+  r := curl_request(arena, "GET", url, w.api.headers, "")
+  if !r.ok { return "" }
+  doc := json.parse(arena, r.body) catch { return "" }
+  contents := json.get<str>(doc, "contents") catch ""
+  next := json.get<str>(doc, "next") catch ""
+  seen := strings.format(arena, "{}{}", w.serial_tail, contents)
+  if next.len > 0 { w.serial_next = strings.clone(w.keep, next) }
+  tail := seen
+  if tail.len > 128 { tail = tail[tail.len - 128..] }
+  w.serial_tail = strings.clone(w.keep, tail)
+  return provision_failure_line(seen)
+}
+
+// Provisioning is finished when the builder has powered itself off (`TERMINATED`; the wrapper powers
+// it off only after the provisioning script succeeded).
+fn gcp_instance_step(arena: *mem.Arena, w: *GcpInstanceWait) PollStep {
+  gr := curl_request(arena, "GET", w.inst_url, w.api.headers, "")
+  fl := gcp_serial_failure(arena, w)
+  if fl.len > 0 { return PollStep{ state: PollFailed, detail: strings.format(arena, "provisioning failed on builder VM {} ({})", w.vm_name, fl) } }
+  if !gr.ok { return PollStep{ state: PollWaiting, detail: http_failure_detail(arena, "GCP get builder VM", &gr) } }
+  st := gcp_status(arena, gr.body)
+  if bytes.equal(st, "TERMINATED") || bytes.equal(st, "STOPPED") { return PollStep{ state: PollDone } }
+  if bytes.equal(st, "SUSPENDING") || bytes.equal(st, "SUSPENDED") {
+    return PollStep{ state: PollFailed, detail: strings.format(arena, "builder VM {} is {} before provisioning finished", w.vm_name, st) }
+  }
+  if st.len == 0 { return PollStep{ state: PollWaiting, detail: "GCP get builder VM returned no status" } }
+  return PollStep{ state: PollWaiting, detail: strings.format(arena, "VM status {}", st) }
+}
+
+struct GcpImageWait {
+  api: *const GcpApi,
+  image_url: str,
+  img_name: str,
+}
+
+fn gcp_image_step(arena: *mem.Arena, w: *GcpImageWait) PollStep {
+  r := curl_request(arena, "GET", w.image_url, w.api.headers, "")
+  if !r.ok { return PollStep{ state: PollWaiting, detail: http_failure_detail(arena, "GCP get image", &r) } }
+  st := gcp_status(arena, r.body)
+  if bytes.equal(st, "READY") { return PollStep{ state: PollDone } }
+  if bytes.equal(st, "FAILED") { return PollStep{ state: PollFailed, detail: strings.format(arena, "GCP image {} entered FAILED state", w.img_name) } }
+  if st.len == 0 { return PollStep{ state: PollWaiting, detail: "GCP get image returned no status" } }
+  return PollStep{ state: PollWaiting, detail: strings.format(arena, "image status {}", st) }
+}
+
+// `target = gcp_image`: create a builder VM (startup-script = builder wrapper) -> wait until it powers
+// itself off after provisioning (`TERMINATED`) -> create an image from its boot disk -> wait until the
+// image is `READY` -> delete the VM. Any failure deletes the builder VM; any after the image was
+// requested also deletes the image.
+fn build_gcp_image(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const BuildOptions, script: str, ctx_hash: str, tag_name: str) BuildResult {
+  empty_e: []u8
+  tok := process.environment(arena, "GCP_ACCESS_TOKEN") catch empty_e
+  if tok.len == 0 {
+    return BuildResult{ ok: false, target: "gcp_image", error: "target = gcp_image requires GCP_ACCESS_TOKEN" }
+  }
+  return bake_gcp_image(arena, recipe, opts, tok, script, ctx_hash, tag_name)
+}
+
+fn bake_gcp_image(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const BuildOptions, tok: str, script: str, ctx_hash: str, tag_name: str) BuildResult {
+  ep_base := trim_trailing_slash(recipe.vm.endpoint)
+  if ep_base.len == 0 { ep_base = "https://compute.googleapis.com" }
+  zone := recipe.vm.zone
+  if zone.len == 0 { zone = strings.format(arena, "{}-a", recipe.vm.region) }
+  prov_wait := cloud_wait(recipe, opts, DefaultProvisionWaitSecs)
+  img_wait := cloud_wait(recipe, opts, DefaultImageWaitSecs)
+  interval := cloud_poll_interval(opts)
+
+  gcp_hdrs: [2]KvPair = [
+    KvPair{ key: "Authorization", value: strings.format(arena, "Bearer {}", tok) },
+    KvPair{ key: "Content-Type", value: "application/json" },
+  ]
+  api := GcpApi{ headers: gcp_hdrs[..] }
+  vm_name := strings.format(arena, "draw-builder-{}-{}", recipe.name, recipe.recipe_hash[..6])
+  img_name := strings.format(arena, "{}-{}", tag_name, recipe.recipe_hash[..8])
+
+  // 1. Launch the builder VM; its startup-script runs the provisioners, then powers it off.
+  vm_url := strings.format(arena, "{}/compute/v1/projects/{}/zones/{}/instances", ep_base, recipe.vm.project, zone)
+  vm_body := strings.format(
+    arena,
+    "{{\"name\":{},\"machineType\":{},\"disks\":[{{\"boot\":true,\"autoDelete\":true,\"initializeParams\":{{\"sourceImage\":{}}}}}],\"metadata\":{{\"items\":[{{\"key\":\"startup-script\",\"value\":{}}}]}}}}",
+    json.write_string(arena, vm_name),
+    json.write_string(arena, strings.format(arena, "zones/{}/machineTypes/{}", zone, recipe.vm.instance_type)),
+    json.write_string(arena, recipe.vm.base_image),
+    json.write_string(arena, render_cloud_builder_script(arena, script)),
+  )
+  // Without a builder VM there is nothing provisioned to image: copying the base image instead would
+  // publish an unbaked image as if it were the recipe's.
+  r_vm := curl_request(arena, "POST", vm_url, api.headers, vm_body)
+  if !r_vm.ok {
+    return BuildResult{ ok: false, target: "gcp_image", error: strings.format(arena, "GCP create builder VM HTTP {}: {}", r_vm.status, trim_ascii(r_vm.body)) }
+  }
+  inst_url := strings.format(arena, "{}/{}", vm_url, vm_name)
+
+  // 2. Wait until the builder has run the provisioners and powered itself off.
+  iw := GcpInstanceWait{ api: &api, inst_url: inst_url, vm_name: vm_name, keep: arena }
+  prov := poll_until<GcpInstanceWait>(arena, prov_wait, interval, gcp_instance_step, &iw)
+  if prov.state != PollDone {
+    _ = curl_request(arena, "DELETE", inst_url, api.headers, "")
+    why := prov.detail
+    if prov.state == PollTimedOut {
+      why = strings.format(arena, "builder VM {} did not finish provisioning within {} (last: {})", vm_name, describe_wait(arena, prov_wait), prov.detail)
+    }
+    return BuildResult{ ok: false, target: "gcp_image", error: strings.format(arena, "{}; the builder VM was deleted and no image was created", why) }
+  }
+
+  // 3. Image the stopped builder's boot disk.
+  img_url := strings.format(arena, "{}/compute/v1/projects/{}/global/images", ep_base, recipe.vm.project)
+  src_disk := strings.format(arena, "projects/{}/zones/{}/disks/{}", recipe.vm.project, zone, vm_name)
+  img_body := strings.format(
+    arena,
+    "{{\"name\":{},\"sourceDisk\":{},\"description\":\"Baked by draw ({})\"}}",
+    json.write_string(arena, img_name),
+    json.write_string(arena, src_disk),
+    recipe.recipe_hash,
+  )
+  resp := curl_request(arena, "POST", img_url, api.headers, img_body)
+  if !resp.ok {
+    _ = curl_request(arena, "DELETE", inst_url, api.headers, "")
+    return BuildResult{ ok: false, target: "gcp_image", error: strings.format(arena, "GCP create image HTTP {}: {}", resp.status, trim_ascii(resp.body)) }
+  }
+
+  // 4. Only a `READY` image is a result. The builder (and its disk) stays until then.
+  image_url := strings.format(arena, "{}/{}", img_url, img_name)
+  gw := GcpImageWait{ api: &api, image_url: image_url, img_name: img_name }
+  img := poll_until<GcpImageWait>(arena, img_wait, interval, gcp_image_step, &gw)
+  _ = curl_request(arena, "DELETE", inst_url, api.headers, "")
+  if img.state != PollDone {
+    _ = curl_request(arena, "DELETE", image_url, api.headers, "")
+    why := img.detail
+    if img.state == PollTimedOut {
+      why = strings.format(arena, "GCP image {} did not become READY within {} (last: {})", img_name, describe_wait(arena, img_wait), img.detail)
+    }
+    return BuildResult{ ok: false, target: "gcp_image", error: strings.format(arena, "{}; the builder VM and the image were deleted", why) }
+  }
+
+  self_link := strings.format(arena, "projects/{}/global/images/{}", recipe.vm.project, img_name)
+  res := BuildResult{
+    ok: true,
+    target: "gcp_image",
+    primary_tag: img_name,
+    artifact_id: self_link,
+    recipe_hash: recipe.recipe_hash,
+    context_hash: ctx_hash,
+  }
+  return finalize_build(arena, recipe, opts, res)
 }
 
 pub fn build_vm_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const BuildOptions) BuildResult {
@@ -423,170 +970,11 @@ pub fn build_vm_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *cons
     return build_qemu_image(arena, recipe, opts, script, ctx_hash, tag_name)
   }
 
-  // --- Target 2: AWS AMI baker (pure-Dyn AWS SigV4 over HTTPS with readiness polling & guaranteed cleanup) ---
   if bytes.equal(recipe.target, "aws_ami") {
-    empty_e: []u8
-    ak := process.environment(arena, "AWS_ACCESS_KEY_ID") catch empty_e
-    sk := process.environment(arena, "AWS_SECRET_ACCESS_KEY") catch empty_e
-    if ak.len == 0 || sk.len == 0 {
-      return BuildResult{ ok: false, error: "target = aws_ami requires AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY" }
-    }
-    ep := recipe.vm.endpoint
-    if ep.len == 0 {
-      ep = strings.format(arena, "https://ec2.{}.amazonaws.com/", recipe.vm.region)
-    }
-    ud_enc := url_encode_form(arena, base64.encode(arena, script))
-    run_body := strings.format(
-      arena,
-      "Action=RunInstances&Version=2016-11-15&ImageId={}&InstanceType={}&MinCount=1&MaxCount=1&UserData={}",
-      url_encode_form(arena, recipe.vm.base_image),
-      url_encode_form(arena, recipe.vm.instance_type),
-      ud_enc,
-    )
-    r1 := aws_sigv4_post(arena, ep, recipe.vm.region, "ec2", run_body, ak, sk)
-    if !r1.ok {
-      return BuildResult{ ok: false, error: strings.format(arena, "EC2 RunInstances HTTP {}: {}", r1.status, trim_ascii(r1.body)) }
-    }
-    inst_id := extract_xml_tag(r1.body, "<instanceId>", "</instanceId>")
-    if inst_id.len == 0 {
-      // Without an instance id there is no builder to image (or to terminate): never invent one.
-      return BuildResult{ ok: false, target: "aws_ami", error: strings.format(arena, "EC2 RunInstances returned no instanceId (check the account for a stray builder instance): {}", trim_ascii(r1.body)) }
-    }
-
-    // Poll DescribeInstances until instance enters running/stopped state (skip wait if mock doesn't return pending)
-    wait_s := recipe.vm.wait_secs
-    if wait_s == 0 { wait_s = 300 }
-    inst_deadline := time.deadline_after(wait_s * time.Second)
-    for !time.deadline_expired(&inst_deadline) {
-      desc_body := strings.format(arena, "Action=DescribeInstances&Version=2016-11-15&InstanceId.1={}", url_encode_form(arena, inst_id))
-      dr := aws_sigv4_post(arena, ep, recipe.vm.region, "ec2", desc_body, ak, sk)
-      if !dr.ok { break }
-      st_name := extract_xml_tag(dr.body, "<name>", "</name>")
-      if st_name.len == 0 || bytes.equal(st_name, "running") || bytes.equal(st_name, "stopped") { break }
-      time.sleep(2 * time.Second)
-    }
-
-    ami_name := strings.format(arena, "{}-{}", tag_name, recipe.recipe_hash[..8])
-    img_body := strings.format(arena, "Action=CreateImage&Version=2016-11-15&InstanceId={}&Name={}", url_encode_form(arena, inst_id), url_encode_form(arena, ami_name))
-    r2 := aws_sigv4_post(arena, ep, recipe.vm.region, "ec2", img_body, ak, sk)
-    if !r2.ok {
-      // Always terminate temporary builder instance on failure
-      term_fail := strings.format(arena, "Action=TerminateInstances&Version=2016-11-15&InstanceId.1={}", url_encode_form(arena, inst_id))
-      _ = aws_sigv4_post(arena, ep, recipe.vm.region, "ec2", term_fail, ak, sk)
-      return BuildResult{ ok: false, error: strings.format(arena, "EC2 CreateImage HTTP {}: {}", r2.status, trim_ascii(r2.body)) }
-    }
-    ami_id := extract_xml_tag(r2.body, "<imageId>", "</imageId>")
-    if ami_id.len == 0 {
-      // Never report an AMI id that EC2 did not return.
-      term_noid := strings.format(arena, "Action=TerminateInstances&Version=2016-11-15&InstanceId.1={}", url_encode_form(arena, inst_id))
-      _ = aws_sigv4_post(arena, ep, recipe.vm.region, "ec2", term_noid, ak, sk)
-      return BuildResult{ ok: false, target: "aws_ami", error: strings.format(arena, "EC2 CreateImage returned no imageId: {}", trim_ascii(r2.body)) }
-    }
-
-    // Poll DescribeImages until AMI is available (immediate if mock doesn't return pending)
-    ami_deadline := time.deadline_after(wait_s * time.Second)
-    for !time.deadline_expired(&ami_deadline) {
-      di_body := strings.format(arena, "Action=DescribeImages&Version=2016-11-15&ImageId.1={}", url_encode_form(arena, ami_id))
-      di := aws_sigv4_post(arena, ep, recipe.vm.region, "ec2", di_body, ak, sk)
-      if !di.ok { break }
-      ist := extract_xml_tag(di.body, "<imageState>", "</imageState>")
-      if ist.len == 0 || bytes.equal(ist, "available") { break }
-      if bytes.equal(ist, "failed") {
-        term_f := strings.format(arena, "Action=TerminateInstances&Version=2016-11-15&InstanceId.1={}", url_encode_form(arena, inst_id))
-        _ = aws_sigv4_post(arena, ep, recipe.vm.region, "ec2", term_f, ak, sk)
-        return BuildResult{ ok: false, error: strings.format(arena, "EC2 AMI {} entered failed state", ami_id) }
-      }
-      time.sleep(2 * time.Second)
-    }
-
-    // Clean up temporary builder instance
-    term_body := strings.format(arena, "Action=TerminateInstances&Version=2016-11-15&InstanceId.1={}", url_encode_form(arena, inst_id))
-    _ = aws_sigv4_post(arena, ep, recipe.vm.region, "ec2", term_body, ak, sk)
-
-    res := BuildResult{
-      ok: true,
-      target: "aws_ami",
-      primary_tag: ami_name,
-      artifact_id: ami_id,
-      recipe_hash: recipe.recipe_hash,
-      context_hash: ctx_hash,
-    }
-    return finalize_build(arena, recipe, opts, res)
+    return build_aws_ami(arena, recipe, opts, script, ctx_hash, tag_name)
   }
-
-  // --- Target 3: GCP Machine Image baker (real builder VM with startup-script -> stop -> image -> delete VM) ---
   if bytes.equal(recipe.target, "gcp_image") {
-    empty_e: []u8
-    tok := process.environment(arena, "GCP_ACCESS_TOKEN") catch empty_e
-    if tok.len == 0 {
-      return BuildResult{ ok: false, error: "target = gcp_image requires GCP_ACCESS_TOKEN" }
-    }
-    ep_base := trim_trailing_slash(recipe.vm.endpoint)
-    if ep_base.len == 0 { ep_base = "https://compute.googleapis.com" }
-    zone := recipe.vm.zone
-    if zone.len == 0 { zone = strings.format(arena, "{}-a", recipe.vm.region) }
-
-    gcp_hdrs: [2]KvPair = [
-      KvPair{ key: "Authorization", value: strings.format(arena, "Bearer {}", tok) },
-      KvPair{ key: "Content-Type", value: "application/json" },
-    ]
-    vm_name := strings.format(arena, "draw-builder-{}-{}", recipe.name, recipe.recipe_hash[..6])
-    img_name := strings.format(arena, "{}-{}", tag_name, recipe.recipe_hash[..8])
-
-    // 1. Launch temporary GCE builder VM with startup-script metadata containing all provisioners
-    vm_url := strings.format(arena, "{}/compute/v1/projects/{}/zones/{}/instances", ep_base, recipe.vm.project, zone)
-    vm_body := strings.format(
-      arena,
-      "{{\"name\":{},\"machineType\":{},\"disks\":[{{\"boot\":true,\"autoDelete\":true,\"initializeParams\":{{\"sourceImage\":{}}}}}],\"metadata\":{{\"items\":[{{\"key\":\"startup-script\",\"value\":{}}}]}}}}",
-      json.write_string(arena, vm_name),
-      json.write_string(arena, strings.format(arena, "zones/{}/machineTypes/{}", zone, recipe.vm.instance_type)),
-      json.write_string(arena, recipe.vm.base_image),
-      json.write_string(arena, script),
-    )
-    // Without a builder VM there is nothing provisioned to image: copying the base image instead would
-    // publish an unbaked image as if it were the recipe's.
-    r_vm := curl_request(arena, "POST", vm_url, gcp_hdrs[..], vm_body)
-    if !r_vm.ok {
-      return BuildResult{ ok: false, target: "gcp_image", error: strings.format(arena, "GCP create builder VM HTTP {}: {}", r_vm.status, trim_ascii(r_vm.body)) }
-    }
-    inst_url := strings.format(arena, "{}/{}", vm_url, vm_name)
-    wait_s := recipe.vm.wait_secs
-    if wait_s == 0 { wait_s = 300 }
-    g_dead := time.deadline_after(wait_s * time.Second)
-    for !time.deadline_expired(&g_dead) {
-      gr := curl_request(arena, "GET", inst_url, gcp_hdrs[..], "")
-      if !gr.ok { break }
-      if bytes.contains(gr.body, "\"TERMINATED\"") || bytes.contains(gr.body, "\"RUNNING\"") { break }
-      time.sleep(2 * time.Second)
-    }
-    // Stop builder VM before snapshotting its boot disk
-    _ = curl_request(arena, "POST", strings.format(arena, "{}/stop", inst_url), gcp_hdrs[..], "")
-
-    // 2. Create GCE image from the builder's boot disk
-    img_url := strings.format(arena, "{}/compute/v1/projects/{}/global/images", ep_base, recipe.vm.project)
-    src_disk := strings.format(arena, "projects/{}/zones/{}/disks/{}", recipe.vm.project, zone, vm_name)
-    img_body := strings.format(
-      arena,
-      "{{\"name\":{},\"sourceDisk\":{},\"description\":\"Baked by draw ({})\"}}",
-      json.write_string(arena, img_name),
-      json.write_string(arena, src_disk),
-      recipe.recipe_hash,
-    )
-    resp := curl_request(arena, "POST", img_url, gcp_hdrs[..], img_body)
-    _ = curl_request(arena, "DELETE", inst_url, gcp_hdrs[..], "")
-    if !resp.ok {
-      return BuildResult{ ok: false, error: strings.format(arena, "GCP create image HTTP {}: {}", resp.status, trim_ascii(resp.body)) }
-    }
-    self_link := strings.format(arena, "projects/{}/global/images/{}", recipe.vm.project, img_name)
-    res := BuildResult{
-      ok: true,
-      target: "gcp_image",
-      primary_tag: img_name,
-      artifact_id: self_link,
-      recipe_hash: recipe.recipe_hash,
-      context_hash: ctx_hash,
-    }
-    return finalize_build(arena, recipe, opts, res)
+    return build_gcp_image(arena, recipe, opts, script, ctx_hash, tag_name)
   }
 
   return BuildResult{ ok: false, error: strings.format(arena, "unsupported VM target '{}'", recipe.target) }

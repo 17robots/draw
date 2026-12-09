@@ -27,5 +27,5 @@
 - `--push` — Push the built OCI image or multi-arch manifest list to its registry and capture its immutable `IMAGE_DIGEST`.
 - `--no-cache` — Bypass content-addressed and builder layer caches.
 - `--emit-dcf PATH` — Override the recipe's `output_dcf` destination.
-- `--dry-run` — Validate and compute hashes without executing the build backend. Nothing is built: no `qemu-img`, no `.qcow2` and no cloud builder VM. It still writes `output_dcf` (with `ARTIFACT_ID = "dry-run-..."`) and the SBOM. A dry run has no image digest, so it is never signed.
+- `--dry-run` — Validate and compute hashes without executing the build backend. Nothing is built and nothing is written: no image, no `qemu-img`, no `.qcow2`, no cloud builder VM, no `output_dcf`, no SBOM, no signature and no history entry, so the handoff file of a real build is never overwritten. The output DCF a build would write (with `ARTIFACT_ID = "dry-run-..."`) is printed to stdout instead; pass `--emit-dcf PATH` to write it to `PATH`. `draw bake --dry-run` does the same for every target.
 - `--allow-unenforced-policy` — Build even when the recipe's `verify` checks or `sbom` policy cannot be enforced (a platform image this host cannot run, `ssh://` builders, docker buildx multi-arch, an incomplete package scan); prints a `warning:` instead of failing.

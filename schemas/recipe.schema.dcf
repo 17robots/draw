@@ -21,8 +21,8 @@ type VmTargetConfig = {
   output_path?: string min 1
   /// Boot QEMU headless with NoCloud cloud-init seed ISO to bake provisioners live into the qcow2 disk (needs `qemu-system-x86_64` and `genisoimage` or `mkisofs`).
   boot: bool = false
-  /// Maximum seconds to poll cloud builder VM / image creation before timing out.
-  wait_secs: u32 = 300 min 1
+  /// Maximum seconds each wait may take; a wait that times out fails the build. Unset: 1800 for the builder VM (or `qemu` boot) running the provisioners, and 3600 for the `aws_ami` / `gcp_image` image becoming available. Set, it applies to each wait.
+  wait_secs?: u32 min 1
   /// Optional OCI image reference to pre-pull and bake into the VM as a systemd service (`draw-app.service`).
   from_oci?: string min 1
 }

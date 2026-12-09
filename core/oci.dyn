@@ -22,8 +22,15 @@ pub struct BuildOptions {
   force_sign: bool,
   sign_key: str,
   no_cache: bool,
+  /// Build nothing and write nothing: no image, disk or cloud resource, no `output_dcf`, SBOM,
+  /// signature or history entry. The output DCF a real build would write is returned in
+  /// `BuildResult.dry_run_dcf` instead, and written only to an explicit `emit_dcf_override`.
   dry_run: bool,
+  /// The user's `--emit-dcf PATH`: replaces the recipe's (and a bake target's) `output_dcf`.
   emit_dcf_override: str,
+  /// Internal: a `draw bake` target's `output_dcf`, which replaces the recipe's. Unlike
+  /// `emit_dcf_override` it is not an explicit request, so a dry run does not write it.
+  bake_output_dcf: str,
   /// Build anyway when a recipe's `sbom` policy or `verify` checks cannot be enforced
   /// (multi-arch images this host cannot run, docker buildx pushes, `ssh://` builders).
   allow_unenforced_policy: bool,
@@ -36,6 +43,20 @@ pub struct BuildOptions {
   /// Internal: directories (PATH syntax) to look up the qemu target's tools in (`qemu-img`,
   /// `qemu-system-x86_64`, `genisoimage`/`mkisofs`). "" means `$PATH`. Tests point it at stubs.
   vm_tool_path: str,
+  /// Internal: the interval between `aws_ami` / `gcp_image` polls of the cloud API. 0 means 2 seconds.
+  /// Tests shorten it.
+  cloud_poll_interval: i64,
+  /// Internal: how long each `aws_ami` / `gcp_image` wait (builder provisioning, image creation) may
+  /// take, in nanoseconds, in place of `vm.wait_secs` and its defaults. 0 means those. Tests shorten it.
+  cloud_wait: i64,
+}
+
+/// Where a build writes its output DCF: `--emit-dcf`, else the bake target's `output_dcf`, else the
+/// recipe's; "" for none.
+pub fn output_dcf_path(recipe: *const RecipeSpec, opts: *const BuildOptions) str {
+  if opts.emit_dcf_override.len > 0 { return opts.emit_dcf_override }
+  if opts.bake_output_dcf.len > 0 { return opts.bake_output_dcf }
+  return recipe.output_dcf
 }
 
 /// The stem of this build's files in `.draw/`: `opts.artifact_stem`, else the recipe name.
@@ -203,8 +224,7 @@ pub fn build_oci_command_args(
     }
   }
   // The builder gets exactly the ignore list the context hash uses, so the hash covers what it sends.
-  emit_path := recipe.output_dcf
-  if opts.emit_dcf_override.len > 0 { emit_path = opts.emit_dcf_override }
+  emit_path := output_dcf_path(recipe, opts)
   ig_text := strings.format(arena, "{}\n", strings.join(arena, context_ignore_lines(arena, recipe.context, emit_path, recipe.ignore), "\n"))
   _ = fs.make_directory_all(".draw") catch {}
   if is_docker {
@@ -689,8 +709,7 @@ fn enforce_image_gates(arena: *mem.Arena, cli: str, recipe: *const RecipeSpec, o
 pub fn build_oci_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts_in: *const BuildOptions) BuildResult {
   opts_v := opts_in.*
   opts := &opts_v
-  emit_path := recipe.output_dcf
-  if opts.emit_dcf_override.len > 0 { emit_path = opts.emit_dcf_override }
+  emit_path := output_dcf_path(recipe, opts)
   ctx_hash := hash_context_dir_with_ignores(arena, recipe.context, emit_path, recipe.ignore)
   tags := effective_tags(arena, recipe, opts)
   primary_tag := tags[0]
@@ -1167,12 +1186,32 @@ fn push_oci_tags(arena: *mem.Arena, cli: str, recipe: *const RecipeSpec, stem: s
   return true
 }
 
+// A dry run writes nothing. The output DCF a real build would write at `emit_path` is returned for
+// the caller to print; with `--emit-dcf PATH` (an explicit request) it is written there. A real
+// build's handoff file, SBOM, signature and history are left as they are. A dry run has no image
+// digest, so it is never signed.
+fn finalize_dry_run(arena: *mem.Arena, opts: *const BuildOptions, res_in: BuildResult, emit_path: str) BuildResult {
+  res := res_in
+  if emit_path.len == 0 { return res }
+  res.dry_run_dcf_path = emit_path
+  res.dry_run_dcf = render_artifact_dcf(arena, &res)
+  if opts.emit_dcf_override.len > 0 {
+    emit_artifact_dcf(arena, opts.emit_dcf_override, &res) catch {
+      res.ok = false
+      res.error = strings.format(arena, "failed to write output DCF '{}'", opts.emit_dcf_override)
+      return res
+    }
+    res.emitted_dcf_path = opts.emit_dcf_override
+  }
+  return res
+}
+
 pub fn finalize_build(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const BuildOptions, res_in: BuildResult) BuildResult {
   res := res_in
   stem := build_stem(recipe, opts)
   is_oci := bytes.equal(res.target, "oci")
-  emit_path := recipe.output_dcf
-  if opts.emit_dcf_override.len > 0 { emit_path = opts.emit_dcf_override }
+  emit_path := output_dcf_path(recipe, opts)
+  if opts.dry_run { return finalize_dry_run(arena, opts, res, emit_path) }
   if emit_path.len > 0 {
     emit_artifact_dcf(arena, emit_path, &res) catch {
       res.ok = false
@@ -1182,12 +1221,11 @@ pub fn finalize_build(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const
     res.emitted_dcf_path = emit_path
   }
   scan := PackageScan{}
-  if is_oci && !opts.dry_run && res.primary_tag.len > 0 && !bytes.starts_with(opts.remote_builder, "ssh://") {
+  if is_oci && res.primary_tag.len > 0 && !bytes.starts_with(opts.remote_builder, "ssh://") {
     scan = scan_live_oci_packages(arena, res.primary_tag, "")
   }
   res.sbom_path = write_sbom_as(arena, recipe, stem, &res, &scan)
-  // A dry run has no image to sign: signing it would attest to a digest that does not exist.
-  if build_signs(recipe, opts) && !opts.dry_run {
+  if build_signs(recipe, opts) {
     // An OCI image is signed by its content digest only. A VM image is signed by its disk's digest
     // (qemu) or its cloud image id, as before.
     if is_oci && normalize_image_digest(arena, res.image_digest).len == 0 {

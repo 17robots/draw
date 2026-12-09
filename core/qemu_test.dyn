@@ -215,3 +215,65 @@ fn test_qemu_later_step_failure_leaves_no_disk() {
   testing.expect(dry.ok, dry.error)
   expect_no_disk(arena, out, "dry run")
 }
+
+// A `qemu-system-x86_64` stub that logs its arguments to `log`, writes `serial` to the `-serial
+// file:PATH` console, and exits 0 (as qemu does once the guest powers off, whatever it did).
+fn qemu_system_stub(arena: *mem.Arena, log: str, serial: str) str {
+  return strings.format(arena, "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\ns=''\nwhile [ $# -gt 0 ]; do if [ \"$1\" = -serial ]; then s=\"${{2#file:}}\"; fi; shift; done\n[ -n \"$s\" ] && printf '{}' > \"$s\"\nexit 0\n", log, serial)
+}
+
+fn test_qemu_boot_succeeds_only_when_provisioning_reports_success() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := "/tmp/draw-qemu-test-bootresult"
+  _ = fs.remove_tree_in(arena, dir) catch {}
+  defer {
+    _ = fs.remove_tree_in(arena, dir) catch {}
+    remove_qemu_seed(arena, "qemu-bootres")
+    _ = fs.remove(".draw/qemu-bootres-serial.log") catch {}
+  }
+  base := strings.format(arena, "{}/base.qcow2", dir)
+  out := strings.format(arena, "{}/disk.qcow2", dir)
+  img_log := strings.format(arena, "{}/qemu-img.log", dir)
+  sys_log := strings.format(arena, "{}/qemu-system.log", dir)
+  _ = fs.make_directory_all(dir) catch {}
+  _ = fs.write_all(base, "QFI\xfbbase") catch {}
+  r := qemu_recipe(arena, "qemu-bootres", base, out, ", boot = true")
+
+  // Each case: what the guest printed on its serial console, and whether the build succeeds.
+  cases: [4]str = [
+    "[  OK  ] Reached target Cloud-init target.\\ndraw-provision-result: ok exit=0\\nreboot: Power down\\n",
+    "==> [draw provisioner 1/1] echo baked\\nE: Unable to locate package nope\\ndraw-provision-result: failed exit=100\\nreboot: Power down\\n",
+    "[  OK  ] Reached target Cloud-init target.\\nreboot: Power down\\n",
+    "",
+  ]
+  for i in 0..cases.len {
+    bin := strings.format(arena, "{}/bin{}", dir, i)
+    _ = fs.make_directory_all(bin) catch {}
+    _ = write_stub_tool(strings.format(arena, "{}/qemu-img", bin), qemu_img_stub(arena, img_log))
+    _ = write_stub_tool(strings.format(arena, "{}/genisoimage", bin), "#!/bin/sh\nwhile [ $# -gt 0 ]; do if [ \"$1\" = -output ]; then o=\"$2\"; fi; shift; done\nprintf iso > \"$o\"\n")
+    _ = write_stub_tool(strings.format(arena, "{}/qemu-system-x86_64", bin), qemu_system_stub(arena, sys_log, cases[i]))
+    _ = fs.remove(out) catch {}
+    res := build_vm_recipe(arena, &r, &BuildOptions{ vm_tool_path: bin })
+    if i == 0 {
+      testing.expect(res.ok, res.error)
+      testing.expect(bytes.equal(read_text(arena, out), "QFI\xfbstub-overlay"), "the provisioned disk is moved into place")
+      args := read_text(arena, sys_log)
+      testing.expect(contains(args, "-serial file:.draw/qemu-bootres-serial.log") && contains(args, "-display none"), args)
+      testing.expect(!contains(args, "-nographic"), "the serial console is not mixed into stdout")
+      continue
+    }
+    testing.expect(!res.ok, strings.format(arena, "case {}: a boot without a successful provisioning result fails", i))
+    if i == 1 {
+      testing.expect(contains(res.error, "provisioning failed in the QEMU boot (draw-provision-result: failed exit=100; serial log: .draw/qemu-bootres-serial.log)"), res.error)
+    } else {
+      testing.expect(contains(res.error, "the QEMU boot ended without reporting a provisioning result"), res.error)
+    }
+    testing.expect(contains(res.error, strings.format(arena, "no disk was written to '{}'", out)), res.error)
+    expect_no_disk(arena, out, strings.format(arena, "boot result case {}", i))
+  }
+
+  // The seed's user data runs the builder wrapper, and cloud-init powers the guest off either way.
+  ud := read_text(arena, ".draw/qemu-bootres-seed/user-data")
+  testing.expect(contains(ud, "/var/lib/draw/build.sh") && contains(ud, "condition: true"), ud)
+}

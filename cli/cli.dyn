@@ -198,8 +198,15 @@ fn build_opts_from_args(arena: *mem.Arena, args: [][]const u8) core.BuildOptions
 
 // The output DCF path a build with these options excludes from the context hash.
 fn effective_emit_path(r: *const core.RecipeSpec, opts: *const core.BuildOptions) str {
-  if opts.emit_dcf_override.len > 0 { return opts.emit_dcf_override }
-  return r.output_dcf
+  return core.output_dcf_path(r, opts)
+}
+
+// A dry run writes no output DCF (unless `--emit-dcf PATH` asks for one): print what a build would
+// write there instead.
+fn print_dry_run_dcf(prefix: str, res: *const core.BuildResult) {
+  if res.dry_run_dcf.len == 0 || res.emitted_dcf_path.len > 0 { return }
+  console.println("{}dry run: not writing {}; a build would write:", prefix, res.dry_run_dcf_path)
+  console.print("{}", res.dry_run_dcf)
 }
 
 fn register_dcf_prefix(arena: *mem.Arena, prefix_name: str, schema_dir: str) {
@@ -407,6 +414,7 @@ fn cmd_build(arena: *mem.Arena, args: [][]const u8) i32 {
   if res.emitted_dcf_path.len > 0 {
     console.println("emitted artifact DCF -> {}", res.emitted_dcf_path)
   }
+  print_dry_run_dcf("", &res)
   if res.sbom_path.len > 0 {
     console.println("wrote SPDX 2.3 SBOM -> {}", res.sbom_path)
   }
@@ -433,6 +441,7 @@ fn cmd_bake(arena: *mem.Arena, args: [][]const u8) i32 {
     }
     if tr.result.ok {
       console.println("  [ok] {} -> {} ({})", tr.target_name, tr.result.primary_tag, tr.result.artifact_id)
+      print_dry_run_dcf("  ", &tr.result)
     } else {
       console.eprintln("  [FAIL] {}: {}", tr.target_name, tr.result.error)
     }
@@ -635,8 +644,7 @@ fn cmd_watch(arena: *mem.Arena, args: [][]const u8) i32 {
     }
 
     r := &loaded.recipe
-    emit_path := r.output_dcf
-    if opts.emit_dcf_override.len > 0 { emit_path = opts.emit_dcf_override }
+    emit_path := effective_emit_path(r, &opts)
     ctx_h := core.hash_context_dir_with_ignores(tick_arena, r.context, emit_path, r.ignore)
     changed := !bytes.equal(r.recipe_hash, last_recipe_hash) || !bytes.equal(ctx_h, last_ctx_hash)
     if changed {
@@ -666,6 +674,7 @@ fn cmd_watch(arena: *mem.Arena, args: [][]const u8) i32 {
         if res.emitted_dcf_path.len > 0 {
           console.println("draw watch: emitted -> {}", res.emitted_dcf_path)
         }
+        print_dry_run_dcf("draw watch: ", &res)
       }
       next_state := mem.arena_alloc(0)
       last_recipe_hash = strings.clone(next_state, r.recipe_hash)

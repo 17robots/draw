@@ -76,6 +76,7 @@ pub struct VmConfigSpec {
   endpoint: str,
   output_path: str,
   boot: bool,
+  /// 0 when unset: each wait then uses its own default (see vm.dyn).
   wait_secs: u32,
   from_oci: str,
 }
@@ -621,7 +622,7 @@ fn decode_recipe(arena: *mem.Arena, root: *const dcf.Value) LoadRecipeResult {
       endpoint: val_str(dcf.get(vm_node, "endpoint"), ""),
       output_path: val_str(dcf.get(vm_node, "output_path"), ""),
       boot: val_bool(dcf.get(vm_node, "boot"), false),
-      wait_secs: val_u32(dcf.get(vm_node, "wait_secs"), 300),
+      wait_secs: val_u32(dcf.get(vm_node, "wait_secs"), 0),
       from_oci: val_str(dcf.get(vm_node, "from_oci"), ""),
     }
   }

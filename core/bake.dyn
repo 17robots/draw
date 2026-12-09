@@ -243,6 +243,8 @@ pub fn bake_artifact_stem(arena: *mem.Arena, recipe_name: str, target_name: str)
 }
 
 fn bake_worker_entry(ctx: *BakeWorkerCtx) {
+  // The arena was made on the spawning thread; this worker owns it until the join hands it back.
+  mem.arena_transfer(ctx.res_arena)
   arena := ctx.res_arena
   t := ctx.target
   b := ctx.bake
@@ -274,10 +276,8 @@ fn bake_worker_entry(ctx: *BakeWorkerCtx) {
   push_flag := ctx.base_opts.force_push || b.push
   if t.has_push { push_flag = ctx.base_opts.force_push || t.push }
 
-  emit_ov := ctx.base_opts.emit_dcf_override
-  if emit_ov.len == 0 && t.output_dcf.len > 0 {
-    emit_ov = join_path(arena, b.base_dir, t.output_dcf)
-  }
+  bake_out: str = ""
+  if t.output_dcf.len > 0 { bake_out = join_path(arena, b.base_dir, t.output_dcf) }
 
   opts := BuildOptions{
     cli_args: merged_args.items,
@@ -291,7 +291,8 @@ fn bake_worker_entry(ctx: *BakeWorkerCtx) {
     sign_key: ctx.base_opts.sign_key,
     no_cache: ctx.base_opts.no_cache,
     dry_run: ctx.base_opts.dry_run,
-    emit_dcf_override: emit_ov,
+    emit_dcf_override: ctx.base_opts.emit_dcf_override,
+    bake_output_dcf: bake_out,
     allow_unenforced_policy: ctx.base_opts.allow_unenforced_policy,
     artifact_stem: bake_artifact_stem(arena, loaded.recipe.name, t.name),
   }
@@ -354,6 +355,8 @@ pub fn run_bake(arena: *mem.Arena, bake: *const BakeSpec, selected: []const str,
         recipe_hash: strings.clone(arena, r.recipe_hash),
         context_hash: strings.clone(arena, r.context_hash),
         emitted_dcf_path: strings.clone(arena, r.emitted_dcf_path),
+        dry_run_dcf_path: strings.clone(arena, r.dry_run_dcf_path),
+        dry_run_dcf: strings.clone(arena, r.dry_run_dcf),
         sbom_path: strings.clone(arena, r.sbom_path),
         signature_path: strings.clone(arena, r.signature_path),
         provenance_path: strings.clone(arena, r.provenance_path),

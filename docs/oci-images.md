@@ -139,7 +139,7 @@ For OCI images, `draw build` (SPDX) and `draw sbom` (CycloneDX) run a shell in t
 - the operating system, for example `debian 12`,
 - every installed package with its own name and version, and a distro [purl](https://github.com/package-url/purl-spec) such as `pkg:deb/debian/bsdutils@1%3A2.38.1-5%2Bdeb12u3?arch=amd64&distro=debian-12`.
 
-Vulnerability scanners such as Grype, Trivy and Dependency-Track match these purls against distro advisories. Images without a shell (distroless, `scratch`) and `--dry-run` builds list only the base images. `draw sbom --no-inspect` skips the scan.
+Vulnerability scanners such as Grype, Trivy and Dependency-Track match these purls against distro advisories. Images without a shell (distroless, `scratch`) list only the base images. A `--dry-run` build writes no SBOM. `draw sbom --no-inspect` skips the scan.
 
 ### Package gates in the recipe
 
