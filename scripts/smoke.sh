@@ -5,6 +5,8 @@
 # 4-9 build real images with podman or docker; without either they are skipped, unless
 # DRAW_SMOKE_REQUIRE_OCI=1. Section 8 also needs podman and docker.io/library/registry:2.
 set -euo pipefail
+# Name the line of any unexpected failure at the top level (set -e alone exits silently).
+trap 'echo "smoke: stopped at line $LINENO: $BASH_COMMAND" >&2' ERR
 
 DRAW="${1:-./build/draw}"
 DRAW="$(cd "$(dirname "$DRAW")" && pwd)/$(basename "$DRAW")"
@@ -291,8 +293,8 @@ seed_wrapper smoke-do-ok | grep -q ": > /etc/machine-id" || fail "the do_image b
 # A second build of the same recipe uploads to its own key and deletes only that.
 OUT=$(do_build do-ok.dcf) || fail "second do_image build failed: $OUT"
 [ "$(grep -c "^PUT /ok/draw/" "$TMP/do-mock.log")" = 2 ] || fail "expected two uploads"
-[ "$(grep "^PUT /ok/draw/" "$TMP/do-mock.log" | cut -d' ' -f2 | sort -u | wc -l)" = 2 ] || fail "two builds of one recipe uploaded to the same key"
-[ "$(grep "^DELETE /ok/draw/" "$TMP/do-mock.log" | cut -d' ' -f2 | sort -u | wc -l)" = 2 ] || fail "each build must delete its own upload"
+[ "$(grep "^PUT /ok/draw/" "$TMP/do-mock.log" | cut -d' ' -f2 | sort -u | wc -l | tr -d " ")" = 2 ] || fail "two builds of one recipe uploaded to the same key"
+[ "$(grep "^DELETE /ok/draw/" "$TMP/do-mock.log" | cut -d' ' -f2 | sort -u | wc -l | tr -d " ")" = 2 ] || fail "each build must delete its own upload"
 sed -e 's/smoke-do-ok/smoke-do-raw/' -e 's#generated/do-ok.dcf#generated/do-raw.dcf#' -e 's#out/do-ok.qcow2#out/do-raw.qcow2#' -e 's#^  boot = true#  boot = true, generalize = false#' "$TMP/qemu/do-ok.dcf" > "$TMP/qemu/do-raw.dcf"
 OUT=$(do_build do-raw.dcf) || fail "do_image build with generalize = false failed: $OUT"
 if seed_wrapper smoke-do-raw | grep -e "cloud-init clean" -e machine-id -e ssh_host_ >/dev/null; then fail "generalize = false still generalized the image"; fi
