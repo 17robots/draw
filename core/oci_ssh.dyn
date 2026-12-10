@@ -1,0 +1,177 @@
+// Remote OCI builds over SSH (`--builder ssh://[user@]host[:port]`): the context file list tar
+// sends, the remote build and push command, and the digest the remote push reports.
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/process"
+use "std/time"
+
+fn sh_escape_sq(arena: *mem.Arena, s: str) str {
+  b := strings.Builder{ arena: arena }
+  for i in 0..s.len {
+    if s[i] == '\'' {
+      strings.push(&b, "'\\''")
+    } else {
+      strings.push(&b, s[i..i + 1])
+    }
+  }
+  return strings.bytes(&b)
+}
+
+/// The NUL-separated list `tar --null -T` reads to send exactly `paths` (relative to the context
+/// root). Each path gets a `./` prefix so a name starting with `-` is never read as an option.
+pub fn tar_file_list(arena: *mem.Arena, paths: []const str) str {
+  b := strings.Builder{ arena: arena }
+  for p in paths {
+    strings.push(&b, "./")
+    strings.push(&b, p)
+    strings.push(&b, "\x00")
+  }
+  return strings.bytes(&b)
+}
+
+/// The digest a remote push reported on its `DRAW_PUSHED_DIGEST=` line: podman's `--digestfile`
+/// contents, or docker's `RepoDigests` (the entry for `tag`'s repository). "" when there is none.
+pub fn parse_remote_pushed_digest(arena: *mem.Arena, output: str, tag: str) str {
+  marker := "DRAW_PUSHED_DIGEST="
+  pos: usize = 0
+  found: str = ""
+  for pos < output.len {
+    end := pos
+    for end < output.len && output[end] != '\n' { end += 1 }
+    line := trim_ascii(output[pos..end])
+    pos = end + 1
+    if bytes.starts_with(line, marker) { found = trim_ascii(line[marker.len..]) }
+  }
+  if found.len == 0 { return "" }
+  if bytes.contains(found, "@") { return repo_digest_for(arena, found, tag) }
+  return normalize_image_digest(arena, found)
+}
+
+// Offloads an OCI build to a remote host over SSH (`--builder ssh://[user@]host[:port]`) for native-arch builds.
+// It sends exactly the files the context hash covers (never ignored files or `.draw/`), and when it
+// pushes, the digest the remote push reports is the one draw signs.
+fn build_oci_remote_ssh(
+  arena: *mem.Arena,
+  recipe: *const RecipeSpec,
+  opts: *const BuildOptions,
+  cf_path: str,
+  emit_path: str,
+  tags: []str,
+  plats: []str,
+  ctx_hash: str,
+) BuildResult {
+  primary_tag := tags[0]
+  raw := opts.remote_builder[6..]
+  host_spec := raw
+  ssh_port: str = ""
+  for i in 0..raw.len {
+    if raw[i] == ':' {
+      host_spec = raw[..i]
+      ssh_port = raw[i + 1..]
+      break
+    }
+  }
+  if host_spec.len == 0 {
+    return BuildResult{ ok: false, error: "invalid --builder URI (expected ssh://[user@]host[:port])" }
+  }
+  // The file list tar sends: the same entries the context hash covers.
+  list_rel := private_temp_file(arena, strings.format(arena, "{}.context-list", build_stem(recipe, opts)), "")
+  if list_rel.len == 0 { return BuildResult{ ok: false, error: "cannot create the build context file list in .draw/" } }
+  defer {
+    _ = fs.remove(list_rel) catch {}
+  }
+  fs.write_all(list_rel, tar_file_list(arena, context_send_paths(arena, recipe.context, emit_path, recipe.ignore))) catch {
+    return BuildResult{ ok: false, error: strings.format(arena, "cannot write the build context file list '{}'", list_rel) }
+  }
+  cwd_arena := mem.arena_alloc(0)
+  defer mem.arena_release(cwd_arena)
+  empty_cwd: []u8
+  cwd := process.current_directory(cwd_arena) catch empty_cwd
+  list_path := strings.format(arena, "{}/{}", cwd, list_rel)
+
+  rdir := strings.format(arena, "/tmp/draw-remote-{}", recipe.recipe_hash)
+  plat_flag: str = ""
+  if plats.len > 0 { plat_flag = strings.format(arena, " --platform {}", plats[0]) }
+  port_arg: str = ""
+  if ssh_port.len > 0 { port_arg = strings.format(arena, " -p {}", ssh_port) }
+  // Stream build context + generated Containerfile to remote host, build natively, and clean up.
+  q_ctx := sh_escape_sq(arena, recipe.context)
+  q_list := sh_escape_sq(arena, list_path)
+  q_host := sh_escape_sq(arena, host_spec)
+  q_rdir := sh_escape_sq(arena, rdir)
+  q_cf := sh_escape_sq(arena, cf_path)
+  q_tag := sh_escape_sq(arena, primary_tag)
+  push_cmd: str = ""
+  if recipe.push || opts.force_push {
+    tls_f: str = ""
+    if !recipe.tls_verify { tls_f = " --tls-verify=false" }
+    // Report the digest the push produced: podman's --digestfile, docker's RepoDigests.
+    push_cmd = strings.format(
+      arena,
+      " && case \\$B in *podman) \\$B push{} --digestfile '{}/.draw-push-digest' '{}' && echo DRAW_PUSHED_DIGEST=\\$(cat '{}/.draw-push-digest');; *) \\$B push '{}' && echo DRAW_PUSHED_DIGEST=\\$(\\$B image inspect --format '{{{{range .RepoDigests}}}}{{{{.}}}} {{{{end}}}}' '{}');; esac",
+      tls_f,
+      q_rdir,
+      q_tag,
+      q_rdir,
+      q_tag,
+      q_tag,
+    )
+  }
+  shell_cmd := strings.format(
+    arena,
+    "tar -cf - --no-recursion --null -C '{}' -T '{}' | ssh{} -o BatchMode=yes '{}' \"mkdir -p '{}' && tar -xf - -C '{}'\" && ssh{} -o BatchMode=yes '{}' \"cat > '{}/Containerfile'\" < '{}' && ssh{} -o BatchMode=yes '{}' \"B=\\$(command -v podman || command -v docker); \\$B build{} -f '{}/Containerfile' -t '{}' '{}'{}; rc=\\$?; rm -rf '{}'; exit \\$rc\"",
+    q_ctx,
+    q_list,
+    port_arg,
+    q_host,
+    q_rdir,
+    q_rdir,
+    port_arg,
+    q_host,
+    q_rdir,
+    q_cf,
+    port_arg,
+    q_host,
+    plat_flag,
+    q_rdir,
+    q_tag,
+    q_rdir,
+    push_cmd,
+    q_rdir,
+  )
+  sh_args: [3][]const u8 = ["/bin/sh", "-c", shell_cmd]
+  cap := process.capture(
+    arena,
+    "/bin/sh",
+    sh_args[..],
+    process.Options{ environment: inherit_env(arena), group: true },
+    process.CaptureOptions{ timeout: 600 * time.Second, output_limit: 2 * mem.MiB, error_limit: 1 * mem.MiB },
+  ) catch {
+    return BuildResult{ ok: false, error: "failed to invoke remote SSH builder" }
+  }
+  if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
+    err := trim_ascii(cap.errors)
+    if err.len == 0 { err = trim_ascii(cap.output) }
+    return BuildResult{ ok: false, error: strings.format(arena, "remote SSH build on '{}' failed: {}", host_spec, err) }
+  }
+  res := BuildResult{
+    ok: true,
+    cached: false,
+    pushed: recipe.push || opts.force_push,
+    target: "oci",
+    primary_tag: primary_tag,
+    artifact_id: strings.format(arena, "remote:{}:{}", host_spec, recipe.recipe_hash),
+    recipe_hash: recipe.recipe_hash,
+    context_hash: ctx_hash,
+    platforms: plats,
+  }
+  // The image only exists on the remote host: its digest is the one the remote push reported.
+  if res.pushed {
+    res.image_digest = parse_remote_pushed_digest(arena, cap.output, primary_tag)
+    res.digest_pullable = res.image_digest.len > 0
+  }
+  return finalize_build(arena, recipe, opts, res)
+}
