@@ -40,11 +40,6 @@ fn dry_recipe_src(arena: *mem.Arena, name: str, target: str) str {
   return strings.format(arena, "name = {}\ntarget = {}\nsign = true\noutput_dcf = \"{}\"\nvm {{ {} }}\nprovisioners = [\"echo baked\"]\n", name, target, out, vm)
 }
 
-fn draw_file(arena: *mem.Arena, name: str) str {
-  empty: []u8
-  return fs.read_all(arena, name, 4 * mem.MiB) catch empty
-}
-
 fn expect_dry_result(arena: *mem.Arena, res: *const BuildResult, name: str, handoff: str) {
   testing.expect(res.ok, res.error)
   testing.expect(bytes.equal(read_text(arena, handoff), RealHandoff), strings.format(arena, "{}: the existing output_dcf is byte-identical after a dry run", name))
@@ -63,7 +58,7 @@ fn test_dry_run_leaves_existing_output_dcf_untouched_for_every_target() {
   sc := scratch_enter(arena, "draw-dry-run-test")
   defer scratch_leave(arena, &sc)
   dry_setup(arena)
-  history_before := draw_file(arena, ".draw/history.log")
+  history_before := read_text(arena, ".draw/history.log")
 
   targets: [5]str = ["oci", "qemu", "aws_ami", "gcp_image", "do_image"]
   for target in targets {
@@ -85,7 +80,7 @@ fn test_dry_run_leaves_existing_output_dcf_untouched_for_every_target() {
   }
   testing.expect(!fs.exists(strings.format(arena, "{}/out/dry-qemu.qcow2", dry_dir(arena))), "no qcow2 disk")
   testing.expect(!fs.exists(strings.format(arena, "{}/out/dry-do_image.qcow2", dry_dir(arena))) && !fs.exists(".draw/dry-do_image-seed"), "no do_image disk or seed")
-  testing.expect(bytes.equal(draw_file(arena, ".draw/history.log"), history_before), "a dry run is not recorded as a build")
+  testing.expect(bytes.equal(read_text(arena, ".draw/history.log"), history_before), "a dry run is not recorded as a build")
 }
 
 fn test_dry_run_writes_only_an_explicit_emit_dcf_path() {

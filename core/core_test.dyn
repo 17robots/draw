@@ -8,11 +8,6 @@ use "std/testing"
 
 const TestDigest: str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
-fn has_substr(hay: []const u8, needle: []const u8) bool {
-  _ = bytes.find(hay, needle) catch { return false }
-  return true
-}
-
 fn test_parse_multistage_oci_recipe_and_render() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -25,10 +20,10 @@ fn test_parse_multistage_oci_recipe_and_render() {
   testing.expect(loaded.recipe.stages.len == 2, "two stages decoded")
 
   cf := render_containerfile(arena, &loaded.recipe, "abcdef0123456789", &BuildOptions{})
-  testing.expect(has_substr(cf, "FROM docker.io/library/alpine:3.20 AS builder"), "builder stage rendered")
-  testing.expect(has_substr(cf, "COPY --from=builder /src/out.txt /app/out.txt"), "multi-stage COPY rendered")
-  testing.expect(has_substr(cf, "EXPOSE 8080"), "EXPOSE rendered")
-  testing.expect(has_substr(cf, "LABEL draw.context_hash=\"abcdef0123456789\""), "context hash label stamped")
+  testing.expect(contains(cf, "FROM docker.io/library/alpine:3.20 AS builder"), "builder stage rendered")
+  testing.expect(contains(cf, "COPY --from=builder /src/out.txt /app/out.txt"), "multi-stage COPY rendered")
+  testing.expect(contains(cf, "EXPOSE 8080"), "EXPOSE rendered")
+  testing.expect(contains(cf, "LABEL draw.context_hash=\"abcdef0123456789\""), "context hash label stamped")
 }
 
 fn test_render_hash_label_tracks_rendered_output() {
@@ -78,9 +73,9 @@ fn test_vm_aws_ami_recipe_and_provision_script() {
   loaded := parse_recipe_source(arena, src, "ami.dcf")
   testing.expect(loaded.ok, loaded.error)
   script := render_vm_provision_script(arena, &loaded.recipe)
-  testing.expect(has_substr(script, "apt-get install -y podman"), "podman provisioner rendered")
-  testing.expect(has_substr(script, "desk-agent.service"), "desk_agent systemd unit rendered")
-  testing.expect(has_substr(script, "net.ipv4.ip_forward=1"), "shell provisioner rendered")
+  testing.expect(contains(script, "apt-get install -y podman"), "podman provisioner rendered")
+  testing.expect(contains(script, "desk-agent.service"), "desk_agent systemd unit rendered")
+  testing.expect(contains(script, "net.ipv4.ip_forward=1"), "shell provisioner rendered")
 }
 
 fn test_context_hash_excludes_output_dcf() {
@@ -115,7 +110,7 @@ fn test_drawignore_cache_mounts_secrets_and_digest() {
   loaded := parse_recipe_source(arena, src, "hardened.dcf")
   testing.expect(loaded.ok, loaded.error)
   cf := render_containerfile(arena, &loaded.recipe, "1122334455667788", &BuildOptions{})
-  testing.expect(has_substr(cf, "RUN --mount=type=cache,target=/root/.cargo/registry --mount=type=secret,id=npmrc echo ok"), "cache + secret mounts rendered")
+  testing.expect(contains(cf, "RUN --mount=type=cache,target=/root/.cargo/registry --mount=type=secret,id=npmrc echo ok"), "cache + secret mounts rendered")
 
   sc := scratch_enter(arena, "draw-ignore-test")
   defer scratch_leave(arena, &sc)
@@ -172,8 +167,8 @@ fn test_concise_shorthands_and_keyed_stages() {
   testing.expect(bytes.equal(s2.recipe.stages[0].name, "builder") && bytes.equal(s2.recipe.stages[1].name, "runtime"), "keyed stage names preserved in order")
   testing.expect(bytes.equal(s2.recipe.stages[1].copy[0].from, "builder") && bytes.equal(s2.recipe.stages[1].copy[0].src, "/out/app") && bytes.equal(s2.recipe.stages[1].copy[0].dst, "/usr/local/bin/app"), "stage:src dst copy shorthand")
   cf := render_containerfile(arena, &s2.recipe, "abcdef0123456789", &BuildOptions{})
-  testing.expect(has_substr(cf, "COPY --from=builder /out/app /usr/local/bin/app"), "rendered multi-stage copy")
-  testing.expect(has_substr(cf, "RUN go build -o /out/app ."), "rendered string step")
+  testing.expect(contains(cf, "COPY --from=builder /out/app /usr/local/bin/app"), "rendered multi-stage copy")
+  testing.expect(contains(cf, "RUN go build -o /out/app ."), "rendered string step")
 
   // 3. VM string provisioner shorthand
   vm_src := "name = vm1\ntarget = qemu\nvm { base_image = \"./base.qcow2\" }\nprovisioners = [\n  \"apt-get update && apt-get install -y curl\"\n  { kind = podman }\n]\n"
@@ -252,9 +247,9 @@ fn test_spdx_sbom_and_ed25519_sign_verify_tamper() {
 
   empty_b: []u8
   sbom_txt := fs.read_all(arena, res.sbom_path, 256 * 1024) catch empty_b
-  testing.expect(has_substr(sbom_txt, "\"spdxVersion\":\"SPDX-2.3\""), "standard SPDX-2.3 version")
-  testing.expect(has_substr(sbom_txt, "\"SPDXRef-DOCUMENT\""), "SPDX document ID")
-  testing.expect(has_substr(sbom_txt, "\"SPDXRef-Artifact\""), "SPDX artifact package")
+  testing.expect(contains(sbom_txt, "\"spdxVersion\":\"SPDX-2.3\""), "standard SPDX-2.3 version")
+  testing.expect(contains(sbom_txt, "\"SPDXRef-DOCUMENT\""), "SPDX document ID")
+  testing.expect(contains(sbom_txt, "\"SPDXRef-Artifact\""), "SPDX artifact package")
 
   // Verify valid signature + SBOM hash
   vr := verify_signature_file(arena, res.signature_path, pub_path, true)
@@ -298,28 +293,21 @@ fn test_bake_parallel_waves_and_cycle_detection() {
   testing.expect(!cplan.ok, "cyclic depends_on rejected")
 }
 
-fn test_vm_cloud_init_user_data_and_qemu_seed() {
+// The NoCloud user data runs the builder wrapper and powers the guest off. (A qemu build without
+// its base image is covered in qemu_test.dyn.)
+fn test_vm_cloud_init_user_data_runs_the_builder_wrapper() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  sc := scratch_enter(arena, "draw-qemu-unit-test")
-  defer scratch_leave(arena, &sc)
-
-  src := "name = qemu-unit\ntarget = qemu\nvm { base_image = \"/nonexistent/base.qcow2\", output_path = \"out/qemu-unit.qcow2\" }\nprovisioners = [\"echo baked\"]\n"
+  src := "name = qemu-unit\ntarget = qemu\nvm { base_image = \"/nonexistent/base.qcow2\" }\nprovisioners = [\"echo baked\"]\n"
   loaded := parse_recipe_source(arena, src, "qemu.dcf")
   testing.expect(loaded.ok, loaded.error)
   ud := render_cloud_init_user_data(arena, &loaded.recipe, render_vm_provision_script(arena, &loaded.recipe))
-  testing.expect(has_substr(ud, "#cloud-config"), "NoCloud cloud-config header")
-  testing.expect(has_substr(ud, "poweroff"), "cloud-init auto-poweroff after baking")
-  testing.expect(has_substr(ud, "/var/lib/draw/build.sh"), "runs the builder wrapper")
+  testing.expect(contains(ud, "#cloud-config"), "NoCloud cloud-config header")
+  testing.expect(contains(ud, "poweroff"), "cloud-init auto-poweroff after baking")
+  testing.expect(contains(ud, "/var/lib/draw/build.sh"), "runs the builder wrapper")
   wrapper_b64 := base64.encode(arena, render_cloud_builder_script(arena, render_vm_provision_script(arena, &loaded.recipe), false))
-  testing.expect(has_substr(ud, wrapper_b64), "the wrapper reports the provisioning result on the serial console")
-
-  // A missing base image (or qemu-img) is a failed build, never a stand-in file at the disk path.
-  opts := BuildOptions{}
-  res := build_vm_recipe(arena, &loaded.recipe, &opts)
-  testing.expect(!res.ok, "a qemu build without its base image fails")
-  testing.expect(!fs.exists("out/qemu-unit.qcow2"), "no file at the disk path")
+  testing.expect(contains(ud, wrapper_b64), "the wrapper reports the provisioning result on the serial console")
 }
 
 fn test_verify_checks_and_oci_ref_parsing() {
@@ -345,7 +333,7 @@ fn test_verify_checks_and_oci_ref_parsing() {
   vm_loaded := parse_recipe_source(arena, vm_src, "vm_oci.dcf")
   testing.expect(vm_loaded.ok && bytes.equal(vm_loaded.recipe.vm.from_oci, "ghcr.io/17robots/app:v1"), vm_loaded.error)
   vscript := render_vm_provision_script(arena, &vm_loaded.recipe)
-  testing.expect(has_substr(vscript, "podman pull 'ghcr.io/17robots/app:v1'") && has_substr(vscript, "draw-app.service"), "from_oci bakes podman pull + systemd service")
+  testing.expect(contains(vscript, "podman pull 'ghcr.io/17robots/app:v1'") && contains(vscript, "draw-app.service"), "from_oci bakes podman pull + systemd service")
 }
 
 fn test_cyclonedx_sbom_and_prune() {
@@ -366,8 +354,8 @@ fn test_cyclonedx_sbom_and_prune() {
   testing.expect(sb.ok && sb.components == 2 && sb.sha256.len == 64, sb.error)
   empty_b: []u8
   raw := fs.read_all(arena, sbom_out, 65536) catch empty_b
-  testing.expect(has_substr(raw, "\"bomFormat\":\"CycloneDX\"") && has_substr(raw, "\"specVersion\":\"1.5\""), "valid CycloneDX 1.5 header")
-  testing.expect(has_substr(raw, "pkg:oci/docker.io/library/alpine:3.20"), "stage base image purl present")
+  testing.expect(contains(raw, "\"bomFormat\":\"CycloneDX\"") && contains(raw, "\"specVersion\":\"1.5\""), "valid CycloneDX 1.5 header")
+  testing.expect(contains(raw, "pkg:oci/docker.io/library/alpine:3.20"), "stage base image purl present")
 
   // Test prune_draw_dir removes scratch Containerfile, preserves .sig.json, and trims history.log
   _ = fs.write_all("prune/old.Containerfile", "FROM alpine\n") catch {}
@@ -403,8 +391,8 @@ fn test_dsse_slsa_provenance_and_sbom_policy() {
 
   empty_b: []u8
   prov_raw := fs.read_all(arena, res.provenance_path, 256 * 1024) catch empty_b
-  testing.expect(has_substr(prov_raw, "\"payloadType\":\"application/vnd.in-toto+json\""), "DSSE payloadType present")
-  testing.expect(has_substr(prov_raw, "\"signatures\":[{\"keyid\":\"sha256:"), "DSSE keyid signature present")
+  testing.expect(contains(prov_raw, "\"payloadType\":\"application/vnd.in-toto+json\""), "DSSE payloadType present")
+  testing.expect(contains(prov_raw, "\"signatures\":[{\"keyid\":\"sha256:"), "DSSE keyid signature present")
 
   // Verify via verify_slsa_provenance_file AND auto-detect via verify_signature_file
   vr := verify_slsa_provenance_file(arena, res.provenance_path, pub_path, true)
@@ -490,10 +478,10 @@ fn test_spdx_sbom_lists_scanned_packages_and_stays_signed() {
 
   empty_b: []u8
   txt := fs.read_all(arena, res.sbom_path, 256 * 1024) catch empty_b
-  testing.expect(has_substr(txt, "\"SPDXRef-OS\""), "SPDX has OS package")
-  testing.expect(has_substr(txt, "\"referenceLocator\":\"pkg:apk/alpine/musl@1.2.5-r0?arch=x86_64&distro=alpine-3.20.3\""), "SPDX package carries purl")
-  testing.expect(has_substr(txt, "\"relatedSpdxElement\":\"SPDXRef-Package-0\""), "artifact CONTAINS package")
-  testing.expect(has_substr(txt, strings.format(arena, "Tool: draw-{}", draw_version())), "SPDX creator uses current version")
+  testing.expect(contains(txt, "\"SPDXRef-OS\""), "SPDX has OS package")
+  testing.expect(contains(txt, "\"referenceLocator\":\"pkg:apk/alpine/musl@1.2.5-r0?arch=x86_64&distro=alpine-3.20.3\""), "SPDX package carries purl")
+  testing.expect(contains(txt, "\"relatedSpdxElement\":\"SPDXRef-Package-0\""), "artifact CONTAINS package")
+  testing.expect(contains(txt, strings.format(arena, "Tool: draw-{}", draw_version())), "SPDX creator uses current version")
 
   sig := sign_build_result(arena, "spdx-pkgs", &res, key_path) catch ""
   testing.expect(sig.len > 0, "signing succeeds")
@@ -534,4 +522,46 @@ fn test_recipe_sbom_gate() {
   no_warn: str = ""
   testing.expect(!sbom_policy_active(&plain), "no sbom block, no gate")
   testing.expect(enforce_recipe_sbom_policy(arena, &RecipeSpec{}, "localhost/none:latest", "", false, &no_warn).len == 0, "no gate never scans")
+}
+
+// A string `cmd` / `entrypoint` is split like a shell word list, or run by `sh -c` when it uses
+// shell syntax.
+fn test_cmd_string_is_split_into_words_or_run_by_a_shell() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  words := split_cmd_string(arena, "  /bin/app --name \"a b\"\t'c \"d\"' \"x\\\"y\" ")
+  testing.expect(words.len == 5, strings.format(arena, "five words, got {}", words.len))
+  if words.len == 5 {
+    testing.expect(bytes.equal(words[0], "/bin/app") && bytes.equal(words[1], "--name"), words[0])
+    testing.expect(bytes.equal(words[2], "a b"), "double quotes keep spaces")
+    testing.expect(bytes.equal(words[3], "c \"d\""), "single quotes keep double quotes")
+    testing.expect(bytes.equal(words[4], "x\"y"), "a backslash escapes a double quote")
+  }
+  shell := split_cmd_string(arena, "nginx -g 'daemon off;'")
+  testing.expect(shell.len == 3 && bytes.equal(shell[0], "sh") && bytes.equal(shell[1], "-c") && bytes.equal(shell[2], "nginx -g 'daemon off;'"), "shell syntax runs under sh -c")
+  testing.expect(split_cmd_string(arena, "echo $HOME").len == 3, "$ needs a shell")
+  testing.expect(split_cmd_string(arena, " \t ").len == 0, "blank is no command")
+}
+
+fn test_shell_single_quote_escaping_and_url_parts() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  testing.expect(bytes.equal(sh_escape_sq(arena, "it's"), "it'\\''s"), "a single quote closes, escapes and reopens")
+  testing.expect(bytes.equal(sh_escape_sq(arena, "a b$c"), "a b$c"), "nothing else changes inside single quotes")
+
+  testing.expect(bytes.equal(extract_host_from_url("https://ec2.us-east-1.amazonaws.com:8443/x/y"), "ec2.us-east-1.amazonaws.com:8443"), "host keeps its port")
+  testing.expect(bytes.equal(extract_path_from_url("https://ec2.us-east-1.amazonaws.com:8443/x/y"), "/x/y"), "path")
+  testing.expect(bytes.equal(extract_host_from_url("http://127.0.0.1:9"), "127.0.0.1:9") && bytes.equal(extract_path_from_url("http://127.0.0.1:9"), "/"), "no path is /")
+}
+
+fn test_errors_are_scrubbed_of_every_secret() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  secrets: [3]str = ["tok-1", "", "s3cr3t"]
+  out := scrub_secrets(arena, "auth tok-1 failed for s3cr3t (tok-1)", secrets[..])
+  testing.expect(bytes.equal(out, "auth <redacted> failed for <redacted> (<redacted>)"), out)
+  testing.expect(bytes.equal(scrub_secrets(arena, "plain", secrets[..]), "plain"), "an empty secret replaces nothing")
 }
