@@ -26,9 +26,15 @@ REG_IMAGES=()
 
 OCI_CLI="$(command -v podman || command -v docker || true)"
 
+# stop_pid PID: kill a background job and reap it, or bash 3.2 reports it as "Terminated" (with
+# its whole heredoc).
+stop_pid() {
+  kill "$1" 2>/dev/null || true
+  wait "$1" 2>/dev/null || true
+}
 cleanup() {
   for pid in "$MOCK_PID" "$DO_MOCK_PID" "$BEARER_PID"; do
-    if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; fi
+    if [ -n "$pid" ]; then stop_pid "$pid"; fi
   done
   if [ -n "$REG_STARTED" ]; then
     "$OCI_CLI" rm -f "$REG_NAME" >/dev/null 2>&1 || true
@@ -369,7 +375,7 @@ do_variant provfail 60
 console "draw-provision-result: failed exit=7"
 expect_fail "do_image build with failed provisioning" "provisioning failed in the QEMU boot (draw-provision-result: failed exit=7" do_build do-provfail.dcf
 if grep " /provfail/" "$TMP/do-mock.log" >/dev/null; then fail "a disk whose provisioning failed was uploaded"; fi
-kill "$DO_MOCK_PID" 2>/dev/null || true
+stop_pid "$DO_MOCK_PID"
 DO_MOCK_PID=""
 
 # Everything below builds real images. macOS CI runners have no podman or docker, so skip
@@ -903,7 +909,7 @@ PY
   grep '^PUT /v2/smoke/bearer/manifests/v1.sig auth=bearer' "$TMP/bearer.log" >/dev/null || fail "the signature was not pushed with the bearer token"
   elsewhere verify "$BEARER_IMG" --pub "$TMP/ci.key.pub" --no-tls-verify | grep "VERIFIED:" >/dev/null || fail "remote verify through a bearer-token registry failed"
   reg sign bearer.dcf --push --key "$TMP/ci.key" --no-tls-verify | grep "pushed OCI attestation" >/dev/null || fail "sign --push through a bearer-token registry failed"
-  kill "$BEARER_PID" 2>/dev/null || true
+  stop_pid "$BEARER_PID"
   BEARER_PID=""
 else
   echo "skip: podman with $REG_IMAGE is not available"
