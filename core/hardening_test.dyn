@@ -20,7 +20,7 @@ fn read_text(arena: *mem.Arena, path: str) str {
   return fs.read_all(arena, path, 1024 * 1024) catch empty
 }
 
-// Bugs 1, 2 and 12: verify needs an explicit trusted key, signing needs a real image digest,
+// Verify needs an explicit trusted key, signing needs a real image digest,
 // a missing signed SBOM fails, and a stale `<key>.pub` is regenerated.
 fn test_verify_trust_root_digest_and_signed_sbom() {
   arena := mem.arena_alloc(0)
@@ -87,7 +87,7 @@ fn test_verify_trust_root_digest_and_signed_sbom() {
   testing.expect(prov_skip.ok && prov_skip.sbom_skipped, prov_skip.error)
 }
 
-// Bug 3: digests are parsed from RepoDigests references and never synthesized from a tag.
+// Digests are parsed from RepoDigests references and never synthesized from a tag.
 fn test_image_digest_normalization() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -109,7 +109,7 @@ fn test_image_digest_normalization() {
   testing.expect(prov.len == 0, "provenance refuses a subject without an image digest")
 }
 
-// Bug 4: a remote signature must cover the digest the reference resolves to.
+// A remote signature must cover the digest the reference resolves to.
 fn test_remote_verify_binds_to_image_digest() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -131,7 +131,7 @@ fn test_remote_verify_binds_to_image_digest() {
   testing.expect(attachment_tags(arena, &parts, "", "sbom").len == 1, "no digest, tag attachment only")
 }
 
-// Bug 5: blob uploads follow the upload session `Location`, relative or absolute.
+// Blob uploads follow the upload session `Location`, relative or absolute.
 fn test_blob_upload_location() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -147,7 +147,7 @@ fn test_blob_upload_location() {
   testing.expect(bytes.equal(bare, "http://localhost:5000/v2/app/blobs/uploads/abc"), bare)
 }
 
-// Bugs 6 and 10: no 5,000 package cap, incomplete scans are detected, deny is case-insensitive.
+// No 5,000 package cap, incomplete scans are detected, deny is case-insensitive.
 fn test_package_scan_has_no_cap_and_fails_closed() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -194,7 +194,7 @@ fn test_package_scan_has_no_cap_and_fails_closed() {
   testing.expect(allowed.len == 0 && warn.len > 0, "opt-out turns it into a warning")
 }
 
-// Bug 7: build inputs outside the Containerfile are part of the render hash cache key.
+// Build inputs outside the Containerfile are part of the render hash cache key.
 fn test_render_hash_covers_build_inputs() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -236,7 +236,7 @@ fn ctx_hash(arena: *mem.Arena, dir: str, extra: []const str) str {
   return hash_context_dir_with_ignores(arena, dir, "", extra)
 }
 
-// Bug 8: everything the builder receives is hashed (build/, node_modules/, editor temp files).
+// Everything the builder receives is hashed (build/, node_modules/, editor temp files).
 fn test_context_hash_covers_what_the_builder_receives() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -257,7 +257,7 @@ fn test_context_hash_covers_what_the_builder_receives() {
   testing.expect(bytes.equal(h, ctx_hash(arena, dir, none)), ".git is never sent, so never hashed")
 }
 
-// Bug 9: .dockerignore semantics (root-anchored, `**`, `!`), no depth limit, symlink targets.
+// .dockerignore semantics (root-anchored, `**`, `!`), no depth limit, symlink targets.
 fn test_context_ignore_semantics_depth_and_symlinks() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -320,7 +320,7 @@ fn test_context_ignore_semantics_depth_and_symlinks() {
   testing.expect(bytes.equal(lines[8], ".draw"), "and .draw last, so no ! pattern re-includes it")
 }
 
-// Bug 11: gates that cannot run fail the build unless explicitly allowed.
+// Gates that cannot run fail the build unless explicitly allowed.
 fn test_unenforceable_gates_fail_closed() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -349,7 +349,7 @@ fn test_unenforceable_gates_fail_closed() {
   }
 }
 
-// Bug 5: a failed attachment push is reported, not swallowed.
+// A failed attachment push is reported, not swallowed.
 fn test_attachment_push_failure_is_reported() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -381,7 +381,7 @@ fn test_emitted_image_digest_is_a_pull_reference() {
   testing.expect(bytes.equal(image_digest_ref(arena, &local), "localhost/app:v1"), "unpullable digest falls back to the tag")
 }
 
-// v0.11.1 review, finding 1: the ssh:// builder sends exactly the files the context hash covers,
+// The ssh:// builder sends exactly the files the context hash covers,
 // never ignored files or `.draw/` (which holds the signing key).
 fn test_ssh_context_list_is_the_hashed_list() {
   arena := mem.arena_alloc(0)
@@ -423,7 +423,7 @@ fn test_ssh_context_list_is_the_hashed_list() {
   testing.expect(!contains(list, "secret.env"), "the tar list has no ignored file")
 }
 
-// Finding 2: signing after a push uses the digest the push produced, never the tag's current target.
+// Signing after a push uses the digest the push produced, never the tag's current target.
 fn test_pushed_digest_sources() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -455,7 +455,7 @@ fn test_pushed_digest_sources() {
   testing.expect(!fs.exists(".draw/push-sign-unit.sig.json"), "nothing signed")
 }
 
-// Finding 3: registry credentials go only to the registry's own origin; no https -> http downgrade.
+// Registry credentials go only to the registry's own origin; no https -> http downgrade.
 fn test_upload_location_credentials() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -488,7 +488,7 @@ fn test_upload_location_credentials() {
   testing.expect(bytes.equal(resolve_location(arena, "https://a.io/v2/", "http://c.io/z"), "http://c.io/z"), "absolute URL")
 }
 
-// Finding 4: a base64 public key containing `/` is a key, not a missing file.
+// A base64 public key containing `/` is a key, not a missing file.
 fn test_raw_public_key_with_slash() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -515,7 +515,7 @@ fn test_raw_public_key_with_slash() {
   testing.expect(!junk.ok && contains(junk.error, "not found") && contains(junk.error, "not a valid"), junk.error)
 }
 
-// Finding 5: VM images sign their artifact id (or a qemu disk's digest), as before v0.11.0.
+// VM images sign their artifact id (or a qemu disk's digest).
 fn test_vm_builds_sign() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -541,7 +541,7 @@ fn test_vm_builds_sign() {
   testing.expect(signed_subject_digest(arena, &none).len == 0, "an OCI image without a digest has nothing to sign")
 }
 
-// Finding 6: docker buildx pushes without loading cannot be gated, so they refuse gates and signing.
+// Docker buildx pushes without loading cannot be gated, so they refuse gates and signing.
 fn test_docker_cache_push_gate_decision() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -582,7 +582,7 @@ fn test_docker_cache_push_gate_decision() {
   testing.expect(has_meta, "buildx --push records its digest")
 }
 
-// Finding 7: a key in a read-only directory without a `.pub` still loads.
+// A key in a read-only directory without a `.pub` still loads.
 fn test_key_in_read_only_dir() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -609,7 +609,7 @@ fn chmod_dir(path: str, mode: usize) bool {
   return true
 }
 
-// Finding 9: bracket classes follow Go's filepath.Match, so `!` is literal and only `^` negates.
+// Bracket classes follow Go's filepath.Match, so `!` is literal and only `^` negates.
 fn test_bracket_bang_is_literal() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -621,7 +621,7 @@ fn test_bracket_bang_is_literal() {
   testing.expect(!context_path_ignored(arena, ["f[^a].txt"], "fa.txt"), "[^a] excludes a")
 }
 
-// Finding 10: parallel bake targets of one recipe get their own files, and pushes their own digest file.
+// Parallel bake targets of one recipe get their own files, and pushes their own digest file.
 fn test_bake_targets_have_own_files() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)

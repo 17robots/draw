@@ -62,5 +62,5 @@ smoke: release
 
 # Run full verification suite (schemas, unit tests, fuzz, smoke suite, docs site)
 verify: check test smoke
-    ./scripts/self_update_e2e.sh ./build/draw
+    bash deps/kit/scripts/self_update_e2e.sh ./build/draw
     mise exec -- python3 tests/site.py

@@ -425,8 +425,3 @@ pub fn context_path_ignored(arena: *mem.Arena, patterns: []const str, rel: str) 
 pub fn hash_context_dir_excluding(arena: *mem.Arena, context_dir: str, exclude_path: str) str {
   return hash_context_dir_with_ignores(arena, context_dir, exclude_path, [])
 }
-
-// Computes a deterministic 16-hex SHA-256 digest of all files in `context_dir`.
-pub fn hash_context_dir(arena: *mem.Arena, context_dir: str) str {
-  return hash_context_dir_excluding(arena, context_dir, "")
-}
