@@ -9,6 +9,7 @@ OS="$(uname -s)"
 ARCH="$(uname -m)"
 case "$OS-$ARCH" in
   Linux-x86_64)  LABEL="linux-x86_64" ;;
+  Linux-aarch64|Linux-arm64) LABEL="linux-aarch64" ;;
   Darwin-arm64)  LABEL="macos-aarch64" ;;
   *) echo "Unsupported platform: $OS-$ARCH" >&2; exit 1 ;;
 esac

@@ -58,7 +58,16 @@ no_file() { [ ! -e "$1" ] || fail "$2"; }
 same_sum() { [ "$(cksum < "$1")" = "$2" ] || fail "$3"; }
 # edit_file FILE SED_ARGS...: sed in place (portable to BSD sed).
 edit_file() { local f="$1"; shift; sed "$@" "$f" > "$f.tmp" && mv "$f.tmp" "$f"; }
+# free_port: a TCP port free right now, for a server that cannot bind port 0 itself.
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
+# mock_port FILE: the port of a mock server that bound port 0 and wrote its port to FILE.
+mock_port() {
+  for _ in $(seq 1 100); do
+    if [ -s "$1" ]; then cat "$1"; return 0; fi
+    sleep 0.1
+  done
+  fail "no mock server wrote its port to $1"
+}
 # wait_port PORT [PATH]: waits until an HTTP server answers on 127.0.0.1:PORT.
 wait_port() {
   for _ in $(seq 1 100); do
@@ -100,6 +109,29 @@ CMD ["/bin/sh", "-c", "cat /app/msg.txt"]
 EOF
 (cd "$TMP" && "$DRAW" import Dockerfile -o imported.dcf --name imported-smoke && "$DRAW" validate imported.dcf)
 run_dcf check "$TMP/imported.dcf"
+# scripts/install.sh fetches the release archive for each platform a release covers. Stub uname
+# and curl (which fails after logging the URL), so nothing is downloaded.
+mkdir -p "$TMP/install-stub"
+cat <<'EOF' > "$TMP/install-stub/uname"
+#!/bin/sh
+if [ "$1" = -s ]; then echo "$STUB_OS"; else echo "$STUB_ARCH"; fi
+EOF
+cat <<'EOF' > "$TMP/install-stub/curl"
+#!/bin/sh
+for a in "$@"; do case "$a" in https://*) echo "$a" >> "$STUB_LOG" ;; esac; done
+exit 22
+EOF
+chmod +x "$TMP/install-stub/uname" "$TMP/install-stub/curl"
+INSTALL_SH="$(cd "$(dirname "$0")" && pwd)/install.sh"
+for p in Linux:x86_64:linux-x86_64 Linux:aarch64:linux-aarch64 Darwin:arm64:macos-aarch64; do
+  : > "$TMP/install.log"
+  if STUB_OS="${p%%:*}" STUB_ARCH="$(echo "$p" | cut -d: -f2)" STUB_LOG="$TMP/install.log" DRAW_VERSION=0.0.1 \
+    DRAW_INSTALL_DIR="$TMP/install-bin" PATH="$TMP/install-stub:$PATH" bash "$INSTALL_SH" >/dev/null 2>&1; then
+    fail "install.sh succeeded without a download"
+  fi
+  grep -x "https://github.com/17robots/draw/releases/download/v0.0.1/draw-0.0.1-${p##*:}.tar.gz" "$TMP/install.log" >/dev/null ||
+    fail "install.sh on ${p%:*} did not fetch the ${p##*:} archive: $(cat "$TMP/install.log")"
+done
 
 echo "==> 2. Local QEMU target: no qemu-img or base image is a failed build, never a stand-in disk"
 # The qemu tools are stubs on a PATH of their own (the stubs use shell builtins only).
@@ -184,8 +216,8 @@ qemu_build "$TMP/qemu/bootbin" boot.dcf | grep "^built: " >/dev/null || fail "qe
 
 echo "==> 3. DigitalOcean custom image: qemu boot -> flattened qcow2 -> Spaces -> POST /v2/images"
 # A mock DigitalOcean API (path prefix = scenario) and Spaces (bucket = scenario) on one port.
-python3 - "$TMP/do-mock.log" <<'PY' &
-import json, sys
+python3 - "$TMP/do-mock.log" "$TMP/do-mock.port" <<'PY' &
+import json, os, sys
 from http.server import HTTPServer, BaseHTTPRequestHandler
 log = open(sys.argv[1], "w", buffering=1)
 calls = {}
@@ -235,10 +267,14 @@ class H(BaseHTTPRequestHandler):
     def do_PUT(self): self.handle_any("PUT")
     def do_POST(self): self.handle_any("POST")
     def do_DELETE(self): self.handle_any("DELETE")
-HTTPServer(("127.0.0.1", 19812), H).serve_forever()
+srv = HTTPServer(("127.0.0.1", 0), H)
+with open(sys.argv[2] + ".tmp", "w") as f: f.write(str(srv.server_port))
+os.rename(sys.argv[2] + ".tmp", sys.argv[2])
+srv.serve_forever()
 PY
 DO_MOCK_PID=$!
-wait_port 19812 /ready
+DO_PORT=$(mock_port "$TMP/do-mock.port")
+wait_port "$DO_PORT" /ready
 console "draw-provision-result: ok exit=0"
 cat <<EOF > "$TMP/qemu/do-ok.dcf"
 name = smoke-do-ok
@@ -252,13 +288,13 @@ vm {
   spaces_bucket = "ok"
   distribution = "Ubuntu"
   output_path = "$TMP/qemu/out/do-ok.qcow2"
-  endpoint = "http://127.0.0.1:19812/ok"
-  spaces_endpoint = "http://127.0.0.1:19812"
+  endpoint = "http://127.0.0.1:$DO_PORT/ok"
+  spaces_endpoint = "http://127.0.0.1:$DO_PORT"
 }
 provisioners = ["echo baked"]
 EOF
 do_variant() { # scenario, wait_secs
-  sed -e "s/do-ok/do-$1/g" -e "s#spaces_bucket = \"ok\"#spaces_bucket = \"$1\"#" -e "s#19812/ok\"#19812/$1\"#" -e "s#^  boot = true#  boot = true, wait_secs = $2#" "$TMP/qemu/do-ok.dcf" > "$TMP/qemu/do-$1.dcf"
+  sed -e "s/do-ok/do-$1/g" -e "s#spaces_bucket = \"ok\"#spaces_bucket = \"$1\"#" -e "s#$DO_PORT/ok\"#$DO_PORT/$1\"#" -e "s#^  boot = true#  boot = true, wait_secs = $2#" "$TMP/qemu/do-ok.dcf" > "$TMP/qemu/do-$1.dcf"
 }
 do_build() { # recipe; the credentials are set for this command only.
   (cd "$TMP/qemu" && PATH="$TMP/qemu/bootbin" DIGITALOCEAN_TOKEN=dop_v1_smoketoken SPACES_ACCESS_KEY_ID=SMOKEKEYID SPACES_SECRET_ACCESS_KEY=SMOKESECRET "$DRAW" build "$1" 2>&1)
@@ -280,7 +316,7 @@ grep -q 'TARGET = "do_image"' "$TMP/qemu/generated/do-ok.dcf"
 no_file "$TMP/qemu/out/do-ok.qcow2.overlay.partial" "the overlay was left behind"
 no_file "$TMP/qemu/out/do-ok.qcow2.partial" "a partial disk was left behind"
 grep "^PUT /ok/draw/cloudlab-[0-9a-f]*-[0-9]*t[0-9]*z-[0-9a-f]*\.qcow2 " "$TMP/do-mock.log" >/dev/null || fail "the disk was not uploaded to Spaces under a per-build key"
-grep '^POST /ok/v2/images body=.*"url":"http://127.0.0.1:19812/ok/draw/cloudlab-[0-9a-z-]*\.qcow2?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=SMOKEKEYID%2F' "$TMP/do-mock.log" >/dev/null || fail "the image was not imported from a presigned URL"
+grep '^POST /ok/v2/images body=.*"url":"http://127.0.0.1:'"$DO_PORT"'/ok/draw/cloudlab-[0-9a-z-]*\.qcow2?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=SMOKEKEYID%2F' "$TMP/do-mock.log" >/dev/null || fail "the image was not imported from a presigned URL"
 grep '^POST /ok/v2/images body=.*"region":"nyc3","distribution":"Ubuntu"' "$TMP/do-mock.log" >/dev/null || fail "the import did not name region and distribution"
 grep -q "^GET /ok/v2/images/424242 " "$TMP/do-mock.log" || fail "the image was not polled"
 grep -q "^DELETE /ok/draw/cloudlab-" "$TMP/do-mock.log" || fail "the upload was not deleted"
@@ -292,9 +328,9 @@ seed_wrapper smoke-do-ok | grep -q "cloud-init clean --logs --seed" || fail "the
 seed_wrapper smoke-do-ok | grep -q ": > /etc/machine-id" || fail "the do_image boot does not reset the machine id"
 # A second build of the same recipe uploads to its own key and deletes only that.
 OUT=$(do_build do-ok.dcf) || fail "second do_image build failed: $OUT"
-[ "$(grep -c "^PUT /ok/draw/" "$TMP/do-mock.log")" = 2 ] || fail "expected two uploads"
-[ "$(grep "^PUT /ok/draw/" "$TMP/do-mock.log" | cut -d' ' -f2 | sort -u | wc -l | tr -d " ")" = 2 ] || fail "two builds of one recipe uploaded to the same key"
-[ "$(grep "^DELETE /ok/draw/" "$TMP/do-mock.log" | cut -d' ' -f2 | sort -u | wc -l | tr -d " ")" = 2 ] || fail "each build must delete its own upload"
+[ "$(grep -c "^PUT /ok/draw/" "$TMP/do-mock.log")" -eq 2 ] || fail "expected two uploads"
+[ "$(grep "^PUT /ok/draw/" "$TMP/do-mock.log" | cut -d' ' -f2 | sort -u | wc -l)" -eq 2 ] || fail "two builds of one recipe uploaded to the same key"
+[ "$(grep "^DELETE /ok/draw/" "$TMP/do-mock.log" | cut -d' ' -f2 | sort -u | wc -l)" -eq 2 ] || fail "each build must delete its own upload"
 sed -e 's/smoke-do-ok/smoke-do-raw/' -e 's#generated/do-ok.dcf#generated/do-raw.dcf#' -e 's#out/do-ok.qcow2#out/do-raw.qcow2#' -e 's#^  boot = true#  boot = true, generalize = false#' "$TMP/qemu/do-ok.dcf" > "$TMP/qemu/do-raw.dcf"
 OUT=$(do_build do-raw.dcf) || fail "do_image build with generalize = false failed: $OUT"
 if seed_wrapper smoke-do-raw | grep -e "cloud-init clean" -e machine-id -e ssh_host_ >/dev/null; then fail "generalize = false still generalized the image"; fi
@@ -305,7 +341,7 @@ rm -f "$TMP/qemu/out/do-ok.qcow2"
 OUT=$(qemu_build "$TMP/qemu/nobin" do-ok.dcf --dry-run)
 echo "$OUT" | grep 'ARTIFACT_ID = "dry-run-do_image-' >/dev/null || fail "dry run did not print the would-be DCF: $OUT"
 same_sum "$TMP/qemu/generated/do-ok.dcf" "$DO_SUM" "--dry-run overwrote the do_image handoff file"
-[ "$(wc -l < "$TMP/do-mock.log")" = "$DO_LINES" ] || fail "--dry-run called the DigitalOcean API or Spaces"
+[ "$(wc -l < "$TMP/do-mock.log")" -eq "$DO_LINES" ] || fail "--dry-run called the DigitalOcean API or Spaces"
 no_file "$TMP/qemu/out/do-ok.qcow2" "--dry-run wrote a disk"
 # The image poll answers 503 twice, then available: the build succeeds.
 do_variant flaky 60
@@ -390,8 +426,8 @@ same_sum "$TMP/generated/image.dcf" "$IMG_SUM" "--dry-run overwrote the OCI hand
 same_sum "$TMP/app/.draw/smoke-oci.sbom.json" "$SBOM_SUM" "--dry-run overwrote the SBOM"
 
 echo "==> 5. Packer-style AWS AMI (SigV4 + polling) & GCP Image (builder VM + startup-script) baking"
-python3 - "$TMP/mock.log" <<'PY' &
-import base64, json, sys
+python3 - "$TMP/mock.log" "$TMP/mock.port" <<'PY' &
+import base64, json, os, sys
 from http.server import HTTPServer, BaseHTTPRequestHandler
 log = open(sys.argv[1], "w", buffering=1)
 calls = {}
@@ -467,10 +503,14 @@ class H(BaseHTTPRequestHandler):
             self.reply(200, b'{"status":"RUNNING","kind":"compute#operation"}')
         else:
             self.send_response(404); self.end_headers()
-HTTPServer(("127.0.0.1", 19811), H).serve_forever()
+srv = HTTPServer(("127.0.0.1", 0), H)
+with open(sys.argv[2] + ".tmp", "w") as f: f.write(str(srv.server_port))
+os.rename(sys.argv[2] + ".tmp", sys.argv[2])
+srv.serve_forever()
 PY
 MOCK_PID=$!
-wait_port 19811 /ready
+MOCK_PORT=$(mock_port "$TMP/mock.port")
+wait_port "$MOCK_PORT" /ready
 aws_build() { (cd "$TMP" && AWS_ACCESS_KEY_ID=AKIATEST AWS_SECRET_ACCESS_KEY=SECRETTEST "$DRAW" build "$@"); }
 gcp_build() { (cd "$TMP" && GCP_ACCESS_TOKEN=ya29.test "$DRAW" build "$@"); }
 
@@ -483,7 +523,7 @@ vm {
   base_image = "ami-base123"
   region = us-east-1
   instance_type = t3.small
-  endpoint = "http://127.0.0.1:19811"
+  endpoint = "http://127.0.0.1:$MOCK_PORT"
 }
 provisioners = [
   { kind = podman }
@@ -505,7 +545,7 @@ MOCK_LINES=$(wc -l < "$TMP/mock.log")
 OUT=$(cd "$TMP" && "$DRAW" build aws_ami.dcf --dry-run --sign --key "$TMP/ci.key")
 same_sum "$TMP/generated/ami.dcf" "$AMI_SUM" "--dry-run overwrote the AMI handoff file"
 echo "$OUT" | grep 'ARTIFACT_ID = "dry-run-aws_ami-' >/dev/null || fail "dry run did not print the would-be DCF: $OUT"
-[ "$(wc -l < "$TMP/mock.log")" = "$MOCK_LINES" ] || fail "--dry-run called the cloud API"
+[ "$(wc -l < "$TMP/mock.log")" -eq "$MOCK_LINES" ] || fail "--dry-run called the cloud API"
 verify_ami || fail "--dry-run disturbed the signed build's files"
 
 cat <<EOF > "$TMP/gcp_img.dcf"
@@ -517,7 +557,7 @@ vm {
   base_image = "projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64"
   project = "demo-proj"
   zone = us-central1-a
-  endpoint = "http://127.0.0.1:19811"
+  endpoint = "http://127.0.0.1:$MOCK_PORT"
 }
 provisioners = [
   { kind = podman }
@@ -531,7 +571,7 @@ if grep "POST /compute/v1/projects/demo-proj/zones/us-central1-a/instances/.*/st
 
 # A cloud that returns no image id, or no builder VM, fails the build; draw never invents an id or
 # images the unprovisioned base instead.
-sed -e 's/smoke-ami/smoke-noami/' -e 's#generated/ami.dcf#generated/noami.dcf#' -e 's#19811"#19811/noami/"#' "$TMP/aws_ami.dcf" > "$TMP/noami.dcf"
+sed -e 's/smoke-ami/smoke-noami/' -e 's#generated/ami.dcf#generated/noami.dcf#' -e "s#$MOCK_PORT\"#$MOCK_PORT/noami/\"#" "$TMP/aws_ami.dcf" > "$TMP/noami.dcf"
 expect_fail "AMI build without an image id" "CreateImage returned no imageId" aws_build noami.dcf
 no_file "$TMP/generated/noami.dcf" "an output DCF was written for an AMI that does not exist"
 grep "POST /noami/ .*Action=TerminateInstances" "$TMP/mock.log" >/dev/null || fail "the builder instance was not terminated"
@@ -543,7 +583,7 @@ if grep "POST /compute/v1/projects/broken-proj/global/images" "$TMP/mock.log" >/
 # Only a builder that finished provisioning is imaged, and only an available image is a result.
 # Recipes that are meant to time out wait 1s.
 aws_variant() { # name, endpoint path prefix, wait_secs
-  sed -e "s/smoke-ami/smoke-$1/" -e "s#generated/ami.dcf#generated/$1.dcf#" -e "s#19811\"#19811/$2/\"#" -e "s#^  endpoint = #  wait_secs = $3, endpoint = #" "$TMP/aws_ami.dcf" > "$TMP/$1.dcf"
+  sed -e "s/smoke-ami/smoke-$1/" -e "s#generated/ami.dcf#generated/$1.dcf#" -e "s#$MOCK_PORT\"#$MOCK_PORT/$2/\"#" -e "s#^  endpoint = #  wait_secs = $3, endpoint = #" "$TMP/aws_ami.dcf" > "$TMP/$1.dcf"
 }
 gcp_variant() { # name, project, wait_secs
   sed -e "s/smoke-gcp/smoke-$1/" -e "s#generated/gcp.dcf#generated/$1.dcf#" -e "s/demo-proj/$2/" -e "s#^  endpoint = #  wait_secs = $3, endpoint = #" "$TMP/gcp_img.dcf" > "$TMP/$1.dcf"
@@ -645,7 +685,7 @@ if (cd "$TMP/app" && "$DRAW" sign unbuilt.dcf --key "$TMP/ci.key" >/dev/null 2>&
 rm -f "$TMP/app/unbuilt.dcf"
 
 # A rebuild of an unchanged recipe is a cache hit; --arg and --platform are part of the cache key.
-build_status() { (cd "$TMP/app" && "$DRAW" build image.dcf "$@" 2>&1 | grep -o "cached (up-to-date)\|^built: " || true); }
+build_status() { (cd "$TMP/app" && "$DRAW" build image.dcf "$@" 2>&1 | grep -o -e "cached (up-to-date)" -e "^built: " || true); }
 [ "$(build_status)" = "cached (up-to-date)" ] || fail "plain rebuild not cached"
 [ "$(build_status --arg SMOKE=1)" = "built: " ] || fail "--arg reused the plain build"
 [ "$(build_status --arg SMOKE=1)" = "cached (up-to-date)" ] || fail "same --arg not cached"
@@ -727,7 +767,7 @@ EOF
 (cd "$TMP/sshctx" && PATH="$TMP/shim:$PATH" "$DRAW" build ssh.dcf --builder ssh://smoke@remote >/dev/null)
 SENT=$("$OCI_CLI" run --rm "$SSH_TAG" find /ctx)
 echo "$SENT" | grep "/ctx/src/main.c" >/dev/null || fail "ssh build did not send the context"
-if echo "$SENT" | grep "secret.env\|private.pem\|^/ctx/\.draw$\|^/ctx/\.draw/" >/dev/null; then fail "ssh build sent ignored files: $SENT"; fi
+if echo "$SENT" | grep -e secret.env -e private.pem -e '^/ctx/\.draw$' -e '^/ctx/\.draw/' >/dev/null; then fail "ssh build sent ignored files: $SENT"; fi
 
 echo "==> 8. Registry attachments: push, digest-bound remote verify, replay rejection, bearer token auth"
 REG_IMAGE="docker.io/library/registry:2"
@@ -790,11 +830,10 @@ EOF
   # Bearer token auth: the same registry behind a proxy that answers 401 with a
   # `WWW-Authenticate: Bearer realm=...` challenge until the client brings a token from the realm
   # (as Docker Hub, GHCR and Harbor do). The push, the signatures and remote verify all go through it.
-  BEARER_PORT=$(free_port)
-  python3 - "$BEARER_PORT" "$REG_PORT" "$TMP/bearer.log" <<'PY' &
-import http.client, json, sys
+  python3 - "$TMP/bearer.port" "$REG_PORT" "$TMP/bearer.log" <<'PY' &
+import http.client, json, os, sys
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-PORT, UPSTREAM = int(sys.argv[1]), int(sys.argv[2])
+UPSTREAM = int(sys.argv[2])
 log = open(sys.argv[3], "w", buffering=1)
 TOKEN = "draw-smoke-bearer-token"
 HOP = {"connection", "keep-alive", "transfer-encoding", "proxy-connection", "te", "upgrade", "authorization"}
@@ -846,9 +885,14 @@ class Proxy(BaseHTTPRequestHandler):
     def do_POST(self): self.handle_any("POST")
     def do_PATCH(self): self.handle_any("PATCH")
     def do_DELETE(self): self.handle_any("DELETE")
-ThreadingHTTPServer(("127.0.0.1", PORT), Proxy).serve_forever()
+srv = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+PORT = srv.server_port
+with open(sys.argv[1] + ".tmp", "w") as f: f.write(str(PORT))
+os.rename(sys.argv[1] + ".tmp", sys.argv[1])
+srv.serve_forever()
 PY
   BEARER_PID=$!
+  BEARER_PORT=$(mock_port "$TMP/bearer.port")
   wait_port "$BEARER_PORT" /v2/
   BEARER_IMG="localhost:$BEARER_PORT/smoke/bearer:v1"
   REG_IMAGES+=("$BEARER_IMG")
