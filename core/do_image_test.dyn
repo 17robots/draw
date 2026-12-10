@@ -12,7 +12,6 @@ use "std/fs"
 use "std/time"
 use "std/testing"
 
-const DoTestDir: str = "/tmp/draw-do-test"
 const DoMockToken: str = "do-mock-token"
 const DoMockKey: str = "SPACESMOCK"
 const DoMockSecret: str = "spaces-mock-secret"
@@ -127,11 +126,11 @@ fn do_stub_tools(arena: *mem.Arena, dir: str, serial_text: str) str {
   return bin
 }
 
-fn do_recipe(arena: *mem.Arena, name: str, port: u16, extra: str) RecipeSpec {
+fn do_recipe(arena: *mem.Arena, dir: str, name: str, port: u16, extra: str) RecipeSpec {
   src := strings.format(
     arena,
     "name = {}\ntarget = do_image\ntags = [\"worker\", \"golden:v1\"]\noutput_dcf = \"{}/{}.dcf\"\nvm {{ base_image = \"{}/base.qcow2\", boot = true, region = nyc3, spaces_bucket = \"mock-bucket\", distribution = \"Ubuntu\", output_path = \"{}/out/{}.qcow2\", endpoint = \"http://127.0.0.1:{}/\", spaces_endpoint = \"http://127.0.0.1:{}\"{} }}\nprovisioners = [\"echo baked\"]\n",
-    name, DoTestDir, name, DoTestDir, DoTestDir, name, port, port, extra,
+    name, dir, name, dir, dir, name, port, port, extra,
   )
   loaded := parse_recipe_source(arena, src, "do.dcf")
   testing.expect(loaded.ok, loaded.error)
@@ -139,6 +138,7 @@ fn do_recipe(arena: *mem.Arena, name: str, port: u16, extra: str) RecipeSpec {
 }
 
 struct DoRun {
+  dir: str,
   res: BuildResult,
   log: str,
   calls: MockCalls,
@@ -150,17 +150,21 @@ struct DoRun {
 
 const ConsoleOk: str = "draw-provision-result: ok exit=0"
 
-// Builds a do_image recipe against the mock playing `scenario`.
-fn run_do(arena: *mem.Arena, scenario: str, wait: i64, part_size: u64, extra: str, serial_text: str) DoRun {
-  _ = fs.remove_tree_in(arena, DoTestDir) catch {}
-  _ = fs.make_directory_all(DoTestDir) catch {}
-  bin := do_stub_tools(arena, DoTestDir, serial_text)
+// Builds a do_image recipe against the mock playing `scenario`, in `<scratch>/<scenario>-<n>`.
+fn run_do(arena: *mem.Arena, sc: *Scratch, scenario: str, wait: i64, part_size: u64, extra: str, serial_text: str) DoRun {
+  dir := strings.format(arena, "{}/{}", sc.dir, scenario)
+  for n in 2..100 {
+    if !fs.exists(dir) { break }
+    dir = strings.format(arena, "{}/{}-{}", sc.dir, scenario, n)
+  }
+  _ = fs.make_directory_all(dir) catch {}
+  bin := do_stub_tools(arena, dir, serial_text)
   m := mem.push<MockCloud>(arena)
   t := mock_start(arena, scenario, m)
   testing.expect(t != nil, "mock cloud started")
   if t == nil { return DoRun{} }
   name := strings.format(arena, "{}", scenario)
-  r := do_recipe(arena, name, m.port, extra)
+  r := do_recipe(arena, dir, name, m.port, extra)
   opts := BuildOptions{ vm_tool_path: bin, cloud_poll_interval: 5 * time.Millisecond, cloud_wait: wait, upload_part_size: part_size }
   creds := DoCredentials{ token: DoMockToken, spaces_key: DoMockKey, spaces_secret: DoMockSecret }
   script := render_vm_provision_script(arena, &r)
@@ -168,14 +172,13 @@ fn run_do(arena: *mem.Arena, scenario: str, wait: i64, part_size: u64, extra: st
   res := bake_do_image(arena, &r, &opts, &creds, script, "ctx0", "worker")
   elapsed := time.since(start)
   log := mock_stop(arena, m, t)
-  remove_qemu_seed(arena, name)
-  _ = fs.remove(strings.format(arena, ".draw/{}-serial.log", name)) catch {}
   return DoRun{
+    dir: dir,
     res: res,
     log: log,
     calls: m.calls,
     elapsed: elapsed,
-    qemu_img_log: read_text(arena, strings.format(arena, "{}/qemu-img.log", DoTestDir)),
+    qemu_img_log: read_text(arena, strings.format(arena, "{}/qemu-img.log", dir)),
     out_disk: r.vm.output_path,
     output_dcf: r.output_dcf,
   }
@@ -222,13 +225,15 @@ fn test_s3_sigv4_matches_the_aws_test_vectors() {
 fn test_do_image_multipart_upload_and_import_retry_transient_errors() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  run := run_do(arena, "do-ok", 5 * time.Second, 8, "", ConsoleOk)
+  sc := scratch_enter(arena, "draw-do-test")
+  defer scratch_leave(arena, &sc)
+  run := run_do(arena, &sc, "do-ok", 5 * time.Second, 8, "", ConsoleOk)
   testing.expect(run.res.ok, run.res.error)
   testing.expect(bytes.equal(run.res.artifact_id, "123456789"), run.res.artifact_id)
   testing.expect(bytes.equal(run.res.target, "do_image"), run.res.target)
   testing.expect(run.res.warning.len == 0, run.res.warning)
   // The overlay is flattened into a standalone, compressed qcow2.
-  testing.expect(contains(run.qemu_img_log, strings.format(arena, "create -f qcow2 -F qcow2 -b {}/base.qcow2 {}.overlay.partial", DoTestDir, run.out_disk)), run.qemu_img_log)
+  testing.expect(contains(run.qemu_img_log, strings.format(arena, "create -f qcow2 -F qcow2 -b {}/base.qcow2 {}.overlay.partial", run.dir, run.out_disk)), run.qemu_img_log)
   testing.expect(contains(run.qemu_img_log, strings.format(arena, "convert -O qcow2 -c {}.overlay.partial {}.partial", run.out_disk, run.out_disk)), run.qemu_img_log)
   testing.expect(bytes.equal(read_text(arena, run.out_disk), DoFlatDisk), "the flattened disk is kept at the output path")
   testing.expect(!fs.exists(strings.format(arena, "{}.overlay.partial", run.out_disk)), "the overlay is removed")
@@ -259,7 +264,9 @@ fn test_do_image_multipart_upload_and_import_retry_transient_errors() {
 fn test_do_image_single_put_and_keep_upload() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  run := run_do(arena, "do-single", 5 * time.Second, 0, ", keep_upload = true", ConsoleOk)
+  sc := scratch_enter(arena, "draw-do-test")
+  defer scratch_leave(arena, &sc)
+  run := run_do(arena, &sc, "do-single", 5 * time.Second, 0, ", keep_upload = true", ConsoleOk)
   testing.expect(run.res.ok, run.res.error)
   testing.expect(run.calls.spaces_puts == 1 && !contains(run.log, "?uploads") && !contains(run.log, "partNumber="), "a disk smaller than a part goes up in one PUT")
   testing.expect(contains(run.log, strings.format(arena, "PUT /mock-bucket/draw/{}.qcow2 {}", run.res.primary_tag, DoFlatDisk)), "the flattened disk is what was uploaded")
@@ -269,42 +276,46 @@ fn test_do_image_single_put_and_keep_upload() {
 fn test_do_image_failed_import_deletes_the_image_and_the_upload() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  run := run_do(arena, "do-import-failed", 30 * time.Second, 8, "", ConsoleOk)
+  sc := scratch_enter(arena, "draw-do-test")
+  defer scratch_leave(arena, &sc)
+  run := run_do(arena, &sc, "do-import-failed", 30 * time.Second, 8, "", ConsoleOk)
   testing.expect(contains(run.res.error, "DigitalOcean image 123456789 failed to import: image could not be imported: not a valid disk image; the image and the uploaded object were deleted"), run.res.error)
   testing.expect(run.calls.do_image_gets == 1, "an import error ends the wait at once")
   testing.expect(contains(run.log, "DELETE /v2/images/123456789 ") && run.calls.spaces_object_deletes == 1, "the image and the upload were deleted")
   testing.expect(run.elapsed < 10 * time.Second, "a reported failure does not wait for the deadline")
   expect_nothing_left(arena, &run, "do-import-failed")
 
-  run2 := run_do(arena, "do-image-deleted", 30 * time.Second, 8, "", ConsoleOk)
+  run2 := run_do(arena, &sc, "do-image-deleted", 30 * time.Second, 8, "", ConsoleOk)
   testing.expect(contains(run2.res.error, "DigitalOcean image 123456789 entered deleted state"), run2.res.error)
   testing.expect(run2.calls.do_image_deletes == 1 && run2.calls.spaces_object_deletes == 1, "the image and the upload were deleted")
   expect_nothing_left(arena, &run2, "do-image-deleted")
 
   // keep_upload never keeps the upload of a failed build.
-  run3 := run_do(arena, "do-import-failed", 30 * time.Second, 0, ", keep_upload = true", ConsoleOk)
+  run3 := run_do(arena, &sc, "do-import-failed", 30 * time.Second, 0, ", keep_upload = true", ConsoleOk)
   testing.expect(!run3.res.ok && run3.calls.spaces_object_deletes == 1, "a failed build deletes the upload even with keep_upload")
 }
 
 fn test_do_image_persistent_errors_fail_at_the_deadline_and_clean_up() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  run := run_do(arena, "do-image-down", 300 * time.Millisecond, 8, "", ConsoleOk)
-  testing.expect(bytes.starts_with(run.res.error, "DigitalOcean image 123456789 did not become available within 300ms (last: DigitalOcean GET image HTTP 503"), run.res.error)
+  sc := scratch_enter(arena, "draw-do-test")
+  defer scratch_leave(arena, &sc)
+  run := run_do(arena, &sc, "do-image-down", 900 * time.Millisecond, 8, "", ConsoleOk)
+  testing.expect(bytes.starts_with(run.res.error, "DigitalOcean image 123456789 did not become available within 900ms (last: DigitalOcean GET image HTTP 503"), run.res.error)
   testing.expect(contains(run.res.error, "; the image and the uploaded object were deleted"), run.res.error)
   testing.expect(run.calls.do_image_gets >= 3, "the image was polled until the deadline")
-  testing.expect(run.elapsed >= 300 * time.Millisecond, "the build waited for the deadline")
+  testing.expect(run.elapsed >= 900 * time.Millisecond, "the build waited for the deadline")
   testing.expect(contains(run.log, "DELETE /v2/images/123456789 ") && run.calls.spaces_object_deletes == 1, "the image and the upload were deleted")
   expect_nothing_left(arena, &run, "do-image-down")
 
-  run2 := run_do(arena, "do-image-pending-forever", 200 * time.Millisecond, 8, "", ConsoleOk)
+  run2 := run_do(arena, &sc, "do-image-pending-forever", 200 * time.Millisecond, 8, "", ConsoleOk)
   testing.expect(contains(run2.res.error, "did not become available within 200ms (last: image status pending)"), run2.res.error)
   testing.expect(run2.calls.do_image_deletes == 1, "the unfinished image was deleted")
   expect_nothing_left(arena, &run2, "do-image-pending-forever")
 
   // Spaces keeps answering 503: the upload fails at its deadline, is aborted, and nothing is imported.
-  run3 := run_do(arena, "do-upload-down", 300 * time.Millisecond, 8, "", ConsoleOk)
-  testing.expect(bytes.starts_with(run3.res.error, "the upload to Spaces did not finish within 300ms (last: Spaces UploadPart 1 HTTP 503"), run3.res.error)
+  run3 := run_do(arena, &sc, "do-upload-down", 900 * time.Millisecond, 8, "", ConsoleOk)
+  testing.expect(bytes.starts_with(run3.res.error, "the upload to Spaces did not finish within 900ms (last: Spaces UploadPart 1 HTTP 503"), run3.res.error)
   testing.expect(run3.calls.spaces_puts >= 3, "the part was retried until the deadline")
   testing.expect(run3.calls.spaces_aborts == 1 && run3.calls.spaces_object_deletes == 1, "the multipart upload was aborted and the object deleted")
   testing.expect(run3.calls.do_image_posts == 0, "nothing was imported")
@@ -314,28 +325,30 @@ fn test_do_image_persistent_errors_fail_at_the_deadline_and_clean_up() {
 fn test_do_image_upload_or_import_request_failures_clean_up() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
+  sc := scratch_enter(arena, "draw-do-test")
+  defer scratch_leave(arena, &sc)
   // A 403 is not retried.
-  run := run_do(arena, "do-part-forbidden", 30 * time.Second, 8, "", ConsoleOk)
+  run := run_do(arena, &sc, "do-part-forbidden", 30 * time.Second, 8, "", ConsoleOk)
   testing.expect(bytes.starts_with(run.res.error, "Spaces UploadPart 1 HTTP 403: <Error><Code>AccessDenied</Code></Error>; the uploaded object was deleted and no image was created"), run.res.error)
   testing.expect(run.calls.spaces_puts == 1 && run.calls.spaces_aborts == 1, "the upload was aborted after one attempt")
   testing.expect(run.calls.do_image_posts == 0, "nothing was imported")
   expect_nothing_left(arena, &run, "do-part-forbidden")
 
   // The import request is rejected (and the API echoes the presigned URL): the upload is deleted.
-  run2 := run_do(arena, "do-create-rejected", 30 * time.Second, 0, "", ConsoleOk)
+  run2 := run_do(arena, &sc, "do-create-rejected", 30 * time.Second, 0, "", ConsoleOk)
   testing.expect(bytes.starts_with(run2.res.error, "DigitalOcean POST /v2/images HTTP 422: "), run2.res.error)
   testing.expect(contains(run2.res.error, "<redacted>"), "the echoed presigned URL is redacted")
   testing.expect(run2.calls.spaces_object_deletes == 1 && run2.calls.do_image_deletes == 0, "the upload was deleted")
   testing.expect(run2.calls.do_image_posts == 1, "a rejected import is not retried")
   expect_nothing_left(arena, &run2, "do-create-rejected")
 
-  run3 := run_do(arena, "do-create-noid", 30 * time.Second, 0, "", ConsoleOk)
+  run3 := run_do(arena, &sc, "do-create-noid", 30 * time.Second, 0, "", ConsoleOk)
   testing.expect(contains(run3.res.error, "DigitalOcean POST /v2/images returned no image id (check the account for a stray image named worker-"), run3.res.error)
   testing.expect(run3.calls.do_image_gets == 0 && run3.calls.spaces_object_deletes == 1, "no image is waited for; the upload was deleted")
   expect_nothing_left(arena, &run3, "do-create-noid")
 
   // A cleanup step that fails is reported after the cause.
-  run4 := run_do(arena, "do-cleanup-fails", 30 * time.Second, 0, "", ConsoleOk)
+  run4 := run_do(arena, &sc, "do-cleanup-fails", 30 * time.Second, 0, "", ConsoleOk)
   testing.expect(bytes.starts_with(run4.res.error, "DigitalOcean image 123456789 failed to import: image could not be imported: not a valid disk image; cleanup failed: Spaces DELETE draw/worker-"), run4.res.error)
   testing.expect(contains(run4.res.error, "HTTP 500"), run4.res.error)
   testing.expect(run4.calls.spaces_object_deletes == 3 && run4.calls.do_image_deletes == 1, "the upload delete was retried; the image was deleted")
@@ -345,7 +358,9 @@ fn test_do_image_upload_or_import_request_failures_clean_up() {
 fn test_do_image_failed_provisioning_uploads_nothing() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  run := run_do(arena, "do-provision-failed", 30 * time.Second, 8, "", "draw-provision-result: failed exit=3")
+  sc := scratch_enter(arena, "draw-do-test")
+  defer scratch_leave(arena, &sc)
+  run := run_do(arena, &sc, "do-provision-failed", 30 * time.Second, 8, "", "draw-provision-result: failed exit=3")
   testing.expect(contains(run.res.error, "provisioning failed in the QEMU boot (draw-provision-result: failed exit=3"), run.res.error)
   testing.expect(contains(run.res.error, "nothing was uploaded"), run.res.error)
   testing.expect(run.log.len == 0, "no cloud request was made")
@@ -391,23 +406,21 @@ fn uploaded_key(log: str) str {
 fn test_do_image_builds_of_one_recipe_never_share_or_clean_up_each_others_upload() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  _ = fs.remove_tree_in(arena, DoTestDir) catch {}
-  _ = fs.make_directory_all(DoTestDir) catch {}
-  bin := do_stub_tools(arena, DoTestDir, ConsoleOk)
+  sc := scratch_enter(arena, "draw-do-test")
+  defer scratch_leave(arena, &sc)
+  bin := do_stub_tools(arena, sc.dir, ConsoleOk)
   m := mem.push<MockCloud>(arena)
   t := mock_start(arena, "do-two", m)
   testing.expect(t != nil, "mock cloud started")
   if t == nil { return }
   // The same recipe twice: the first build keeps its upload, the second build's import fails.
-  r := do_recipe(arena, "do-two", m.port, ", keep_upload = true")
+  r := do_recipe(arena, sc.dir, "do-two", m.port, ", keep_upload = true")
   opts := BuildOptions{ vm_tool_path: bin, cloud_poll_interval: 5 * time.Millisecond, cloud_wait: 5 * time.Second }
   creds := DoCredentials{ token: DoMockToken, spaces_key: DoMockKey, spaces_secret: DoMockSecret }
   script := render_vm_provision_script(arena, &r)
   first := bake_do_image(arena, &r, &opts, &creds, script, "ctx0", "worker")
   second := bake_do_image(arena, &r, &opts, &creds, script, "ctx0", "worker")
   log := mock_stop(arena, m, t)
-  remove_qemu_seed(arena, "do-two")
-  _ = fs.remove(".draw/do-two-serial.log") catch {}
 
   testing.expect(first.ok, first.error)
   testing.expect(!second.ok && contains(second.error, "DigitalOcean image 123456790 failed to import"), second.error)

@@ -30,15 +30,6 @@ fn qemu_recipe(arena: *mem.Arena, name: str, base: str, out: str, extra: str) Re
   return loaded.recipe
 }
 
-fn remove_qemu_seed(arena: *mem.Arena, name: str) {
-  _ = fs.remove(strings.format(arena, ".draw/{}-provision.sh", name)) catch {}
-  _ = fs.remove(strings.format(arena, ".draw/{}.sbom.json", name)) catch {}
-  _ = fs.remove(strings.format(arena, ".draw/{}-seed/user-data", name)) catch {}
-  _ = fs.remove(strings.format(arena, ".draw/{}-seed/meta-data", name)) catch {}
-  _ = fs.remove(strings.format(arena, ".draw/{}-seed.iso", name)) catch {}
-  _ = fs.remove_directory(strings.format(arena, ".draw/{}-seed", name)) catch {}
-}
-
 fn expect_no_disk(arena: *mem.Arena, out: str, what: str) {
   testing.expect(!fs.exists(out), strings.format(arena, "{}: no file at the disk path", what))
   testing.expect(!fs.exists(strings.format(arena, "{}.partial", out)), strings.format(arena, "{}: no partial disk left behind", what))
@@ -47,14 +38,11 @@ fn expect_no_disk(arena: *mem.Arena, out: str, what: str) {
 fn test_qemu_without_qemu_img_fails_and_writes_no_disk() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  dir := "/tmp/draw-qemu-test-noimg"
-  _ = fs.remove_tree_in(arena, dir) catch {}
+  sc := scratch_enter(arena, "draw-qemu-test-noimg")
+  defer scratch_leave(arena, &sc)
+  dir := sc.dir
   _ = fs.make_directory_all(strings.format(arena, "{}/bin", dir)) catch {}
   _ = fs.make_directory_all(strings.format(arena, "{}/out", dir)) catch {}
-  defer {
-    _ = fs.remove_tree_in(arena, dir) catch {}
-    remove_qemu_seed(arena, "qemu-noimg")
-  }
   base := strings.format(arena, "{}/base.qcow2", dir)
   out := strings.format(arena, "{}/out/disk.qcow2", dir)
   _ = fs.write_all(base, "QFI\xfbbase") catch {}
@@ -72,13 +60,10 @@ fn test_qemu_without_qemu_img_fails_and_writes_no_disk() {
 fn test_qemu_missing_or_unreadable_base_fails_and_writes_no_disk() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  dir := "/tmp/draw-qemu-test-nobase"
-  _ = fs.remove_tree_in(arena, dir) catch {}
+  sc := scratch_enter(arena, "draw-qemu-test-nobase")
+  defer scratch_leave(arena, &sc)
+  dir := sc.dir
   _ = fs.make_directory_all(strings.format(arena, "{}/bin", dir)) catch {}
-  defer {
-    _ = fs.remove_tree_in(arena, dir) catch {}
-    remove_qemu_seed(arena, "qemu-nobase")
-  }
   log := strings.format(arena, "{}/qemu-img.log", dir)
   testing.expect(write_stub_tool(strings.format(arena, "{}/bin/qemu-img", dir), qemu_img_stub(arena, log)), "stub qemu-img written")
   opts := BuildOptions{ vm_tool_path: strings.format(arena, "{}/bin", dir) }
@@ -126,16 +111,12 @@ fn test_qemu_missing_or_unreadable_base_fails_and_writes_no_disk() {
 fn test_qemu_builds_disk_with_stub_tools() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  dir := "/tmp/draw-qemu-test-ok"
+  sc := scratch_enter(arena, "draw-qemu-test-ok")
+  defer scratch_leave(arena, &sc)
+  dir := sc.dir
   rel_base := ".draw/qemu-ok-base.qcow2"
-  _ = fs.remove_tree_in(arena, dir) catch {}
   _ = fs.make_directory_all(strings.format(arena, "{}/bin", dir)) catch {}
   _ = fs.make_directory_all(".draw") catch {}
-  defer {
-    _ = fs.remove_tree_in(arena, dir) catch {}
-    _ = fs.remove(rel_base) catch {}
-    remove_qemu_seed(arena, "qemu-ok")
-  }
   log := strings.format(arena, "{}/qemu-img.log", dir)
   testing.expect(write_stub_tool(strings.format(arena, "{}/bin/qemu-img", dir), qemu_img_stub(arena, log)), "stub qemu-img written")
   _ = fs.write_all(rel_base, "QFI\xfbbase") catch {}
@@ -163,15 +144,12 @@ fn test_qemu_builds_disk_with_stub_tools() {
 fn test_qemu_later_step_failure_leaves_no_disk() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  dir := "/tmp/draw-qemu-test-late"
-  _ = fs.remove_tree_in(arena, dir) catch {}
+  sc := scratch_enter(arena, "draw-qemu-test-late")
+  defer scratch_leave(arena, &sc)
+  dir := sc.dir
   _ = fs.make_directory_all(strings.format(arena, "{}/fail", dir)) catch {}
   _ = fs.make_directory_all(strings.format(arena, "{}/boot", dir)) catch {}
   _ = fs.make_directory_all(strings.format(arena, "{}/noiso", dir)) catch {}
-  defer {
-    _ = fs.remove_tree_in(arena, dir) catch {}
-    remove_qemu_seed(arena, "qemu-late")
-  }
   base := strings.format(arena, "{}/base.qcow2", dir)
   out := strings.format(arena, "{}/disk.qcow2", dir)
   log := strings.format(arena, "{}/qemu-img.log", dir)
@@ -223,13 +201,9 @@ fn qemu_system_stub(arena: *mem.Arena, log: str, serial: str) str {
 fn test_qemu_boot_succeeds_only_when_provisioning_reports_success() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  dir := "/tmp/draw-qemu-test-bootresult"
-  _ = fs.remove_tree_in(arena, dir) catch {}
-  defer {
-    _ = fs.remove_tree_in(arena, dir) catch {}
-    remove_qemu_seed(arena, "qemu-bootres")
-    _ = fs.remove(".draw/qemu-bootres-serial.log") catch {}
-  }
+  sc := scratch_enter(arena, "draw-qemu-test-bootresult")
+  defer scratch_leave(arena, &sc)
+  dir := sc.dir
   base := strings.format(arena, "{}/base.qcow2", dir)
   out := strings.format(arena, "{}/disk.qcow2", dir)
   img_log := strings.format(arena, "{}/qemu-img.log", dir)

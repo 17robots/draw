@@ -314,7 +314,8 @@ fn fast_cloud_opts(wait: i64) BuildOptions {
   return BuildOptions{ cloud_poll_interval: 5 * time.Millisecond, cloud_wait: wait }
 }
 
-const CloudTestDir: str = "/tmp/draw-cloud-test"
+// Output DCFs go under the test's scratch directory (its working directory).
+const CloudTestDir: str = "cloud-out"
 
 fn cloud_recipe(arena: *mem.Arena, name: str, target: str, port: u16) RecipeSpec {
   vm := strings.format(arena, "base_image = \"ami-base1\", region = us-east-1, endpoint = \"http://127.0.0.1:{}/\"", port)
@@ -343,7 +344,6 @@ fn run_cloud(arena: *mem.Arena, target: str, scenario: str, wait: i64) CloudRun 
   if t == nil { return CloudRun{} }
   name := strings.format(arena, "cloud-{}", scenario)
   r := cloud_recipe(arena, name, target, m.port)
-  _ = fs.remove(r.output_dcf) catch {}
   opts := fast_cloud_opts(wait)
   script := render_vm_provision_script(arena, &r)
   start := time.monotonic_now()
@@ -356,7 +356,6 @@ fn run_cloud(arena: *mem.Arena, target: str, scenario: str, wait: i64) CloudRun 
   }
   elapsed := time.since(start)
   log := mock_stop(arena, m, t)
-  _ = fs.remove(strings.format(arena, ".draw/{}.sbom.json", name)) catch {}
   return CloudRun{ res: res, log: log, calls: m.calls, elapsed: elapsed }
 }
 
@@ -383,6 +382,8 @@ fn test_cloud_builder_script_powers_off_only_after_provisioning_succeeds() {
 fn test_aws_transient_describe_images_errors_then_available_succeeds() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
+  sc := scratch_enter(arena, "draw-cloud-test")
+  defer scratch_leave(arena, &sc)
   run := run_cloud(arena, "aws_ami", "aws-ok", 5 * time.Second)
   testing.expect(run.res.ok, run.res.error)
   testing.expect(bytes.equal(run.res.artifact_id, "ami-mock9"), run.res.artifact_id)
@@ -400,17 +401,19 @@ fn test_aws_transient_describe_images_errors_then_available_succeeds() {
 fn test_aws_persistent_describe_images_errors_fail_after_deadline() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  run := run_cloud(arena, "aws_ami", "aws-images-down", 300 * time.Millisecond)
+  sc := scratch_enter(arena, "draw-cloud-test")
+  defer scratch_leave(arena, &sc)
+  run := run_cloud(arena, "aws_ami", "aws-images-down", 900 * time.Millisecond)
   testing.expect(!run.res.ok, "an AMI that never reports available is no result")
-  testing.expect(contains(run.res.error, "EC2 AMI ami-mock9 did not become available within 300ms"), run.res.error)
+  testing.expect(contains(run.res.error, "EC2 AMI ami-mock9 did not become available within 900ms"), run.res.error)
   testing.expect(contains(run.res.error, "DescribeImages HTTP 503"), run.res.error)
   testing.expect(run.calls.describe_images >= 3, "DescribeImages was retried until the deadline")
-  testing.expect(run.elapsed >= 300 * time.Millisecond, "the build waited for the deadline")
+  testing.expect(run.elapsed >= 900 * time.Millisecond, "the build waited for the deadline")
   testing.expect(contains(run.log, "Action=TerminateInstances"), "the builder was terminated")
   testing.expect(contains(run.log, "Action=DeregisterImage&Version=2016-11-15&ImageId=ami-mock9"), "the unfinished AMI was deregistered")
   // DescribeImages is down, so the AMI's snapshots cannot be listed: that is reported after the cause.
   testing.expect(contains(run.res.error, "; cleanup failed: cannot list the snapshots of AMI ami-mock9 (DescribeImages HTTP 503"), run.res.error)
-  testing.expect(bytes.starts_with(run.res.error, "EC2 AMI ami-mock9 did not become available within 300ms"), "the original error comes first")
+  testing.expect(bytes.starts_with(run.res.error, "EC2 AMI ami-mock9 did not become available within 900ms"), "the original error comes first")
   expect_no_output_dcf(arena, "aws-images-down")
 }
 
@@ -427,6 +430,8 @@ fn expect_ami_and_snapshots_deleted(log: str) {
 fn test_aws_abandoned_ami_and_its_snapshots_are_deleted() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
+  sc := scratch_enter(arena, "draw-cloud-test")
+  defer scratch_leave(arena, &sc)
   // Still pending at the deadline: deregistered and its snapshots deleted.
   run := run_cloud(arena, "aws_ami", "aws-image-pending-forever", 200 * time.Millisecond)
   testing.expect(!run.res.ok && contains(run.res.error, "did not become available within 200ms (last: imageState pending)"), run.res.error)
@@ -447,6 +452,8 @@ fn test_aws_abandoned_ami_and_its_snapshots_are_deleted() {
 fn test_aws_failed_or_error_image_state_fails() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
+  sc := scratch_enter(arena, "draw-cloud-test")
+  defer scratch_leave(arena, &sc)
   run := run_cloud(arena, "aws_ami", "aws-image-failed", 30 * time.Second)
   testing.expect(!run.res.ok, "a failed AMI is no result")
   testing.expect(contains(run.res.error, "EC2 AMI ami-mock9 entered failed state: snapshot copy failed"), run.res.error)
@@ -464,6 +471,8 @@ fn test_aws_failed_or_error_image_state_fails() {
 fn test_aws_unfinished_or_failed_provisioning_is_not_imaged() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
+  sc := scratch_enter(arena, "draw-cloud-test")
+  defer scratch_leave(arena, &sc)
   // Still running its provisioners when the wait ends.
   run := run_cloud(arena, "aws_ami", "aws-still-provisioning", 200 * time.Millisecond)
   testing.expect(!run.res.ok && contains(run.res.error, "builder instance i-mock1 did not finish provisioning within 200ms (last: instance state running)"), run.res.error)
@@ -492,6 +501,8 @@ fn test_aws_unfinished_or_failed_provisioning_is_not_imaged() {
 fn test_gcp_images_only_after_the_builder_powers_off_and_waits_for_ready() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
+  sc := scratch_enter(arena, "draw-cloud-test")
+  defer scratch_leave(arena, &sc)
   run := run_cloud(arena, "gcp_image", "gcp-ok", 5 * time.Second)
   testing.expect(run.res.ok, run.res.error)
   testing.expect(contains(run.res.artifact_id, "projects/mock-proj/global/images/worker-"), run.res.artifact_id)
@@ -510,6 +521,8 @@ fn test_gcp_images_only_after_the_builder_powers_off_and_waits_for_ready() {
 fn test_gcp_unfinished_or_failed_provisioning_is_not_imaged() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
+  sc := scratch_enter(arena, "draw-cloud-test")
+  defer scratch_leave(arena, &sc)
   run := run_cloud(arena, "gcp_image", "gcp-still-provisioning", 200 * time.Millisecond)
   testing.expect(!run.res.ok && contains(run.res.error, "did not finish provisioning within 200ms (last: VM status RUNNING)"), run.res.error)
   testing.expect(!contains(run.log, "/projects/mock-proj/global/images"), "a builder still provisioning is not imaged")
@@ -538,6 +551,8 @@ fn test_gcp_unfinished_or_failed_provisioning_is_not_imaged() {
 fn test_gcp_image_failure_or_errors_fail_and_clean_up() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
+  sc := scratch_enter(arena, "draw-cloud-test")
+  defer scratch_leave(arena, &sc)
   run := run_cloud(arena, "gcp_image", "gcp-image-failed", 30 * time.Second)
   testing.expect(!run.res.ok && contains(run.res.error, "entered FAILED state"), run.res.error)
   testing.expect(run.calls.image_gets == 1, "FAILED ends the wait at once")
@@ -545,8 +560,8 @@ fn test_gcp_image_failure_or_errors_fail_and_clean_up() {
   testing.expect(contains(run.log, "DELETE /compute/v1/projects/mock-proj/zones/"), "the builder VM was deleted")
   expect_no_output_dcf(arena, "gcp-image-failed")
 
-  run2 := run_cloud(arena, "gcp_image", "gcp-image-errors", 300 * time.Millisecond)
-  testing.expect(!run2.res.ok && contains(run2.res.error, "did not become READY within 300ms (last: GCP get image HTTP 500"), run2.res.error)
+  run2 := run_cloud(arena, "gcp_image", "gcp-image-errors", 900 * time.Millisecond)
+  testing.expect(!run2.res.ok && contains(run2.res.error, "did not become READY within 900ms (last: GCP get image HTTP 500"), run2.res.error)
   testing.expect(run2.calls.image_gets >= 3, "the image was polled until the deadline")
   testing.expect(contains(run2.log, "DELETE /compute/v1/projects/mock-proj/global/images/worker-"), "the unfinished image was deleted")
   testing.expect(contains(run2.log, "DELETE /compute/v1/projects/mock-proj/zones/"), "the builder VM was deleted")

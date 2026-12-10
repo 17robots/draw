@@ -87,26 +87,22 @@ fn test_context_hash_excludes_output_dcf() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  dir := "/tmp/draw-hash-exclude-test"
-  _ = fs.make_directory_all("/tmp/draw-hash-exclude-test/generated") catch {}
-  defer {
-    _ = fs.remove("/tmp/draw-hash-exclude-test/generated/image.dcf") catch {}
-    _ = fs.remove("/tmp/draw-hash-exclude-test/msg.txt") catch {}
-    _ = fs.remove_directory("/tmp/draw-hash-exclude-test/generated") catch {}
-    _ = fs.remove_directory(dir) catch {}
-  }
+  sc := scratch_enter(arena, "draw-hash-exclude-test")
+  defer scratch_leave(arena, &sc)
+  dir := sc.dir
+  _ = fs.make_directory_all("generated") catch {}
 
-  _ = fs.write_all("/tmp/draw-hash-exclude-test/msg.txt", "hello v1\n") catch {}
-  _ = fs.write_all("/tmp/draw-hash-exclude-test/generated/image.dcf", "ARTIFACT_ID = \"aaa\"\n") catch {}
+  _ = fs.write_all("msg.txt", "hello v1\n") catch {}
+  _ = fs.write_all("generated/image.dcf", "ARTIFACT_ID = \"aaa\"\n") catch {}
   h1 := hash_context_dir_excluding(arena, dir, "./generated/image.dcf")
 
   // Rewriting generated/image.dcf must NOT change context hash
-  _ = fs.write_all("/tmp/draw-hash-exclude-test/generated/image.dcf", "ARTIFACT_ID = \"bbb\"\n") catch {}
+  _ = fs.write_all("generated/image.dcf", "ARTIFACT_ID = \"bbb\"\n") catch {}
   h2 := hash_context_dir_excluding(arena, dir, "./generated/image.dcf")
   testing.expect(bytes.equal(h1, h2), "output_dcf excluded from context hash")
 
   // Editing msg.txt MUST change context hash
-  _ = fs.write_all("/tmp/draw-hash-exclude-test/msg.txt", "hello v2\n") catch {}
+  _ = fs.write_all("msg.txt", "hello v2\n") catch {}
   h3 := hash_context_dir_excluding(arena, dir, "./generated/image.dcf")
   testing.expect(!bytes.equal(h1, h3), "source file edit changes context hash")
 }
@@ -121,23 +117,16 @@ fn test_drawignore_cache_mounts_secrets_and_digest() {
   cf := render_containerfile(arena, &loaded.recipe, "1122334455667788", &BuildOptions{})
   testing.expect(has_substr(cf, "RUN --mount=type=cache,target=/root/.cargo/registry --mount=type=secret,id=npmrc echo ok"), "cache + secret mounts rendered")
 
-  dir := "/tmp/draw-ignore-test"
-  _ = fs.make_directory_all("/tmp/draw-ignore-test/target") catch {}
-  defer {
-    _ = fs.remove("/tmp/draw-ignore-test/.drawignore") catch {}
-    _ = fs.remove("/tmp/draw-ignore-test/app.txt") catch {}
-    _ = fs.remove("/tmp/draw-ignore-test/debug.log") catch {}
-    _ = fs.remove("/tmp/draw-ignore-test/secret.env") catch {}
-    _ = fs.remove("/tmp/draw-ignore-test/target/out.bin") catch {}
-    _ = fs.remove_directory("/tmp/draw-ignore-test/target") catch {}
-    _ = fs.remove_directory(dir) catch {}
-  }
-  _ = fs.write_all("/tmp/draw-ignore-test/.drawignore", "*.env\n") catch {}
-  _ = fs.write_all("/tmp/draw-ignore-test/app.txt", "v1") catch {}
+  sc := scratch_enter(arena, "draw-ignore-test")
+  defer scratch_leave(arena, &sc)
+  dir := sc.dir
+  _ = fs.make_directory_all("target") catch {}
+  _ = fs.write_all(".drawignore", "*.env\n") catch {}
+  _ = fs.write_all("app.txt", "v1") catch {}
   h1 := hash_context_dir_with_ignores(arena, dir, "", loaded.recipe.ignore)
-  _ = fs.write_all("/tmp/draw-ignore-test/debug.log", "noise") catch {}
-  _ = fs.write_all("/tmp/draw-ignore-test/secret.env", "SECRET=1") catch {}
-  _ = fs.write_all("/tmp/draw-ignore-test/target/out.bin", "binary") catch {}
+  _ = fs.write_all("debug.log", "noise") catch {}
+  _ = fs.write_all("secret.env", "SECRET=1") catch {}
+  _ = fs.write_all("target/out.bin", "binary") catch {}
   h2 := hash_context_dir_with_ignores(arena, dir, "", loaded.recipe.ignore)
   testing.expect(bytes.equal(h1, h2), "ignored files from .drawignore and recipe.ignore do not change context hash")
 }
@@ -210,6 +199,9 @@ fn has_arg(args: [][]const u8, flag: str) bool {
 fn test_multi_arch_platforms_and_remote_cache_args() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
+  // Building the arguments writes the builder's ignore files under `.draw/`.
+  sc := scratch_enter(arena, "draw-multiarch-test")
+  defer scratch_leave(arena, &sc)
 
   src := "name = multiarch\ntags = [\"ghcr.io/org/app:v1\"]\nfrom = \"docker.io/library/alpine:3.20\"\nplatforms = [\"linux/amd64\", \"linux/arm64\"]\ncache_from = \"type=registry,ref=ghcr.io/org/app:buildcache\"\ncache_to = \"type=registry,ref=ghcr.io/org/app:buildcache,mode=max\"\npush = true\n"
   loaded := parse_recipe_source(arena, src, "multiarch.dcf")
@@ -236,22 +228,14 @@ fn test_spdx_sbom_and_ed25519_sign_verify_tamper() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  key_path := "/tmp/draw-unit-sign.key"
-  pub_path := "/tmp/draw-unit-sign.key.pub"
-  _ = fs.remove(key_path) catch {}
-  _ = fs.remove(pub_path) catch {}
-  defer {
-    _ = fs.remove(key_path) catch {}
-    _ = fs.remove(pub_path) catch {}
-    _ = fs.remove(".draw/signed-unit.sbom.json") catch {}
-    _ = fs.remove(".draw/signed-unit.sig.json") catch {}
-    _ = fs.remove(".draw/signed-unit.slsa.intoto.json") catch {}
-  }
+  sc := scratch_enter(arena, "draw-unit-sign-test")
+  defer scratch_leave(arena, &sc)
+  key_path := scratch_path(arena, &sc, "unit-sign.key")
+  pub_path := scratch_path(arena, &sc, "unit-sign.key.pub")
 
-  src := "name = signed-unit\ntags = [\"localhost/signed-unit:v1\"]\nfrom = \"docker.io/library/alpine:3.20\"\nsign = true\nsigning_key = \"/tmp/draw-unit-sign.key\"\n"
+  src := strings.format(arena, "name = signed-unit\ntags = [\"localhost/signed-unit:v1\"]\nfrom = \"docker.io/library/alpine:3.20\"\nsign = true\nsigning_key = \"{}\"\n", key_path)
   loaded := parse_recipe_source(arena, src, "signed.dcf")
   testing.expect(loaded.ok, loaded.error)
-  _ = fs.remove(".draw/signed-unit.sbom.json") catch {}
   opts := BuildOptions{ dry_run: true }
   res := build_oci_recipe(arena, &loaded.recipe, &opts)
   testing.expect(res.ok, res.error)
@@ -318,20 +302,10 @@ fn test_vm_cloud_init_user_data_and_qemu_seed() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  defer {
-    _ = fs.remove(".draw/qemu-unit-provision.sh") catch {}
-    _ = fs.remove(".draw/qemu-unit.sbom.json") catch {}
-    _ = fs.remove(".draw/qemu-unit-seed/user-data") catch {}
-    _ = fs.remove(".draw/qemu-unit-seed/meta-data") catch {}
-    _ = fs.remove(".draw/qemu-unit-seed.iso") catch {}
-    _ = fs.remove_directory(".draw/qemu-unit-seed") catch {}
-  }
+  sc := scratch_enter(arena, "draw-qemu-unit-test")
+  defer scratch_leave(arena, &sc)
 
-  src := "name = qemu-unit\ntarget = qemu\nvm { base_image = \"/nonexistent/base.qcow2\", output_path = \"/tmp/draw-qemu-unit.qcow2\" }\nprovisioners = [\"echo baked\"]\n"
-  _ = fs.remove("/tmp/draw-qemu-unit.qcow2") catch {}
-  defer {
-    _ = fs.remove("/tmp/draw-qemu-unit.qcow2") catch {}
-  }
+  src := "name = qemu-unit\ntarget = qemu\nvm { base_image = \"/nonexistent/base.qcow2\", output_path = \"out/qemu-unit.qcow2\" }\nprovisioners = [\"echo baked\"]\n"
   loaded := parse_recipe_source(arena, src, "qemu.dcf")
   testing.expect(loaded.ok, loaded.error)
   ud := render_cloud_init_user_data(arena, &loaded.recipe, render_vm_provision_script(arena, &loaded.recipe))
@@ -345,7 +319,7 @@ fn test_vm_cloud_init_user_data_and_qemu_seed() {
   opts := BuildOptions{}
   res := build_vm_recipe(arena, &loaded.recipe, &opts)
   testing.expect(!res.ok, "a qemu build without its base image fails")
-  testing.expect(!fs.exists("/tmp/draw-qemu-unit.qcow2"), "no file at the disk path")
+  testing.expect(!fs.exists("out/qemu-unit.qcow2"), "no file at the disk path")
 }
 
 fn test_verify_checks_and_oci_ref_parsing() {
@@ -378,16 +352,11 @@ fn test_cyclonedx_sbom_and_prune() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  sbom_out := "/tmp/draw-cdx-unit.cdx.json"
-  prune_dir := "/tmp/draw-prune-unit"
+  sc := scratch_enter(arena, "draw-cdx-prune-test")
+  defer scratch_leave(arena, &sc)
+  sbom_out := "cdx-unit.cdx.json"
+  prune_dir := "prune"
   _ = fs.make_directory_all(prune_dir) catch {}
-  defer {
-    _ = fs.remove(sbom_out) catch {}
-    _ = fs.remove("/tmp/draw-prune-unit/old.Containerfile") catch {}
-    _ = fs.remove("/tmp/draw-prune-unit/keep.sig.json") catch {}
-    _ = fs.remove("/tmp/draw-prune-unit/history.log") catch {}
-    _ = fs.remove_directory(prune_dir) catch {}
-  }
 
   src := "name = cdx-app\ntarget = oci\ntags = [\"ghcr.io/17robots/cdx-app:v1\"]\nstages {\n  builder { from = \"docker.io/library/golang:1.22\" }\n  runtime { from = \"docker.io/library/alpine:3.20\" }\n}\n"
   loaded := parse_recipe_source(arena, src, "cdx.dcf")
@@ -401,33 +370,25 @@ fn test_cyclonedx_sbom_and_prune() {
   testing.expect(has_substr(raw, "pkg:oci/docker.io/library/alpine:3.20"), "stage base image purl present")
 
   // Test prune_draw_dir removes scratch Containerfile, preserves .sig.json, and trims history.log
-  _ = fs.write_all("/tmp/draw-prune-unit/old.Containerfile", "FROM alpine\n") catch {}
-  _ = fs.write_all("/tmp/draw-prune-unit/keep.sig.json", "{}") catch {}
-  _ = fs.write_all("/tmp/draw-prune-unit/history.log", "1 a\n2 b\n3 c\n4 d\n") catch {}
+  _ = fs.write_all("prune/old.Containerfile", "FROM alpine\n") catch {}
+  _ = fs.write_all("prune/keep.sig.json", "{}") catch {}
+  _ = fs.write_all("prune/history.log", "1 a\n2 b\n3 c\n4 d\n") catch {}
   pr := prune_draw_dir(arena, prune_dir, 2, false)
   testing.expect(pr.files_removed == 1 && pr.history_trimmed == 2, "prune removed 1 scratch file and trimmed 2 history lines")
-  testing.expect(!fs.exists("/tmp/draw-prune-unit/old.Containerfile") && fs.exists("/tmp/draw-prune-unit/keep.sig.json"), "scratch removed and signature kept")
+  testing.expect(!fs.exists("prune/old.Containerfile") && fs.exists("prune/keep.sig.json"), "scratch removed and signature kept")
 }
 
 fn test_dsse_slsa_provenance_and_sbom_policy() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  key_path := "/tmp/draw-slsa-unit.key"
-  pub_path := "/tmp/draw-slsa-unit.key.pub"
-  sbom_out := "/tmp/draw-slsa-policy.cdx.json"
-  _ = fs.remove(key_path) catch {}
-  _ = fs.remove(pub_path) catch {}
-  defer {
-    _ = fs.remove(key_path) catch {}
-    _ = fs.remove(pub_path) catch {}
-    _ = fs.remove(sbom_out) catch {}
-    _ = fs.remove(".draw/slsa-unit.sbom.json") catch {}
-    _ = fs.remove(".draw/slsa-unit.sig.json") catch {}
-    _ = fs.remove(".draw/slsa-unit.slsa.intoto.json") catch {}
-  }
+  sc := scratch_enter(arena, "draw-slsa-unit-test")
+  defer scratch_leave(arena, &sc)
+  key_path := scratch_path(arena, &sc, "slsa-unit.key")
+  pub_path := scratch_path(arena, &sc, "slsa-unit.key.pub")
+  sbom_out := "slsa-policy.cdx.json"
 
-  src := "name = slsa-unit\ntags = [\"ghcr.io/17robots/slsa-unit:v1\"]\nfrom = \"docker.io/library/alpine:3.20\"\nsign = true\nsigning_key = \"/tmp/draw-slsa-unit.key\"\n"
+  src := strings.format(arena, "name = slsa-unit\ntags = [\"ghcr.io/17robots/slsa-unit:v1\"]\nfrom = \"docker.io/library/alpine:3.20\"\nsign = true\nsigning_key = \"{}\"\n", key_path)
   loaded := parse_recipe_source(arena, src, "slsa.dcf")
   testing.expect(loaded.ok, loaded.error)
   opts := BuildOptions{ dry_run: true }
@@ -516,15 +477,10 @@ fn test_os_package_scan_and_purls() {
 fn test_spdx_sbom_lists_scanned_packages_and_stays_signed() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  key_path := "/tmp/draw-spdx-pkgs.key"
-  pub_path := "/tmp/draw-spdx-pkgs.key.pub"
-  defer {
-    _ = fs.remove(key_path) catch {}
-    _ = fs.remove(pub_path) catch {}
-    _ = fs.remove(".draw/spdx-pkgs.sbom.json") catch {}
-    _ = fs.remove(".draw/spdx-pkgs.sig.json") catch {}
-    _ = fs.remove(".draw/spdx-pkgs.slsa.intoto.json") catch {}
-  }
+  sc := scratch_enter(arena, "draw-spdx-pkgs-test")
+  defer scratch_leave(arena, &sc)
+  key_path := scratch_path(arena, &sc, "spdx-pkgs.key")
+  pub_path := scratch_path(arena, &sc, "spdx-pkgs.key.pub")
 
   loaded := parse_recipe_source(arena, "name = spdx-pkgs\ntags = [\"localhost/spdx-pkgs:v1\"]\nfrom = \"docker.io/library/alpine:3.20\"\n", "spdx.dcf")
   testing.expect(loaded.ok, loaded.error)
@@ -549,8 +505,9 @@ fn test_recipe_sbom_gate() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  _ = fs.make_directory_all(".draw/test") catch {}
-  path := ".draw/test/gated.dcf"
+  sc := scratch_enter(arena, "draw-sbom-gate-test")
+  defer scratch_leave(arena, &sc)
+  path := "gated.dcf"
   _ = fs.write_all(
     path,
     "name = \"gated\"\nfrom = \"alpine:3.20\"\nsbom = {\n  deny = [\"busybox\", \"pkg:apk/alpine/openssl@1.\"]\n  max_components = 3\n  require_packages = true\n}\n",

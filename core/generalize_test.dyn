@@ -14,8 +14,6 @@ use "std/process"
 use "std/time"
 use "std/testing"
 
-const GenTestDir: str = "/tmp/draw-generalize-test"
-
 fn index_of(hay: str, needle: str) usize {
   return bytes.find(hay, needle) catch hay.len
 }
@@ -97,11 +95,10 @@ struct GenRun {
   root: str,
 }
 
-// Runs the wrapper of `script` under `<GenTestDir>/<case>` as its root. `cloud_init` is the body of
+// Runs the wrapper of `script` under `<base>/<case>` as its root. `cloud_init` is the body of
 // the stub `cloud-init`, or "" for a machine without it.
-fn run_wrapper(arena: *mem.Arena, case_name: str, script: str, generalize: bool, cloud_init: str) GenRun {
-  root := strings.format(arena, "{}/{}", GenTestDir, case_name)
-  _ = fs.remove_tree_in(arena, root) catch {}
+fn run_wrapper(arena: *mem.Arena, base: str, case_name: str, script: str, generalize: bool, cloud_init: str) GenRun {
+  root := strings.format(arena, "{}/{}", base, case_name)
   dirs: [4]str = ["etc/ssh", "var/lib/dbus", "var/lib/draw", "bin"]
   for d in dirs {
     _ = fs.make_directory_all(strings.format(arena, "{}/{}", root, d)) catch {}
@@ -157,14 +154,13 @@ fn expect_raw_state(arena: *mem.Arena, run: *const GenRun, what: str) {
 fn test_wrapper_run_generalizes_only_a_successful_build() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  defer {
-    _ = fs.remove_tree_in(arena, GenTestDir) catch {}
-  }
+  sc := scratch_enter(arena, "draw-generalize-test")
+  defer scratch_leave(arena, &sc)
   ok_script := "#!/usr/bin/env bash\necho provisioned\n"
   stub := strings.format(arena, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${{0%/bin/cloud-init}}/cloud-init.log\"\n")
 
   // Success: generalized, then the ok line, then poweroff.
-  run := run_wrapper(arena, "ok", ok_script, true, stub)
+  run := run_wrapper(arena, sc.dir, "ok", ok_script, true, stub)
   testing.expect(run.ok, run.output)
   testing.expect(bytes.equal(read_text(arena, root_file(arena, &run, "cloud-init.log")), "clean --logs --seed\n"), "cloud-init clean --logs --seed ran")
   mid := fs.metadata(root_file(arena, &run, "etc/machine-id")) catch fs.Metadata{ size: 99 }
@@ -179,24 +175,24 @@ fn test_wrapper_run_generalizes_only_a_successful_build() {
   testing.expect(contains(read_text(arena, root_file(arena, &run, "power.log")), "poweroff"), "the builder powers off")
 
   // Provisioning fails: nothing is generalized and the builder stays up.
-  fail := run_wrapper(arena, "fail", "#!/usr/bin/env bash\nexit 7\n", true, stub)
+  fail := run_wrapper(arena, sc.dir, "fail", "#!/usr/bin/env bash\nexit 7\n", true, stub)
   testing.expect(!fail.ok && contains(fail.output, "draw-provision-result: failed exit=7"), fail.output)
   expect_raw_state(arena, &fail, "failed provisioning")
   testing.expect(!fs.exists(root_file(arena, &fail, "power.log")), "a failed build does not power off")
 
   // The opt-out keeps the raw state.
-  raw := run_wrapper(arena, "raw", ok_script, false, stub)
+  raw := run_wrapper(arena, sc.dir, "raw", ok_script, false, stub)
   testing.expect(raw.ok && contains(raw.output, "draw-provision-result: ok exit=0"), raw.output)
   expect_raw_state(arena, &raw, "generalize = false")
   testing.expect(contains(read_text(arena, root_file(arena, &raw, "power.log")), "poweroff"), "the opt-out still powers off")
 
   // A generalization step that fails fails the build.
-  bad := run_wrapper(arena, "badclean", ok_script, true, "#!/bin/sh\nexit 3\n")
+  bad := run_wrapper(arena, sc.dir, "badclean", ok_script, true, "#!/bin/sh\nexit 3\n")
   testing.expect(!bad.ok && contains(bad.output, "draw-provision-result: failed exit=3"), bad.output)
   testing.expect(!fs.exists(root_file(arena, &bad, "power.log")), "a failed generalization does not power off")
 
   // Without cloud-init nothing would regenerate the host keys: they stay; the machine id is still emptied.
-  nocloud := run_wrapper(arena, "nocloudinit", ok_script, true, "")
+  nocloud := run_wrapper(arena, sc.dir, "nocloudinit", ok_script, true, "")
   testing.expect(nocloud.ok, nocloud.output)
   testing.expect(fs.exists(root_file(arena, &nocloud, "etc/ssh/ssh_host_ed25519_key")), "host keys kept without cloud-init")
   nmid := fs.metadata(root_file(arena, &nocloud, "etc/machine-id")) catch fs.Metadata{ size: 99 }

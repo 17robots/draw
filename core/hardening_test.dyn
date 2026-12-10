@@ -26,18 +26,11 @@ fn test_verify_trust_root_digest_and_signed_sbom() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  dir := "/tmp/draw-trust-test"
-  _ = fs.remove_tree_in(arena, dir) catch {}
-  _ = fs.make_directory_all(dir) catch {}
-  defer {
-    _ = fs.remove_tree_in(arena, dir) catch {}
-    _ = fs.remove(".draw/trust-unit.sbom.json") catch {}
-    _ = fs.remove(".draw/trust-unit.sig.json") catch {}
-    _ = fs.remove(".draw/trust-unit.slsa.intoto.json") catch {}
-  }
-  key_path := "/tmp/draw-trust-test/real.key"
-  pub_path := "/tmp/draw-trust-test/real.key.pub"
-  evil_key := "/tmp/draw-trust-test/evil.key"
+  sc := scratch_enter(arena, "draw-trust-test")
+  defer scratch_leave(arena, &sc)
+  key_path := scratch_path(arena, &sc, "real.key")
+  pub_path := scratch_path(arena, &sc, "real.key.pub")
+  evil_key := scratch_path(arena, &sc, "evil.key")
 
   // A stale `.pub` next to an existing private key is rewritten from the private key.
   empty_kp := SigningKeypair{}
@@ -71,7 +64,7 @@ fn test_verify_trust_root_digest_and_signed_sbom() {
   testing.expect(!verify_slsa_provenance_file(arena, forged_prov, "", true).ok, "DSSE verify without a trusted key fails")
   testing.expect(!verify_signature_file(arena, forged_prov, "", true).ok, "auto-detected DSSE verify without a trusted key fails")
   testing.expect(!verify_slsa_provenance_file(arena, forged_prov, pub_path, true).ok, "forged DSSE fails against the trusted key")
-  missing_key := verify_signature_file(arena, forged, "/tmp/draw-trust-test/missing.pub", true)
+  missing_key := verify_signature_file(arena, forged, scratch_path(arena, &sc, "missing.pub"), true)
   testing.expect(!missing_key.ok && contains(missing_key.error, "not found"), "a missing key file is reported, not treated as base64")
 
   // The genuine signature verifies with the trusted key and signs the image digest.
@@ -248,9 +241,9 @@ fn test_context_hash_covers_what_the_builder_receives() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  dir := "/tmp/draw-ctx-sent-test"
-  _ = fs.remove_tree_in(arena, dir) catch {}
-  defer { _ = fs.remove_tree_in(arena, dir) catch {} }
+  sc := scratch_enter(arena, "draw-ctx-sent-test")
+  defer scratch_leave(arena, &sc)
+  dir := sc.dir
   write_file_in(arena, dir, "app.txt", "v1")
   none: []const str
   h := ctx_hash(arena, dir, none)
@@ -280,9 +273,9 @@ fn test_context_ignore_semantics_depth_and_symlinks() {
   testing.expect(!context_path_ignored(arena, ["docs/**"], "docs"), "dir/** leaves dir itself")
   testing.expect(context_path_ignored(arena, ["f[0-9].txt"], "f7.txt"), "character class")
 
-  dir := "/tmp/draw-ctx-rules-test"
-  _ = fs.remove_tree_in(arena, dir) catch {}
-  defer { _ = fs.remove_tree_in(arena, dir) catch {} }
+  sc := scratch_enter(arena, "draw-ctx-rules-test")
+  defer scratch_leave(arena, &sc)
+  dir := sc.dir
   write_file_in(arena, dir, "app.txt", "v1")
   write_file_in(arena, dir, "sub/debug.log", "v1")
   write_file_in(arena, dir, "target/keep.txt", "v1")
@@ -331,6 +324,8 @@ fn test_context_ignore_semantics_depth_and_symlinks() {
 fn test_unenforceable_gates_fail_closed() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
+  sc := scratch_enter(arena, "draw-gates-test")
+  defer scratch_leave(arena, &sc)
 
   loaded := parse_recipe_source(arena, "name = gate-unit\ntags = [\"localhost/draw-no-such-image:none\"]\nfrom = \"alpine:3.20\"\nsbom = {\n  deny = [\"busybox\"]\n}\n", "gate.dcf")
   testing.expect(loaded.ok, loaded.error)
@@ -359,12 +354,12 @@ fn test_attachment_push_failure_is_reported() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  _ = fs.make_directory_all("/tmp/draw-push-fail-test") catch {}
-  defer { _ = fs.remove_tree_in(arena, "/tmp/draw-push-fail-test") catch {} }
-  _ = fs.write_all("/tmp/draw-push-fail-test/a.sig.json", "{}") catch {}
-  err := push_oci_attestation(arena, "127.0.0.1:1/app:v1", TestDigest, "/tmp/draw-push-fail-test/a.sig.json", false)
+  sc := scratch_enter(arena, "draw-push-fail-test")
+  defer scratch_leave(arena, &sc)
+  _ = fs.write_all("a.sig.json", "{}") catch {}
+  err := push_oci_attestation(arena, "127.0.0.1:1/app:v1", TestDigest, "a.sig.json", false)
   testing.expect(err.len > 0, "push to an unreachable registry fails")
-  testing.expect(push_oci_sbom(arena, "127.0.0.1:1/app:v1", TestDigest, "/tmp/draw-push-fail-test/missing.json", false).len > 0, "push of a missing file fails")
+  testing.expect(push_oci_sbom(arena, "127.0.0.1:1/app:v1", TestDigest, "missing.json", false).len > 0, "push of a missing file fails")
 }
 
 // IMAGE_DIGEST stays a pullable `<repo>@sha256:<hex>` reference for desk and dam.
@@ -392,9 +387,9 @@ fn test_ssh_context_list_is_the_hashed_list() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  dir := "/tmp/draw-ssh-list-test"
-  _ = fs.remove_tree_in(arena, dir) catch {}
-  defer { _ = fs.remove_tree_in(arena, dir) catch {} }
+  sc := scratch_enter(arena, "draw-ssh-list-test")
+  defer scratch_leave(arena, &sc)
+  dir := sc.dir
   write_file_in(arena, dir, "app.dcf", "name = x\n")
   write_file_in(arena, dir, "secret.env", "TOKEN=1\n")
   write_file_in(arena, dir, "private.pem", "key\n")
@@ -453,16 +448,9 @@ fn test_pushed_digest_sources() {
   res := BuildResult{ ok: true, pushed: true, target: "oci", primary_tag: "127.0.0.1:1/app:v1", image_digest: TestDigest, recipe_hash: "r", context_hash: "c" }
   loaded := parse_recipe_source(arena, "name = push-sign-unit\ntags = [\"127.0.0.1:1/app:v1\"]\nfrom = \"alpine:3.20\"\ntls_verify = false\nsign = true\n", "p.dcf")
   testing.expect(loaded.ok, loaded.error)
-  _ = fs.make_directory_all("/tmp/draw-push-sign-test") catch {}
-  _ = fs.remove(".draw/push-sign-unit.sig.json") catch {}
-  _ = fs.remove(".draw/push-sign-unit.slsa.intoto.json") catch {}
-  defer {
-    _ = fs.remove_tree_in(arena, "/tmp/draw-push-sign-test") catch {}
-    _ = fs.remove(".draw/push-sign-unit.sbom.json") catch {}
-    _ = fs.remove(".draw/push-sign-unit.sig.json") catch {}
-    _ = fs.remove(".draw/push-sign-unit.slsa.intoto.json") catch {}
-  }
-  fin := finalize_build(arena, &loaded.recipe, &BuildOptions{ sign_key: "/tmp/draw-push-sign-test/k" }, res)
+  sc := scratch_enter(arena, "draw-push-sign-test")
+  defer scratch_leave(arena, &sc)
+  fin := finalize_build(arena, &loaded.recipe, &BuildOptions{ sign_key: scratch_path(arena, &sc, "k") }, res)
   testing.expect(!fin.ok && contains(fin.error, "refusing to sign"), fin.error)
   testing.expect(!fs.exists(".draw/push-sign-unit.sig.json"), "nothing signed")
 }
@@ -505,15 +493,8 @@ fn test_raw_public_key_with_slash() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  dir := "/tmp/draw-slash-key-test"
-  _ = fs.remove_tree_in(arena, dir) catch {}
-  _ = fs.make_directory_all(dir) catch {}
-  defer {
-    _ = fs.remove_tree_in(arena, dir) catch {}
-    _ = fs.remove(".draw/slash-unit.sbom.json") catch {}
-    _ = fs.remove(".draw/slash-unit.sig.json") catch {}
-    _ = fs.remove(".draw/slash-unit.slsa.intoto.json") catch {}
-  }
+  sc := scratch_enter(arena, "draw-slash-key-test")
+  defer scratch_leave(arena, &sc)
   empty_kp := SigningKeypair{}
   kp := empty_kp
   for _ in 0..200 {
@@ -521,7 +502,7 @@ fn test_raw_public_key_with_slash() {
     if bytes.contains(kp.public_b64, "/") { break }
   }
   testing.expect(bytes.contains(kp.public_b64, "/"), "found a key whose base64 has a slash")
-  key_path := "/tmp/draw-slash-key-test/k"
+  key_path := scratch_path(arena, &sc, "k")
   _ = fs.write_all(key_path, strings.format(arena, "{}\n", kp.private_b64)) catch {}
   res := BuildResult{ ok: true, target: "oci", primary_tag: "localhost/slash:v1", image_digest: TestDigest, recipe_hash: "r", context_hash: "c" }
   sig := sign_build_result(arena, "slash-unit", &res, key_path) catch ""
@@ -539,27 +520,22 @@ fn test_vm_builds_sign() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  dir := "/tmp/draw-vm-sign-test"
-  _ = fs.remove_tree_in(arena, dir) catch {}
-  _ = fs.make_directory_all(dir) catch {}
-  defer {
-    _ = fs.remove_tree_in(arena, dir) catch {}
-    _ = fs.remove(".draw/vm-sign-unit.sbom.json") catch {}
-    _ = fs.remove(".draw/vm-sign-unit.sig.json") catch {}
-    _ = fs.remove(".draw/vm-sign-unit.slsa.intoto.json") catch {}
-  }
+  sc := scratch_enter(arena, "draw-vm-sign-test")
+  defer scratch_leave(arena, &sc)
+  key_path := scratch_path(arena, &sc, "k")
+  disk := scratch_path(arena, &sc, "disk.qcow2")
   loaded := parse_recipe_source(arena, "name = vm-sign-unit\ntarget = aws_ami\nsign = true\nvm { base_image = ami-0abc, region = us-east-1, instance_type = t3.small }\n", "vm.dcf")
   testing.expect(loaded.ok, loaded.error)
   res := BuildResult{ ok: true, target: "aws_ami", primary_tag: "vm-sign-unit", artifact_id: "ami-0123456789abcdef0", recipe_hash: "r", context_hash: "c" }
-  fin := finalize_build(arena, &loaded.recipe, &BuildOptions{ sign_key: "/tmp/draw-vm-sign-test/k" }, res)
+  fin := finalize_build(arena, &loaded.recipe, &BuildOptions{ sign_key: key_path }, res)
   testing.expect(fin.ok, fin.error)
   testing.expect(fin.signature_path.len > 0 && fin.provenance_path.len > 0, "signature and provenance written")
-  vr := verify_signature_file(arena, fin.signature_path, "/tmp/draw-vm-sign-test/k.pub", true)
+  vr := verify_signature_file(arena, fin.signature_path, strings.format(arena, "{}.pub", key_path), true)
   testing.expect(vr.ok && bytes.equal(vr.digest, "ami-0123456789abcdef0"), vr.error)
 
   // A qemu disk is signed by the SHA-256 of the disk file.
-  _ = fs.write_all("/tmp/draw-vm-sign-test/disk.qcow2", "disk") catch {}
-  q := BuildResult{ target: "qemu", artifact_id: "/tmp/draw-vm-sign-test/disk.qcow2" }
+  _ = fs.write_all(disk, "disk") catch {}
+  q := BuildResult{ target: "qemu", artifact_id: disk }
   testing.expect(bytes.equal(signed_subject_digest(arena, &q), strings.format(arena, "sha256:{}", sha256_hex(arena, "disk"))), "qemu disk digest")
   none := BuildResult{ target: "oci", artifact_id: "abc" }
   testing.expect(signed_subject_digest(arena, &none).len == 0, "an OCI image without a digest has nothing to sign")
@@ -569,6 +545,8 @@ fn test_vm_builds_sign() {
 fn test_docker_cache_push_gate_decision() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
+  sc := scratch_enter(arena, "draw-cache-gate-test")
+  defer scratch_leave(arena, &sc)
 
   cache_a := ["type=registry,ref=r/cache"]
   cache: []str = cache_a[..]
@@ -602,7 +580,6 @@ fn test_docker_cache_push_gate_decision() {
     if bytes.equal(args[i], "--metadata-file") && i + 1 < args.len && bytes.equal(args[i + 1], ".draw/p.meta.json") { has_meta = true }
   }
   testing.expect(has_meta, "buildx --push records its digest")
-  _ = fs.remove(".draw/p.Containerfile.dockerignore") catch {}
 }
 
 // Finding 7: a key in a read-only directory without a `.pub` still loads.
@@ -610,19 +587,18 @@ fn test_key_in_read_only_dir() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  dir := "/tmp/draw-ro-key-test"
-  _ = chmod_dir(dir, 0o755)
-  _ = fs.remove_tree_in(arena, dir) catch {}
+  sc := scratch_enter(arena, "draw-ro-key-test")
+  defer scratch_leave(arena, &sc)
+  dir := scratch_path(arena, &sc, "ro")
   _ = fs.make_directory_all(dir) catch {}
-  defer {
-    _ = chmod_dir(dir, 0o755)
-    _ = fs.remove_tree_in(arena, dir) catch {}
-  }
+  // Runs before scratch_leave, which could not empty a read-only directory.
+  defer { _ = chmod_dir(dir, 0o755) }
   empty_kp := SigningKeypair{}
   kp := generate_ed25519_keypair(arena) catch empty_kp
-  _ = fs.write_all("/tmp/draw-ro-key-test/k", strings.format(arena, "{}\n", kp.private_b64)) catch {}
+  key_path := strings.format(arena, "{}/k", dir)
+  _ = fs.write_all(key_path, strings.format(arena, "{}\n", kp.private_b64)) catch {}
   testing.expect(chmod_dir(dir, 0o555), "directory made read-only")
-  loaded := ensure_signing_key(arena, "/tmp/draw-ro-key-test/k") catch empty_kp
+  loaded := ensure_signing_key(arena, key_path) catch empty_kp
   testing.expect(bytes.equal(loaded.public_b64, kp.public_b64), "the key loads although its .pub cannot be written")
 }
 
@@ -658,12 +634,10 @@ fn test_bake_targets_have_own_files() {
   testing.expect(bytes.equal(build_stem(&r, &BuildOptions{}), "app"), "plain builds keep the recipe name")
   testing.expect(bytes.equal(build_stem(&r, &BuildOptions{ artifact_stem: a }), "app.amd"), "bake targets use their stem")
 
+  sc := scratch_enter(arena, "draw-bake-files-test")
+  defer scratch_leave(arena, &sc)
   p1 := private_temp_file(arena, "app.push-digest", "")
   p2 := private_temp_file(arena, "app.push-digest", "")
-  defer {
-    _ = fs.remove(p1) catch {}
-    _ = fs.remove(p2) catch {}
-  }
   testing.expect(p1.len > 0 && p2.len > 0 && !bytes.equal(p1, p2), "each push gets its own digest file")
   meta := fs.metadata(p1) catch fs.Metadata{}
   testing.expect((meta.mode & 0o077) == 0, "the digest file is private")

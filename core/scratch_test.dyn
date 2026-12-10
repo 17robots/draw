@@ -1,0 +1,53 @@
+// A test that writes files works in a scratch directory of its own, which is also its working
+// directory, so the `.draw/` files a build writes land there too. Two test runs at once, from one
+// checkout or several, then never share a path:
+//
+//   sc := scratch_enter(arena, "draw-sign-test")
+//   defer scratch_leave(arena, &sc)
+//
+// Tests run one at a time, so changing the working directory affects no other test.
+
+use "heap/mem"
+use "heap/strings"
+use "std/process"
+use "std/testing"
+
+struct Scratch {
+  // Absolute path of the scratch directory (the working directory until scratch_leave).
+  dir: str,
+  prev_cwd: str,
+  tmp: testing.TemporaryDirectory,
+}
+
+fn scratch_enter(arena: *mem.Arena, prefix: str) Scratch {
+  empty_tmp := testing.TemporaryDirectory{}
+  tmp := testing.temporary_directory(arena, prefix) catch empty_tmp
+  testing.expect(tmp.active, "scratch directory created")
+  if !tmp.active { return Scratch{} }
+  empty: []u8
+  prev := process.current_directory(arena) catch empty
+  moved := true
+  process.set_current_directory(tmp.path) catch { moved = false }
+  testing.expect(moved, "moved into the scratch directory")
+  return Scratch{ dir: tmp.path, prev_cwd: prev, tmp: tmp }
+}
+
+// Goes back to the previous working directory and removes the scratch directory.
+fn scratch_leave(arena: *mem.Arena, s: *Scratch) {
+  if s.prev_cwd.len > 0 {
+    process.set_current_directory(s.prev_cwd) catch {}
+  }
+  testing.remove_temporary_in(arena, &s.tmp) catch {}
+}
+
+// `<scratch>/<rel>`.
+fn scratch_path(arena: *mem.Arena, s: *const Scratch, rel: str) str {
+  return strings.format(arena, "{}/{}", s.dir, rel)
+}
+
+// The absolute path of `rel` under the working directory (a test's scratch directory).
+fn cwd_path(arena: *mem.Arena, rel: str) str {
+  empty: []u8
+  cwd := process.current_directory(arena) catch empty
+  return strings.format(arena, "{}/{}", cwd, rel)
+}
