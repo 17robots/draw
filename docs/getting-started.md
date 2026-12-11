@@ -11,7 +11,7 @@ mise use -g github:17robots/dcf@latest github:17robots/draw@latest
 draw --version
 ```
 
-Without mise, `curl -fsSL https://raw.githubusercontent.com/17robots/draw/main/scripts/install.sh | bash` installs the latest release, and `just install` in a checkout builds and installs from source into `~/.local/bin`.
+Without mise, `curl -fsSL https://raw.githubusercontent.com/17robots/draw/main/scripts/install.sh | bash` installs the latest release, and `deck run install` in a checkout builds and installs from source into `~/.local/bin`.
 
 Prebuilt releases cover Linux x86_64, Linux arm64 and macOS on Apple Silicon. On Linux it needs glibc 2.34+ (Debian 12, Ubuntu 22.04, Raspberry Pi OS bookworm or newer). Upgrade later with `draw self-update`.
 

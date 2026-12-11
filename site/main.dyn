@@ -2,193 +2,104 @@
 // Usage: draw-site ROOT OUTPUT
 
 use "core/bytes"
-use "core/io"
-use "heap/container/array"
-use "heap/mem"
-use "heap/path"
-use "heap/strings"
-use "std/console"
-use "std/fs"
-use "std/process"
+use kitsite "../deps/kit/site"
 
-const MaxPageBytes: usize = 4 << 20
-const Assets: [3][]const u8 = ["site.css", "site.js", "favicon.svg"]
+const Tagline: []const u8 = "A DCF-native container & golden VM image baker — replacing Dockerfiles and Packer with typed recipes, content-addressed caching, and SBOM provenance."
 
-fn make_dirs(scratch: *mem.Arena, base: []const u8, rel: []const u8) !io.IoErr {
-  dir := path.dirname(rel)
-  if dir.len == 0 || bytes.equal(dir, ".") { return }
-  current := base
-  parts := bytes.splitter(dir, "/")
-  for bytes.next(&parts) {
-    part := parts.item
-    if part.len == 0 { continue }
-    current = path.join(scratch, current, part)
-    try fs.make_directory(current)
-  }
-}
+const Logo: []const u8 = "<svg class=\"logo\" viewBox=\"0 0 32 32\" aria-hidden=\"true\"><rect width=\"32\" height=\"32\" rx=\"6\"/><path d=\"M16 7l8.5 4.8v8.4L16 25l-8.5-4.8v-8.4zM16 7v9.2m0 0l8.5-4.4M16 16.2L7.5 11.8\"/></svg>"
 
-fn first_line(text: []const u8) []const u8 {
-  line := bytes.trim(text[..(bytes.find_byte(text, '\n') catch text.len)])
-  if bytes.starts_with(line, "# ") { line = line[2..] }
-  return line
-}
+const HeroOciSample: []const u8 = "//@schema $draw/recipe\nname = pulse-api\ntarget = oci\ntags = [\"ghcr.io/acme/pulse-api:prod\"]\ncontext = \"../apps/api\"\noutput_dcf = \"../generated/prod/api.dcf\"\nignore = [\"node_modules\", \".git\"]\n\nstages = [\n  {\n    name = runtime\n    from = \"docker.io/oven/bun:1.2-alpine\"\n    workdir = /app\n    cache_mounts = [\"/root/.bun/install/cache\"]\n    steps = [\n      { copy { src = \"package.json\", dst = \"/app/\" } }\n      { run = \"bun install --production\" }\n      { copy { src = \"src\", dst = \"/app/src\" } }\n    ]\n    expose = [8080]\n    cmd = [\"bun\", \"run\", \"src/index.ts\"]\n  }\n]\n"
 
-fn load_version(keep: *mem.Arena, scratch: *mem.Arena, root: []const u8) []const u8 {
-  mark := mem.arena_mark(scratch)
-  defer mem.arena_rewind(scratch, mark)
-  text := fs.read_all(scratch, path.join(scratch, root, "core/VERSION"), MaxPageBytes) catch {
-    return "0.3.1"
-  }
-  ver := bytes.trim(text)
-  if ver.len > 0 && ver[0] == 'v' { ver = ver[1..] }
-  if ver.len == 0 { return "0.3.1" }
-  return strings.clone(keep, ver)
-}
+const HeroVmSample: []const u8 = "//@schema $draw/recipe\n// Golden AWS worker AMI with Podman + desk agent pre-baked\nname = desk-worker-prod\ntarget = aws_ami\ntags = [\"desk-worker-prod\"]\noutput_dcf = \"../generated/prod/worker_ami.dcf\"\n\nvm {\n  base_image = \"ami-0c55b159cbfafe1f0\"\n  region = us-east-1\n  instance_type = t3.small\n  disk_size = 20GB\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent, version = \"0.5.0\" }\n  { kind = shell, name = harden, inline = [\"sysctl -w net.ipv4.ip_forward=1\"] }\n]\n"
 
-fn read_pages(keep: *mem.Arena, scratch: *mem.Arena, root: []const u8) []Page!io.IoErr {
-  pages := array.make_borrowing<Page>(keep)
-  listing := try fs.read_all(keep, path.join(keep, root, "site/nav.txt"), MaxPageBytes)
-  group: []const u8 = ""
-  lines := bytes.splitter(listing, "\n")
-  for bytes.next(&lines) {
-    line := lines.item
-    if bytes.trim(line).len == 0 || bytes.starts_with(line, "//") { continue }
-    if line[0] != ' ' {
-      group = bytes.trim(line)
-      continue
-    }
-    entry := bytes.trim(line)
-    gap := bytes.find(entry, "  ") catch entry.len
-    source := entry[..gap]
-    label := bytes.trim(entry[gap..])
+fn render_home(o: *kitsite.Out, site: *const kitsite.Site) {
+  kitsite.head(o, "", "Draw — DCF-Native Image Baker", Tagline)
+  kitsite.raw(o, "<body class=\"home\">\n")
+  kitsite.top_bar(o, site.cfg, "", "", false)
+  kitsite.raw(o, "<main id=\"dcf-content\">\n")
 
-    mark := mem.arena_mark(scratch)
-    text := try fs.read_all(scratch, path.join(scratch, root, source), MaxPageBytes)
-    title := strings.clone(keep, first_line(text))
-    mem.arena_rewind(scratch, mark)
+  kitsite.raw(o, "<section class=\"band band-hero\">\n<div class=\"band-inner hero\">\n<div class=\"pitch\">\n<a class=\"release-pill\" href=\"docs/getting-started.html\"><span class=\"dot\" aria-hidden=\"true\"></span><span>v")
+  kitsite.text(o, site.version)
+  kitsite.raw(o, "</span><span class=\"sep\" aria-hidden=\"true\">&#183;</span><span>ordered steps, BuildKit caches &amp; $draw schemas &#8594;</span></a>\n<h1>Draw</h1>\n<p class=\"lead\">")
+  kitsite.text(o, Tagline)
+  kitsite.raw(o, "</p>\n<p class=\"actions\"><a class=\"button primary\" href=\"docs/getting-started.html\">Get Started</a><a class=\"button\" href=\"docs/oci-images.html\">OCI Images</a><a class=\"button\" href=\"docs/vm-images.html\">Golden VMs</a></p>\n")
+  kitsite.raw(o, "<div class=\"hero-install\">\n<div class=\"install-box\"><span class=\"prompt\" aria-hidden=\"true\">$</span><code id=\"draw-install-cmd\">mise use -g github:17robots/draw@")
+  kitsite.text(o, site.version)
+  kitsite.raw(o, "</code><button type=\"button\" class=\"install-copy\" data-copy-target=\"draw-install-cmd\" aria-label=\"Copy install command\">Copy</button></div>\n<p class=\"install-meta\">OCI (Podman / Docker / Buildah) &#183; AWS AMI &#183; GCP Image &#183; QEMU qcow2</p>\n</div>\n</div>\n")
 
-    if label.len == 0 { label = title }
-    array.push(&pages, Page{
-      source: source,
-      output: output_path(keep, source),
-      section: page_section(group),
-      group: group,
-      label: label,
-      title: title,
-    })
-  }
-  return pages.items
-}
+  kitsite.raw(o, "<div class=\"hero-code\">\n<div class=\"hero-window\">\n<div class=\"hero-chrome\"><span class=\"dots\" aria-hidden=\"true\"><i></i><i></i><i></i></span><div class=\"hero-tabs\" role=\"tablist\" aria-label=\"Draw recipe examples\"><button type=\"button\" role=\"tab\" aria-selected=\"true\" class=\"hero-tab active\" data-tab=\"oci\">api.dcf (OCI)</button><button type=\"button\" role=\"tab\" aria-selected=\"false\" class=\"hero-tab\" data-tab=\"vm\">worker_ami.dcf (VM)</button></div><span class=\"chrome-tag\">$draw/recipe</span></div>\n")
+  kitsite.raw(o, "<div class=\"hero-pane\" data-pane=\"oci\"><div class=\"code\" data-lang=\"dcf\"><pre><code>")
+  kitsite.highlight_dcf(o, bytes.trim_right(HeroOciSample))
+  kitsite.raw(o, "</code></pre></div></div>\n")
+  kitsite.raw(o, "<div class=\"hero-pane\" data-pane=\"vm\" hidden><div class=\"code\" data-lang=\"dcf\"><pre><code>")
+  kitsite.highlight_dcf(o, bytes.trim_right(HeroVmSample))
+  kitsite.raw(o, "</code></pre></div></div>\n")
+  kitsite.raw(o, "<div class=\"hero-term\"><span class=\"t-prompt\">$</span> <span class=\"t-cmd\">draw build api.dcf</span><span class=\"t-out\">built ghcr.io/acme/pulse-api:prod &#8594; generated/prod/api.dcf</span></div>\n</div>\n</div>\n</div>\n")
 
-fn build_page(site: *Site, keep: *mem.Arena, scratch: *mem.Arena, index: usize) !io.IoErr {
-  mark := mem.arena_mark(scratch)
-  defer mem.arena_rewind(scratch, mark)
-  page := site.pages[index]
-  source := try fs.read_all(scratch, path.join(scratch, site.root, page.source), MaxPageBytes)
-  r := Render{
-    site: site,
-    page: index,
-    keep: keep,
-    scratch: scratch,
-    headings: array.make_borrowing<Heading>(scratch),
-    ids: array.make_in<[]const u8>(scratch),
-  }
-  add_entry(&r, "", page.title)
-  body := out(scratch)
-  markdown(&r, &body, source)
-  html := out(scratch)
-  page_frame(&r, &html, written(&body))
-  try make_dirs(scratch, site.output, page.output)
-  try fs.write_all(path.join(scratch, site.output, page.output), written(&html))
-}
+  kitsite.raw(o, "<div class=\"band-inner\">\n<div class=\"stats-bar\">\n")
+  kitsite.raw(o, "<div class=\"stat\"><span class=\"stat-n\">4</span><span class=\"stat-l\">Targets (OCI, AWS AMI, GCP, QEMU)</span></div>\n")
+  kitsite.raw(o, "<div class=\"stat\"><span class=\"stat-n\">SHA-256</span><span class=\"stat-l\">Content-Addressed Recipe &amp; Context Cache</span></div>\n")
+  kitsite.raw(o, "<div class=\"stat\"><span class=\"stat-n\">SBOM</span><span class=\"stat-l\">Automatic Provenance JSON Per Build</span></div>\n")
+  kitsite.raw(o, "<div class=\"stat\"><span class=\"stat-n\">DCF</span><span class=\"stat-l\">Typed Artifact Handoff to Dam &amp; Desk</span></div>\n")
+  kitsite.raw(o, "</div>\n</div>\n</section>\n")
 
-fn build_home(site: *Site, scratch: *mem.Arena) !io.IoErr {
-  mark := mem.arena_mark(scratch)
-  defer mem.arena_rewind(scratch, mark)
-  html := out(scratch)
-  home(&html, site)
-  try fs.write_all(path.join(scratch, site.output, "index.html"), written(&html))
-}
+  kitsite.raw(o, "<section class=\"band band-why\">\n<div class=\"band-inner\">\n<h2 class=\"band-title\">Why Draw?</h2>\n<div class=\"why-grid\">\n")
+  kitsite.raw(o, "<div class=\"why-card\"><span class=\"why-num\">01</span><h3>One Recipe Format</h3><p>Replace brittle Dockerfiles and Packer HCL templates with schema-checked <code>//@schema $draw/recipe</code> files that share base configs across environments via <code>extend</code>.</p></div>\n")
+  kitsite.raw(o, "<div class=\"why-card\"><span class=\"why-num\">02</span><h3>Fast, Deterministic Builds</h3><p>Ordered <code>steps</code>, BuildKit <code>cache_mounts</code> and <code>--secret</code> mounts, <code>.drawignore</code>, and dual recipe+context hashing skip redundant builds in milliseconds.</p></div>\n")
+  kitsite.raw(o, "<div class=\"why-card\"><span class=\"why-num\">03</span><h3>Direct Dam &amp; Desk Handoff</h3><p>Every build emits a typed <code>output_dcf</code> with <code>IMAGE</code>, <code>IMAGE_DIGEST</code>, and <code>ARTIFACT_ID</code> — consumed directly by <code>dam-provider-draw</code> and <code>desk</code> with zero shell glue.</p></div>\n")
+  kitsite.raw(o, "</div>\n</div>\n</section>\n")
 
-fn build_search(site: *Site, scratch: *mem.Arena) !io.IoErr {
-  mark := mem.arena_mark(scratch)
-  defer mem.arena_rewind(scratch, mark)
-  o := out(scratch)
-  raw(&o, "{\"pages\":[")
-  for index in 0..site.pages.len {
-    page := site.pages[index]
-    if index != 0 { raw(&o, ",\n") }
-    raw(&o, "[")
-    json_string(&o, page.label)
-    raw(&o, ",")
-    json_string(&o, page.output)
-    raw(&o, ",")
-    json_string(&o, page.group)
-    raw(&o, "]")
-  }
-  raw(&o, "],\n\"entries\":[")
-  for index in 0..site.entries.items.len {
-    entry := site.entries.items[index]
-    if index != 0 { raw(&o, ",\n") }
-    raw(&o, "[")
-    number(&o, entry.page)
-    raw(&o, ",")
-    json_string(&o, entry.anchor)
-    raw(&o, ",")
-    json_string(&o, entry.title)
-    raw(&o, ",")
-    json_string(&o, entry.excerpt)
-    raw(&o, "]")
-  }
-  raw(&o, "]}\n")
-  try fs.write_all(path.join(scratch, site.output, "search.json"), written(&o))
-}
+  kitsite.raw(o, "<section class=\"band band-build\">\n<div class=\"band-inner\">\n<h2 class=\"band-title\">Containers &amp; Golden VMs</h2>\n<p class=\"band-sub\">Bake reproducible app images and hardened worker AMIs from the same CLI, cache, and provenance pipeline.</p>\n<div class=\"domain-grid\">\n")
+  kitsite.feature_card(o, "docs/oci-images.html", "Multi-Stage OCI Builds", "Ordered copy/run steps, cache_mounts, BuildKit secrets, .drawignore, immutable IMAGE_DIGEST emission, and draw import Dockerfile.", "OCI images guide")
+  kitsite.feature_card(o, "docs/vm-images.html", "Golden VM Image Baking", "Bake AWS AMIs (SigV4), GCP Compute images, and local QEMU qcow2 disks pre-loaded with Podman and desk agent.", "Golden VMs guide")
+  kitsite.feature_card(o, "docs/cli.html", "Watch, Inspect & History", "Rebuild on save with draw watch, inspect cache hits and hashes with draw inspect, and audit builds in .draw/history.log.", "CLI reference")
+  kitsite.feature_card(o, "docs/config.html", "Typed DCF Schemas", "Full editor completion and validation via //@schema $draw/recipe — zero silent typos in stage references or VM configs.", "Schema reference")
+  kitsite.raw(o, "</div>\n</div>\n</section>\n")
 
-fn copy_assets(site: *const Site, scratch: *mem.Arena) !io.IoErr {
-  mark := mem.arena_mark(scratch)
-  defer mem.arena_rewind(scratch, mark)
-  buffer := mem.push_bytes(scratch, 64 * mem.KiB)
-  for name in Assets {
-    from := path.join(scratch, site.root, path.join(scratch, "site/assets", name))
-    _ = try fs.copy_file(from, path.join(scratch, site.output, name), buffer)
-  }
-}
+  kitsite.raw(o, "<section class=\"band band-ecosystem\">\n<div class=\"band-inner\">\n<h2 class=\"band-title\">The 17robots Stack</h2>\n<p class=\"band-sub\">Four single-binary Dyn tools sharing one typed config language — zero YAML, zero HCL, zero Dockerfiles.</p>\n<div class=\"eco-grid\">\n")
+  kitsite.eco_card(o, "https://17robots.github.io/dcf/", "Config", "DCF", "Typed configuration language with schemas, units, use/extend composition, and a built-in LSP with $prefix namespaces.", "dcf check · dcf lsp")
+  kitsite.eco_card(o, "https://17robots.github.io/dam/", "IaC", "Dam", "DAG-based Infrastructure as Code engine with SQLite/Postgres state, drift repair, lifecycle guards, and dam-provider-draw.", "dam plan · dam apply")
+  kitsite.eco_card(o, "https://17robots.github.io/desk/", "Orchestrator", "Desk", "Single-binary container & workload orchestrator that auto-rebuilds linked draw recipes on save in desk dev.", "desk dev · desk apply")
+  kitsite.raw(o, "</div>\n</div>\n</section>\n")
 
-fn report(where: []const u8, err: io.IoErr) i32 {
-  console.eprintln("draw-site: {}: {}", where, err)
-  return 1
+  kitsite.raw(o, "</main>\n<div class=\"band-foot\"><div class=\"band-inner\">\n<div class=\"foot-grid\">\n")
+  kitsite.raw(o, "<div class=\"foot-brand\"><div class=\"brand\">")
+  kitsite.raw(o, Logo)
+  kitsite.raw(o, "<span>Draw</span></div><p>DCF-native image baker (v")
+  kitsite.text(o, site.version)
+  kitsite.raw(o, "). Built in Dyn with zero runtime dependencies.</p></div>\n")
+  kitsite.raw(o, "<div class=\"foot-col\"><h4>Guide</h4><ul><li><a href=\"docs/getting-started.html\">Getting started</a></li><li><a href=\"docs/oci-images.html\">OCI container images</a></li><li><a href=\"docs/vm-images.html\">Golden VM images</a></li><li><a href=\"docs/migrating.html\">Migrating to Draw</a></li></ul></div>\n")
+  kitsite.raw(o, "<div class=\"foot-col\"><h4>Reference</h4><ul><li><a href=\"docs/cli.html\">CLI reference</a></li><li><a href=\"docs/config.html\">Configuration schema</a></li></ul></div>\n")
+  kitsite.raw(o, "<div class=\"foot-col\"><h4>17robots</h4><ul><li><a href=\"https://17robots.github.io/dyn/\">Dyn Language</a></li><li><a href=\"https://17robots.github.io/dcf/\">DCF Config</a></li><li><a href=\"https://17robots.github.io/dam/\">Dam IaC</a></li><li><a href=\"https://17robots.github.io/desk/\">Desk Orchestrator</a></li></ul></div>\n")
+  kitsite.raw(o, "</div>\n</div></div>\n</body>\n</html>\n")
 }
 
 fn main() i32 {
-  program := process.start()
-  if program.args.len != 3 {
-    console.eprintln("usage: draw-site ROOT OUTPUT")
-    return 2
+  top_tabs: [4]kitsite.NavLink = [
+    kitsite.NavLink{ href: "docs/getting-started.html#install", label: "Install", section: "" },
+    kitsite.NavLink{ href: "docs/getting-started.html", label: "Guide", section: "guide" },
+    kitsite.NavLink{ href: "docs/vm-images.html", label: "Golden VMs", section: "" },
+    kitsite.NavLink{ href: "docs/cli.html", label: "Reference", section: "reference" },
+  ]
+  side_links: [3]kitsite.NavLink = [
+    kitsite.NavLink{ href: "https://17robots.github.io/dcf/", label: "DCF Config", section: "" },
+    kitsite.NavLink{ href: "https://17robots.github.io/dam/", label: "Dam IaC", section: "" },
+    kitsite.NavLink{ href: "https://17robots.github.io/desk/", label: "Desk Orchestrator", section: "" },
+  ]
+  path_overrides: [1]kitsite.PathRule = [
+    kitsite.PathRule{ source: "docs/CONFIG.md", output: "docs/config.html" },
+  ]
+  cfg := kitsite.Config{
+    tool: "draw",
+    brand: "Draw",
+    repository: "https://github.com/17robots/draw",
+    tagline: Tagline,
+    logo_svg: Logo,
+    search_placeholder: "Search Draw docs...",
+    default_version: "0.3.1",
+    top_tabs: top_tabs[..],
+    side_links: side_links[..],
+    path_overrides: path_overrides[..],
   }
-  root := program.args[1]
-  output := program.args[2]
-  keep := program.arena
-  scratch := mem.arena_alloc(0)
-  defer mem.arena_release(scratch)
-
-  version := load_version(keep, scratch, root)
-  pages := read_pages(keep, scratch, root) catch err { return report("site/nav.txt", err) }
-  site := Site{
-    root: root,
-    output: output,
-    version: version,
-    pages: pages,
-    entries: array.make_borrowing<Entry>(keep),
-  }
-  fs.make_directory(output) catch err { return report(output, err) }
-  docs_dir := path.join(keep, output, "docs")
-  fs.make_directory(docs_dir) catch err { return report(docs_dir, err) }
-  for index in 0..pages.len {
-    build_page(&site, keep, scratch, index) catch err { return report(pages[index].source, err) }
-  }
-  build_home(&site, scratch) catch err { return report("index.html", err) }
-  build_search(&site, scratch) catch err { return report("search.json", err) }
-  copy_assets(&site, scratch) catch err { return report("site/assets", err) }
-  console.println("Draw v{}: {} pages, {} search entries -> {}", version, pages.len + 1, site.entries.items.len, output)
-  return 0
+  return kitsite.run(&cfg, render_home)
 }

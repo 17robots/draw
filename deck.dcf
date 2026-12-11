@@ -1,0 +1,103 @@
+//@schema $deck/deck.schema.dcf
+// Task recipes for draw (replaces justfile). Run `deck list` to see available recipes.
+
+shell = [bash, "-euo", pipefail, "-c"]
+default = verify
+
+vars {
+  dyn { env = DYN, default = "mise exec -- dyn" }
+  dcf { env = DCF, default = "mise exec -- dcf" }
+}
+
+recipes {
+  deps {
+    doc = "Fetch Dyn dependencies"
+    sh = "{{dyn}} get"
+  }
+
+  schemas {
+    doc = "Validate all DCF schemas and example recipes"
+    sh = """
+      {{dcf}} schema schemas/stage.schema.dcf
+      {{dcf}} schema schemas/provisioner.schema.dcf
+      {{dcf}} schema schemas/recipe.schema.dcf
+      {{dcf}} schema schemas/bake.schema.dcf
+      {{dcf}} check examples/oci_app.dcf
+      {{dcf}} check examples/aws_worker_ami.dcf
+      {{dcf}} check examples/gcp_worker_image.dcf
+    """
+  }
+
+  check {
+    doc = "Typecheck draw for host and macOS arm64"
+    steps {
+      host  { sh = "{{dyn}} check ." }
+      macos { sh = "{{dyn}} check . --target aarch64-macos" }
+    }
+  }
+
+  vet {
+    doc = "Run static analysis on draw"
+    sh = "{{dyn}} vet ."
+  }
+
+  test {
+    doc = "Run Dyn unit tests (plain, sanitized, race-checked) and fuzz targets"
+    deps = [schemas]
+    sh = """
+      {{dyn}} test core
+      {{dyn}} test core --check-memory
+      {{dyn}} test core --race
+      {{dyn}} fuzz core --iterations 2000 --check-memory
+    """
+  }
+
+  build {
+    doc = "Build debug binary into build/draw"
+    sh = "mkdir -p build && {{dyn}} build . --output build/draw"
+  }
+
+  release {
+    doc = "Build optimized release binary into build/draw"
+    sh = "mkdir -p build && {{dyn}} build . --release --output build/draw"
+  }
+
+  install {
+    doc = "Install release binary & DCF schemas into ~/.local/bin and ~/.draw/schemas"
+    deps = [release]
+    sh = """
+      mkdir -p ~/.local/bin
+      install -m 755 build/draw ~/.local/bin/draw
+      ~/.local/bin/draw schemas
+    """
+  }
+
+  fmt {
+    doc = "Format all Dyn sources"
+    sh = "{{dyn}} fmt ."
+  }
+
+  site {
+    doc = "Build the static documentation site into build/site"
+    sh = """
+      mkdir -p build
+      {{dyn}} build site --release --output build/draw-site
+      ./build/draw-site . build/site
+    """
+  }
+
+  smoke {
+    doc = "Run the smoke suite (scripts/smoke.sh) against a release build"
+    deps = [release]
+    cmd = ["./scripts/smoke.sh", "./build/draw"]
+  }
+
+  verify {
+    doc = "Run full verification suite (check, vet, test, smoke, self-update, docs site)"
+    deps = [check, vet, test, smoke]
+    sh = """
+      bash deps/kit/scripts/self_update_e2e.sh ./build/draw
+      mise exec -- python3 tests/site.py
+    """
+  }
+}

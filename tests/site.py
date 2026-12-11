@@ -76,9 +76,6 @@ def main():
     dyn = os.environ.get("DYN") or shutil.which("dyn") or "dyn"
     version = current_version()
 
-    if shutil.which("node"):
-        subprocess.run(["node", "--check", str(ROOT / "site/assets/site.js")], check=True)
-
     with tempfile.TemporaryDirectory(prefix="draw-site-test-") as tmp:
         tmp_path = Path(tmp)
         binary = tmp_path / "draw-site"
@@ -165,6 +162,9 @@ def main():
         for asset in ("site.css", "site.js", "favicon.svg"):
             if not (out_dir / asset).is_file():
                 errors.append(f"missing copied asset {asset}")
+
+        if (out_dir / "site.js").is_file() and shutil.which("node"):
+            subprocess.run(["node", "--check", str(out_dir / "site.js")], check=True)
 
         if errors:
             for e in errors:

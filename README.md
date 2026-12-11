@@ -64,9 +64,10 @@ signature check; the archive is still checked against `SHA256SUMS.txt`.
 ## Development
 
 ```bash
-just check    # Typecheck and vet all Dyn packages
-just test     # Validate DCF schemas, run the unit tests (plain, --check-memory, --race) and fuzz targets
-just smoke    # Release build + scripts/smoke.sh (mocked VM clouds; real OCI builds with podman or docker)
-just verify   # All of the above, plus the self-update e2e check and the docs site test
-just install  # Build optimized release binary and install to ~/.local/bin
+deck run check    # Typecheck all Dyn packages (host + macOS arm64)
+deck run vet      # Run static analysis on all Dyn packages
+deck run test     # Validate DCF schemas, run the unit tests (plain, --check-memory, --race) and fuzz targets
+deck run smoke    # Release build + scripts/smoke.sh (mocked VM clouds; real OCI builds with podman or docker)
+deck run verify   # All of the above, plus the self-update e2e check and the docs site test
+deck run install  # Build optimized release binary and install to ~/.local/bin
 ```

@@ -11,7 +11,6 @@ use "std/process"
 use "std/time"
 use core "../core"
 use kit "../deps/kit"
-use dcf "../deps/dcf"
 use schemas "../schemas"
 
 // The first draw release with a signed SHA256SUMS.txt: self-update refuses it and every
@@ -38,10 +37,10 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if bytes.equal(cmd, "self-update") {
     return kit.run_self_update(arena, "17robots/draw", "draw", core.draw_version(), SelfUpdateMinSigned, rest, "")
   }
+  if bytes.equal(cmd, "schemas") { return cmd_schemas(arena, rest) }
   ensure_draw_schemas(arena)
   if bytes.equal(cmd, "init") { return cmd_init(arena, rest) }
   if bytes.equal(cmd, "import") { return cmd_import(arena, rest) }
-  if bytes.equal(cmd, "schemas") { return cmd_schemas(arena, rest) }
   if bytes.equal(cmd, "validate") { return cmd_validate(arena, rest) }
   if bytes.equal(cmd, "render") { return cmd_render(arena, rest) }
   if bytes.equal(cmd, "build") { return cmd_build(arena, rest) }
@@ -65,7 +64,7 @@ fn print_usage() {
   console.println("Usage:")
   console.println("  draw init     [image.dcf] [--target oci|aws_ami|gcp_image|qemu|do_image]  Scaffold a starter recipe")
   console.println("  draw import   <Dockerfile> [-o image.dcf] [--name NAME]          Convert Dockerfile to image.dcf")
-  console.println("  draw schemas                                                     Install DCF schemas for dcf lsp")
+  console.println("  draw schemas  [DIR]                                              Install DCF schemas for dcf lsp")
   console.println("  draw validate <image.dcf>                                        Validate recipe & stage graph")
   console.println("  draw render   <image.dcf>                                        Print compiled Containerfile / cloud-init")
   console.println("  draw build    <image.dcf> [--arg K=V] [--platform P] [--cache-from C] [--cache-to C] [--sign] [--key K] [--push] [--no-cache] [--dry-run] [--allow-unenforced-policy]")
@@ -214,85 +213,23 @@ fn print_dry_run_dcf(prefix: str, res: *const core.BuildResult) {
   console.print("{}", res.dry_run_dcf)
 }
 
-fn register_dcf_prefix(arena: *mem.Arena, prefix_name: str, schema_dir: str) {
-  empty_e: []u8
-  xdg := process.environment(arena, "XDG_CONFIG_HOME") catch empty_e
-  reg_dir: str = ""
-  if xdg.len > 0 {
-    reg_dir = strings.format(arena, "{}/dcf", xdg)
-  } else {
-    home := process.environment(arena, "HOME") catch empty_e
-    if home.len == 0 { return }
-    reg_dir = strings.format(arena, "{}/.config/dcf", home)
-  }
-  _ = fs.make_directory_all(reg_dir) catch {}
-  reg := strings.format(arena, "{}/prefixes.dcf", reg_dir)
-  b := strings.Builder{ arena: arena }
-  strings.push(&b, "// Schema prefixes for dcf check & dcf lsp (usage: //@schema $<name>/<schema>)\n")
-  wrote := false
-  if fs.exists(reg) {
-    src := fs.read_all(arena, reg, 256 * mem.KiB) catch empty_e
-    if src.len > 0 {
-      problem: dcf.Problem
-      _ = problem
-      tree := dcf.parse_tree(arena, src, &problem) catch nil
-      if tree != nil && dcf.kind(tree) == .Table {
-        m := tree.first
-        for m != nil {
-          if dcf.kind(m) == .String && m.key.len > 0 {
-            if bytes.equal(m.key, prefix_name) {
-              strings.push(&b, strings.format(arena, "{} = \"{}\"\n", prefix_name, schema_dir))
-              wrote = true
-            } else {
-              strings.push(&b, strings.format(arena, "{} = \"{}\"\n", m.key, m.text))
-            }
-          }
-          m = m.next
-        }
-      }
-    }
-  }
-  if !wrote {
-    strings.push(&b, strings.format(arena, "{} = \"{}\"\n", prefix_name, schema_dir))
-  }
-  _ = fs.write_all(reg, strings.bytes(&b)) catch {}
-}
-
-fn draw_schemas_dir(arena: *mem.Arena) str {
-  empty_h: []u8
-  home := process.environment(arena, "HOME") catch empty_h
-  if home.len > 0 { return strings.format(arena, "{}/.draw/schemas", home) }
-  return ".draw/schemas"
+fn draw_schema_files() [4]kit.SchemaFile {
+  return [
+    kit.SchemaFile{ rel_path: "stage.schema.dcf", content: schemas.StageSchemaSrc },
+    kit.SchemaFile{ rel_path: "provisioner.schema.dcf", content: schemas.ProvisionerSchemaSrc },
+    kit.SchemaFile{ rel_path: "recipe.schema.dcf", content: schemas.RecipeSchemaSrc },
+    kit.SchemaFile{ rel_path: "bake.schema.dcf", content: schemas.BakeSchemaSrc },
+  ]
 }
 
 fn ensure_draw_schemas(arena: *mem.Arena) {
-  dir := draw_schemas_dir(arena)
-  stamp := strings.format(arena, "{}/.version", dir)
-  empty_b: []u8
-  cur := fs.read_all(arena, stamp, 64) catch empty_b
-  if bytes.equal(cur, core.draw_version()) { return }
-  _ = install_draw_schemas(arena)
+  files := draw_schema_files()
+  kit.ensure_schemas(arena, "draw", core.draw_version(), files[..])
 }
 
-fn install_draw_schemas(_arena: *mem.Arena) str {
-  scratch := mem.arena_alloc(32 * mem.KiB)
-  defer mem.arena_release(scratch)
-  dir := draw_schemas_dir(scratch)
-  _ = fs.make_directory_all(dir) catch {}
-  _ = fs.write_all(strings.format(scratch, "{}/stage.schema.dcf", dir), schemas.StageSchemaSrc) catch {}
-  _ = fs.write_all(strings.format(scratch, "{}/provisioner.schema.dcf", dir), schemas.ProvisionerSchemaSrc) catch {}
-  _ = fs.write_all(strings.format(scratch, "{}/recipe.schema.dcf", dir), schemas.RecipeSchemaSrc) catch {}
-  _ = fs.write_all(strings.format(scratch, "{}/bake.schema.dcf", dir), schemas.BakeSchemaSrc) catch {}
-  _ = fs.write_all(strings.format(scratch, "{}/.version", dir), core.draw_version()) catch {}
-  register_dcf_prefix(scratch, "draw", dir)
-  return "$draw/recipe"
-}
-
-fn cmd_schemas(arena: *mem.Arena, _args: [][]const u8) i32 {
-  p := install_draw_schemas(arena)
-  console.println("installed DCF schemas for dcf lsp -> {}", p)
-  console.println("add at top of image.dcf: //@schema {}", p)
-  return 0
+fn cmd_schemas(arena: *mem.Arena, args: [][]const u8) i32 {
+  files := draw_schema_files()
+  return kit.run_schemas_cmd(arena, "draw", core.draw_version(), "recipe", "", files[..], args)
 }
 
 fn cmd_init(arena: *mem.Arena, args: [][]const u8) i32 {
@@ -302,7 +239,7 @@ fn cmd_init(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("error: '{}' already exists", out_path)
     return 1
   }
-  schema_path := install_draw_schemas(arena)
+  schema_path := "$draw/recipe"
   tgt := find_flag(args, "--target", "oci")
   body: str = ""
   if bytes.equal(tgt, "aws_ami") {
@@ -337,7 +274,7 @@ fn cmd_import(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("error: cannot read '{}'", in_path)
     return 1
   }
-  schema_path := install_draw_schemas(arena)
+  schema_path := "$draw/recipe"
   dcf_text := core.convert_dockerfile_to_dcf(arena, raw, rname, schema_path)
   if out_path.len > 0 {
     fs.write_all(out_path, dcf_text) catch {
