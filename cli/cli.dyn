@@ -14,6 +14,10 @@ use kit "../deps/kit"
 use dcf "../deps/dcf"
 use schemas "../schemas"
 
+// The first draw release with a signed SHA256SUMS.txt: self-update refuses it and every
+// later release unless SHA256SUMS.txt.minisig verifies against kit's release keys.
+const SelfUpdateMinSigned: str = "0.13.3"
+
 
 pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if args.len < 2 {
@@ -32,7 +36,7 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
     return 0
   }
   if bytes.equal(cmd, "self-update") {
-    return kit.run_self_update(arena, "17robots/draw", "draw", core.draw_version(), rest, "")
+    return kit.run_self_update(arena, "17robots/draw", "draw", core.draw_version(), SelfUpdateMinSigned, rest, "")
   }
   ensure_draw_schemas(arena)
   if bytes.equal(cmd, "init") { return cmd_init(arena, rest) }
