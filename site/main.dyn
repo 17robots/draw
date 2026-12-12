@@ -56,10 +56,13 @@ fn render_home(o: *kitsite.Out, site: *const kitsite.Site) {
   kitsite.feature_card(o, "docs/config.html", "Typed DCF Schemas", "Full editor completion and validation via //@schema $draw/recipe — zero silent typos in stage references or VM configs.", "Schema reference")
   kitsite.raw(o, "</div>\n</div>\n</section>\n")
 
-  kitsite.raw(o, "<section class=\"band band-ecosystem\">\n<div class=\"band-inner\">\n<h2 class=\"band-title\">The 17robots Stack</h2>\n<p class=\"band-sub\">Four single-binary Dyn tools sharing one typed config language — zero YAML, zero HCL, zero Dockerfiles.</p>\n<div class=\"eco-grid\">\n")
+  kitsite.raw(o, "<section class=\"band band-ecosystem\">\n<div class=\"band-inner\">\n<h2 class=\"band-title\">The 17robots Stack</h2>\n<p class=\"band-sub\">Single-binary pure-Dyn tools sharing one typed config language — zero YAML, zero HCL, zero Dockerfiles.</p>\n<div class=\"eco-grid\">\n")
   kitsite.eco_card(o, "https://17robots.github.io/dcf/", "Config", "DCF", "Typed configuration language with schemas, units, use/extend composition, and a built-in LSP with $prefix namespaces.", "dcf check · dcf lsp")
   kitsite.eco_card(o, "https://17robots.github.io/dam/", "IaC", "Dam", "DAG-based Infrastructure as Code engine with SQLite/Postgres state, drift repair, lifecycle guards, and dam-provider-draw.", "dam plan · dam apply")
   kitsite.eco_card(o, "https://17robots.github.io/desk/", "Orchestrator", "Desk", "Single-binary container & workload orchestrator that auto-rebuilds linked draw recipes on save in desk dev.", "desk dev · desk apply")
+  kitsite.eco_card(o, "https://17robots.github.io/dial/", "Secrets", "Dial", "Secrets manager, Vault-compatible Transit KMS, internal Ed25519 PKI CA, and SOPS-style .dcf encryption.", "dial run · dial pki")
+  kitsite.eco_card(o, "https://17robots.github.io/door/", "Access", "Door", "Zero-trust identity-aware access gateway for private SSH, Postgres, Redis, HTTP & TCP with JIT approvals.", "door connect")
+  kitsite.eco_card(o, "https://17robots.github.io/deck/", "Pipelines", "Deck", "Local recipe runner and server-side gated pipelines with non-bypassable approvals and bound artifacts.", "deck run · deck server")
   kitsite.raw(o, "</div>\n</div>\n</section>\n")
 
   kitsite.raw(o, "</main>\n<div class=\"band-foot\"><div class=\"band-inner\">\n<div class=\"foot-grid\">\n")
@@ -70,7 +73,7 @@ fn render_home(o: *kitsite.Out, site: *const kitsite.Site) {
   kitsite.raw(o, "). Built in Dyn with zero runtime dependencies.</p></div>\n")
   kitsite.raw(o, "<div class=\"foot-col\"><h4>Guide</h4><ul><li><a href=\"docs/getting-started.html\">Getting started</a></li><li><a href=\"docs/oci-images.html\">OCI container images</a></li><li><a href=\"docs/vm-images.html\">Golden VM images</a></li><li><a href=\"docs/migrating.html\">Migrating to Draw</a></li></ul></div>\n")
   kitsite.raw(o, "<div class=\"foot-col\"><h4>Reference</h4><ul><li><a href=\"docs/cli.html\">CLI reference</a></li><li><a href=\"docs/config.html\">Configuration schema</a></li></ul></div>\n")
-  kitsite.raw(o, "<div class=\"foot-col\"><h4>17robots</h4><ul><li><a href=\"https://17robots.github.io/dyn/\">Dyn Language</a></li><li><a href=\"https://17robots.github.io/dcf/\">DCF Config</a></li><li><a href=\"https://17robots.github.io/dam/\">Dam IaC</a></li><li><a href=\"https://17robots.github.io/desk/\">Desk Orchestrator</a></li></ul></div>\n")
+  kitsite.raw(o, "<div class=\"foot-col\"><h4>17robots</h4><ul><li><a href=\"https://17robots.github.io/\">All 17robots Tools</a></li><li><a href=\"https://17robots.github.io/dyn/\">Dyn Language</a></li><li><a href=\"https://17robots.github.io/dcf/\">DCF Config</a></li><li><a href=\"https://17robots.github.io/dam/\">Dam IaC</a></li><li><a href=\"https://17robots.github.io/desk/\">Desk Orchestrator</a></li></ul></div>\n")
   kitsite.raw(o, "</div>\n</div></div>\n</body>\n</html>\n")
 }
 
@@ -81,7 +84,8 @@ fn main() i32 {
     kitsite.NavLink{ href: "docs/vm-images.html", label: "Golden VMs", section: "" },
     kitsite.NavLink{ href: "docs/cli.html", label: "Reference", section: "reference" },
   ]
-  side_links: [3]kitsite.NavLink = [
+  side_links: [4]kitsite.NavLink = [
+    kitsite.NavLink{ href: "https://17robots.github.io/", label: "17robots Hub", section: "" },
     kitsite.NavLink{ href: "https://17robots.github.io/dcf/", label: "DCF Config", section: "" },
     kitsite.NavLink{ href: "https://17robots.github.io/dam/", label: "Dam IaC", section: "" },
     kitsite.NavLink{ href: "https://17robots.github.io/desk/", label: "Desk Orchestrator", section: "" },
