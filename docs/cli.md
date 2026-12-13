@@ -18,7 +18,8 @@
 | `draw history` | Show past builds recorded in `.draw/history.log`. |
 | `draw prune [--keep 20] [--images]` | Remove stale `.draw` scratch files, keep the newest history entries, and with `--images` prune dangling draw-built images (`label=draw.managed=true`). |
 | `draw schemas` | Reinstall `~/.draw/schemas` and register `$draw` in `~/.config/dcf/prefixes.dcf`. |
-| `draw version` | Print the version. |
+| `draw completions <bash\|zsh\|fish>` | Print a shell tab-completion script (`bash`, `zsh`, or `fish`). |
+| `draw version` (`-V`, `--version`) | Print the version. |
 | `draw self-update [VERSION] [--check] [--force]` | Upgrade to the latest release (or `VERSION`), verified against its signed `SHA256SUMS.txt` (`SHA256SUMS.txt.minisig`). |
 
 ## Build Flags

@@ -30,9 +30,12 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
     print_usage()
     return 0
   }
-  if bytes.equal(cmd, "version") || bytes.equal(cmd, "--version") {
+  if bytes.equal(cmd, "version") || bytes.equal(cmd, "--version") || bytes.equal(cmd, "-V") {
     console.println("draw {}", core.draw_version())
     return 0
+  }
+  if bytes.equal(cmd, "completions") {
+    return cmd_completions(arena, rest)
   }
   if bytes.equal(cmd, "self-update") {
     return kit.run_self_update(arena, "17robots/draw", "draw", core.draw_version(), SelfUpdateMinSigned, rest, "")
@@ -76,8 +79,71 @@ fn print_usage() {
   console.println("  draw watch    <image.dcf> [--interval MS] [--push] [--emit-dcf PATH] [--once]")
   console.println("  draw inspect  <image.dcf> [build flags]                          Show hashes & cache status")
   console.println("  draw history                                                     Show past builds (.draw/history.log)")
-  console.println("  draw version                                                     Print version")
+  console.println("  draw completions <bash|zsh|fish>                                 Print shell tab-completion script")
+  console.println("  draw version  (-V, --version)                                    Print version")
   console.println("  draw self-update [VERSION] [--check] [--force]                   Upgrade draw to the latest release")
+}
+
+fn cmd_completions(arena: *mem.Arena, args: [][]const u8) i32 {
+  cmds: [18]kit.CompletionCmd = [
+    kit.CompletionCmd{ name: "init", desc: "Scaffold a starter recipe" },
+    kit.CompletionCmd{ name: "import", desc: "Convert Dockerfile to image.dcf" },
+    kit.CompletionCmd{ name: "schemas", desc: "Install DCF schemas for dcf lsp" },
+    kit.CompletionCmd{ name: "validate", desc: "Validate recipe and stage graph" },
+    kit.CompletionCmd{ name: "render", desc: "Print compiled Containerfile or cloud-init" },
+    kit.CompletionCmd{ name: "build", desc: "Build an OCI or golden VM image" },
+    kit.CompletionCmd{ name: "bake", desc: "Build multiple recipes in parallel waves" },
+    kit.CompletionCmd{ name: "sign", desc: "Sign built image digest and SLSA provenance" },
+    kit.CompletionCmd{ name: "verify", desc: "Verify Ed25519 signature or SLSA provenance" },
+    kit.CompletionCmd{ name: "sbom", desc: "Generate CycloneDX 1.5 SBOM and policy gate" },
+    kit.CompletionCmd{ name: "prune", desc: "Clean stale .draw scratch files and history" },
+    kit.CompletionCmd{ name: "watch", desc: "Rebuild automatically on change" },
+    kit.CompletionCmd{ name: "inspect", desc: "Show hashes and cache status" },
+    kit.CompletionCmd{ name: "history", desc: "Show past builds" },
+    kit.CompletionCmd{ name: "completions", desc: "Print shell tab-completion script" },
+    kit.CompletionCmd{ name: "version", desc: "Print version" },
+    kit.CompletionCmd{ name: "self-update", desc: "Upgrade draw to the latest release" },
+    kit.CompletionCmd{ name: "help", desc: "Show help" },
+  ]
+  flags: [31]str = [
+    "--target",
+    "-o",
+    "--out",
+    "--name",
+    "--arg",
+    "--secret",
+    "--platform",
+    "--cache-from",
+    "--cache-to",
+    "--builder",
+    "--emit-dcf",
+    "--push",
+    "--sign",
+    "--key",
+    "--pub",
+    "--provenance",
+    "--skip-sbom",
+    "--no-cache",
+    "--dry-run",
+    "--allow-unenforced-policy",
+    "--no-tls-verify",
+    "--no-inspect",
+    "--deny-pkg",
+    "--max-components",
+    "--require-packages",
+    "--keep",
+    "--images",
+    "--interval",
+    "--once",
+    "--check",
+    "--force",
+  ]
+  spec := kit.CompletionSpec{
+    tool: "draw",
+    commands: cmds[..],
+    flags: flags[..],
+  }
+  return kit.run_completions_cmd(arena, &spec, args)
 }
 
 fn has_flag(args: [][]const u8, name: str) bool {
