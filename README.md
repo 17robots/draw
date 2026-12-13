@@ -24,7 +24,24 @@ Single native binary replacing both **Dockerfiles** and **HashiCorp Packer** wit
 mise use -g github:17robots/dcf@latest github:17robots/draw@latest
 ```
 
-Other install routes, the first recipe and the build loop are in [Getting started](docs/getting-started.md).
+## Bare-Minimum Quickstart (4 lines)
+
+A valid single-stage OCI recipe needs only `name`, `from`, and `cmd`:
+
+```dcf
+//@schema $draw/recipe
+name = my-app
+from = "docker.io/library/alpine:3.20"
+cmd = "echo hello from draw"
+```
+
+```bash
+draw validate image.dcf
+draw render image.dcf
+draw build image.dcf
+```
+
+Other install routes, multi-stage builds, Dockerfile import, and watch mode are in [Getting started](docs/getting-started.md).
 
 ## Documentation
 

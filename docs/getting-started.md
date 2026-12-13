@@ -17,9 +17,28 @@ Prebuilt releases cover Linux x86_64, Linux arm64 and macOS on Apple Silicon. On
 
 On first run (and automatically after every upgrade), Draw installs its DCF schemas into `~/.draw/schemas` and registers the `$draw` prefix in `~/.config/dcf/prefixes.dcf` so `dcf check` and `dcf lsp` work immediately.
 
-## Quickstart
+## Bare-Minimum Quickstart (4 lines)
 
-Scaffold a starter OCI or VM recipe (`--target oci|aws_ami|gcp_image|qemu|do_image`):
+A minimal single-stage OCI recipe (`image.dcf`) needs only `name`, `from`, and `cmd` (`target` defaults to `oci`):
+
+```dcf
+//@schema $draw/recipe
+name = my-app
+from = "docker.io/library/alpine:3.20"
+cmd = "echo hello from draw"
+```
+
+Validate, preview the compiled Containerfile, and build:
+
+```bash
+draw validate image.dcf
+draw render image.dcf
+draw build image.dcf
+```
+
+## Scaffold a Full Starter Recipe
+
+Scaffold a fuller OCI or VM recipe (`--target oci|aws_ami|gcp_image|qemu|do_image`):
 
 ```bash
 draw init image.dcf --target oci
@@ -40,14 +59,7 @@ output_dcf = "./generated/image.dcf"
 
 Single-stage images stay flat at the top level; for multi-stage builds see [OCI container images](oci-images.md).
 
-Validate, preview the compiled Containerfile, build, and inspect cache state:
-
-```bash
-draw validate image.dcf
-draw render image.dcf
-draw build image.dcf
-draw inspect image.dcf
-```
+Inspect cache state after a build with `draw inspect image.dcf`.
 
 ## Importing an Existing Dockerfile
 
