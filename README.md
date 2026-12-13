@@ -4,7 +4,7 @@
 
 Single native binary replacing both **Dockerfiles** and **HashiCorp Packer** with typed, schema-validated `.dcf` recipes, `dcf lsp` autocomplete, content-addressed caching, SBOM provenance, Dockerfile import, and pure-Dyn AWS SigV4 / GCP / QEMU golden VM baking.
 
-> Works **100% standalone** with Podman, Docker, Kubernetes, AWS, or GCP — and emits immutable `.dcf` artifact manifests (`IMAGE`, `ARTIFACT_ID`, `RECIPE_HASH`, `CONTEXT_HASH`) consumable directly via DCF `use` in [`dam`](../dam) and [`desk`](../desk).
+> Works **100% standalone** with Podman, Docker, Kubernetes, AWS, GCP, or DigitalOcean — and emits immutable `.dcf` artifact manifests (`IMAGE`, `ARTIFACT_ID`, `RECIPE_HASH`, `CONTEXT_HASH`) consumable directly via DCF `use` in [`dam`](https://github.com/17robots/dam) and [`desk`](https://github.com/17robots/desk). See [`starter-stack`](https://github.com/17robots/starter-stack) for a 7-stage progressive walkthrough.
 
 ---
 
@@ -21,7 +21,14 @@ Single native binary replacing both **Dockerfiles** and **HashiCorp Packer** wit
 ## Install
 
 ```bash
+# Homebrew (macOS Apple Silicon & Linux)
+brew tap 17robots/tap && brew install dcf draw
+
+# Or mise (pinned & SLSA-attested)
 mise use -g github:17robots/dcf@latest github:17robots/draw@latest
+
+# Or verified one-shot installer (no brew or mise required)
+curl -fsSL https://17robots.github.io/install.sh | sh -s -- dcf draw
 ```
 
 ## Bare-Minimum Quickstart (4 lines)

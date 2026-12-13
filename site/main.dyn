@@ -25,7 +25,7 @@ fn render_home(o: *kitsite.Out, site: *const kitsite.Site) {
   kitsite.raw(o, "</p>\n<p class=\"actions\"><a class=\"button primary\" href=\"docs/getting-started.html\">Get Started</a><a class=\"button\" href=\"docs/oci-images.html\">OCI Images</a><a class=\"button\" href=\"docs/vm-images.html\">Golden VMs</a></p>\n")
   kitsite.raw(o, "<div class=\"hero-install\">\n<div class=\"install-box\"><span class=\"prompt\" aria-hidden=\"true\">$</span><code id=\"draw-install-cmd\">mise use -g github:17robots/draw@")
   kitsite.text(o, site.version)
-  kitsite.raw(o, "</code><button type=\"button\" class=\"install-copy\" data-copy-target=\"draw-install-cmd\" aria-label=\"Copy install command\">Copy</button></div>\n<p class=\"install-meta\">OCI (Podman / Docker / Buildah) &#183; AWS AMI &#183; GCP Image &#183; QEMU qcow2</p>\n</div>\n</div>\n")
+  kitsite.raw(o, "</code><button type=\"button\" class=\"install-copy\" data-copy-target=\"draw-install-cmd\" aria-label=\"Copy install command\">Copy</button></div>\n<p class=\"install-meta\">Also via <a href=\"https://github.com/17robots/homebrew-tap\">Homebrew</a> &amp; <a href=\"https://17robots.github.io/docs/install.html\">install.sh</a> &#183; <a href=\"https://github.com/17robots/starter-stack\">starter-stack &#8599;</a> &#183; OCI, AWS AMI, GCP, DigitalOcean &amp; QEMU</p>\n</div>\n</div>\n")
 
   kitsite.raw(o, "<div class=\"hero-code\">\n<div class=\"hero-window\">\n<div class=\"hero-chrome\"><span class=\"dots\" aria-hidden=\"true\"><i></i><i></i><i></i></span><div class=\"hero-tabs\" role=\"tablist\" aria-label=\"Draw recipe examples\"><button type=\"button\" role=\"tab\" aria-selected=\"true\" class=\"hero-tab active\" data-tab=\"oci\">api.dcf (OCI)</button><button type=\"button\" role=\"tab\" aria-selected=\"false\" class=\"hero-tab\" data-tab=\"vm\">worker_ami.dcf (VM)</button></div><span class=\"chrome-tag\">$draw/recipe</span></div>\n")
   kitsite.raw(o, "<div class=\"hero-pane\" data-pane=\"oci\"><div class=\"code\" data-lang=\"dcf\"><pre><code>")
@@ -37,7 +37,7 @@ fn render_home(o: *kitsite.Out, site: *const kitsite.Site) {
   kitsite.raw(o, "<div class=\"hero-term\"><span class=\"t-prompt\">$</span> <span class=\"t-cmd\">draw build api.dcf</span><span class=\"t-out\">built ghcr.io/acme/pulse-api:prod &#8594; generated/prod/api.dcf</span></div>\n</div>\n</div>\n</div>\n")
 
   kitsite.raw(o, "<div class=\"band-inner\">\n<div class=\"stats-bar\">\n")
-  kitsite.raw(o, "<div class=\"stat\"><span class=\"stat-n\">4</span><span class=\"stat-l\">Targets (OCI, AWS AMI, GCP, QEMU)</span></div>\n")
+  kitsite.raw(o, "<div class=\"stat\"><span class=\"stat-n\">5</span><span class=\"stat-l\">Targets (OCI, AWS AMI, GCP, DigitalOcean, QEMU)</span></div>\n")
   kitsite.raw(o, "<div class=\"stat\"><span class=\"stat-n\">SHA-256</span><span class=\"stat-l\">Content-Addressed Recipe &amp; Context Cache</span></div>\n")
   kitsite.raw(o, "<div class=\"stat\"><span class=\"stat-n\">SBOM</span><span class=\"stat-l\">Automatic Provenance JSON Per Build</span></div>\n")
   kitsite.raw(o, "<div class=\"stat\"><span class=\"stat-n\">DCF</span><span class=\"stat-l\">Typed Artifact Handoff to Dam &amp; Desk</span></div>\n")
