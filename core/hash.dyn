@@ -5,37 +5,25 @@ use "core/crypto/sha256"
 use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
-use "std/crypto/random"
 use "std/fs"
 use "std/time"
-
-const HexDigits: []const u8 = "0123456789abcdef"
+use kit "../deps/kit"
 
 pub fn hex_encode(arena: *mem.Arena, raw: []const u8) str {
-  buf := mem.push_bytes(arena, raw.len * 2)
-  for i in 0..raw.len {
-    b := raw[i]
-    buf[i * 2] = HexDigits[(b >> 4) & 0x0F]
-    buf[i * 2 + 1] = HexDigits[b & 0x0F]
-  }
-  return buf
+  return kit.hex_encode(arena, raw)
 }
 
 pub fn sha256_hex(arena: *mem.Arena, data: []const u8) str {
-  digest: [32]u8
-  _ = sha256.sum(digest[..], data)
-  return hex_encode(arena, digest[..])
+  return kit.sha256_hex(arena, data)
 }
 
 /// `n` random bytes as hex, for names of temporary files that must not collide or be guessed.
 pub fn random_hex(arena: *mem.Arena, n: usize) str {
-  buf := mem.push_bytes(arena, n)
-  random.fill(buf) catch {
+  return kit.random_hex(arena, n) catch {
     // No OS randomness: the clock still keeps concurrent builds apart.
     t := time.monotonic_now()
-    return sha256_hex(arena, strings.format(arena, "{}-{}", t.seconds, t.nanoseconds))[..n * 2]
+    return kit.sha256_hex(arena, strings.format(arena, "{}-{}", t.seconds, t.nanoseconds))[..n * 2]
   }
-  return hex_encode(arena, buf)
 }
 
 /// Creates a new, empty file readable only by its owner at `.draw/<stem>.<random><suffix>` and
@@ -58,11 +46,7 @@ pub fn sha256_short_hex(arena: *mem.Arena, data: []const u8) str {
 }
 
 pub fn trim_ascii(s: []const u8) []const u8 {
-  start: usize = 0
-  end := s.len
-  for start < end && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n') { start += 1 }
-  for end > start && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n') { end -= 1 }
-  return s[start..end]
+  return kit.trim_ascii(s)
 }
 
 fn str_less(a: []const u8, b: []const u8) bool {

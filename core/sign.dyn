@@ -3,7 +3,6 @@
 
 use "core/bytes"
 use "core/crypto/ed25519"
-use "core/crypto/sha256"
 use "core/io"
 use "heap/container/array"
 use "heap/encoding/base64"
@@ -14,8 +13,8 @@ use "std/console"
 use "std/crypto/random"
 use "std/fs"
 use "std/net/http"
-use "std/process"
 use "std/time"
+use kit "../deps/kit"
 
 pub struct SigningKeypair {
   private_b64: str,
@@ -54,8 +53,7 @@ pub fn dsse_pae(arena: *mem.Arena, payload_type: str, payload: []const u8) []con
 fn is_hex64(s: []const u8) bool {
   if s.len != 64 { return false }
   for c in s {
-    ok := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
-    if !ok { return false }
+    if kit.hex_nibble(c) > 15 { return false }
   }
   return true
 }
@@ -663,15 +661,14 @@ fn extract_auth_param(hdr: []const u8, key: []const u8) []const u8 {
 
 fn load_docker_basic_auth(arena: *mem.Arena, registry: str) str {
   // 1. Explicit env vars: REGISTRY_USER + REGISTRY_PASSWORD
-  empty_e: []u8
-  u := process.environment(arena, "REGISTRY_USER") catch empty_e
-  p := process.environment(arena, "REGISTRY_PASSWORD") catch empty_e
+  u := kit.env_or(arena, "REGISTRY_USER", "")
+  p := kit.env_or(arena, "REGISTRY_PASSWORD", "")
   if u.len > 0 && p.len > 0 { return base64.encode(arena, strings.format(arena, "{}:{}", u, p)) }
   // 2. Standard Podman/Docker auth files
   paths := array.make_in<str>(arena)
-  xdg_rt := process.environment(arena, "XDG_RUNTIME_DIR") catch empty_e
+  xdg_rt := kit.env_or(arena, "XDG_RUNTIME_DIR", "")
   if xdg_rt.len > 0 { array.push(&paths, strings.format(arena, "{}/containers/auth.json", xdg_rt)) }
-  home := process.environment(arena, "HOME") catch empty_e
+  home := kit.env_or(arena, "HOME", "")
   if home.len > 0 {
     array.push(&paths, strings.format(arena, "{}/.docker/config.json", home))
     array.push(&paths, strings.format(arena, "{}/.config/containers/auth.json", home))
@@ -697,8 +694,7 @@ fn load_docker_basic_auth(arena: *mem.Arena, registry: str) str {
 // Resolves OCI Registry authorization header (`Bearer <token>` via WWW-Authenticate exchange, or `Basic <b64>`)
 // using native pure-Dyn HTTP/HTTPS (zero `curl` dependency).
 pub fn oci_resolve_registry_auth(arena: *mem.Arena, parts: *const OciRefParts, actions: str, tls_verify: bool) str {
-  empty_e: []u8
-  env_tok := process.environment(arena, "REGISTRY_TOKEN") catch empty_e
+  env_tok := kit.env_or(arena, "REGISTRY_TOKEN", "")
   if env_tok.len > 0 { return strings.format(arena, "Bearer {}", env_tok) }
 
   basic_b64 := load_docker_basic_auth(arena, parts.registry)

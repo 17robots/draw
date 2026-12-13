@@ -9,6 +9,7 @@ use "heap/strings"
 use "std/fs"
 use "std/process"
 use "std/time"
+use kit "../deps/kit"
 
 pub struct BuildOptions {
   cli_args: []KvPair,
@@ -385,13 +386,13 @@ fn render_containerfile_body(arena: *mem.Arena, recipe: *const RecipeSpec, ctx_h
       strings.push(
         &b,
         strings.format(
-        arena,
-        "HEALTHCHECK --interval={}s --timeout={}s --retries={} CMD {}\n",
-        iv_s,
-        to_s,
-        s.healthcheck.retries,
-        s.healthcheck.cmd,
-      ),
+          arena,
+          "HEALTHCHECK --interval={}s --timeout={}s --retries={} CMD {}\n",
+          iv_s,
+          to_s,
+          s.healthcheck.retries,
+          s.healthcheck.cmd,
+        ),
       )
     }
     if s.user.len > 0 {
@@ -433,9 +434,8 @@ fn inherit_env(arena: *mem.Arena) [][]const u8 {
   defer mem.arena_release(scratch)
   list := array.make_in<[]const u8>(arena)
   keys: [6]str = ["PATH", "HOME", "USER", "XDG_RUNTIME_DIR", "DOCKER_HOST", "CONTAINER_HOST"]
-  empty_v: []u8
   for k in keys {
-    v := process.environment(scratch, k) catch empty_v
+    v := kit.env_or(scratch, k, "")
     if v.len > 0 {
       array.push(&list, strings.format(arena, "{}={}", k, v))
     }
@@ -804,7 +804,9 @@ pub fn build_oci_recipe(arena: *mem.Arena, recipe: *const RecipeSpec, opts_in: *
     opts.buildx_metadata_file = private_temp_file(arena, strings.format(arena, "{}.buildx-meta", stem), ".json")
   }
   defer {
-    if opts.buildx_metadata_file.len > 0 { _ = fs.remove(opts.buildx_metadata_file) catch {} }
+    if opts.buildx_metadata_file.len > 0 {
+      _ = fs.remove(opts.buildx_metadata_file) catch {}
+    }
   }
 
   if is_multi_arch && !is_docker {
@@ -997,7 +999,9 @@ fn push_oci_tags(arena: *mem.Arena, cli: str, recipe: *const RecipeSpec, stem: s
       process.Options{ environment: inherit_env(arena), group: true },
       process.CaptureOptions{ timeout: 300 * time.Second, output_limit: 512 * 1024, error_limit: 512 * 1024 },
     ) catch {
-      if digest_file.len > 0 { _ = fs.remove(digest_file) catch {} }
+      if digest_file.len > 0 {
+        _ = fs.remove(digest_file) catch {}
+      }
       err_out.* = strings.format(arena, "failed to invoke push for '{}'", t)
       return false
     }

@@ -26,6 +26,7 @@ use "std/fs"
 use "std/net/http"
 use "std/process"
 use "std/time"
+use kit "../deps/kit"
 
 /// The size of one part of a multipart upload to Spaces when `BuildOptions.upload_part_size` is unset.
 /// A disk no larger than this goes up in a single PUT.
@@ -48,11 +49,10 @@ fn do_credentials_problem(arena: *mem.Arena, c: *const DoCredentials) str {
 }
 
 fn build_do_image(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const BuildOptions, script: str, ctx_hash: str, tag_name: str) BuildResult {
-  empty_e: []u8
   creds := DoCredentials{
-    token: process.environment(arena, "DIGITALOCEAN_TOKEN") catch empty_e,
-    spaces_key: process.environment(arena, "SPACES_ACCESS_KEY_ID") catch empty_e,
-    spaces_secret: process.environment(arena, "SPACES_SECRET_ACCESS_KEY") catch empty_e,
+    token: kit.env_or(arena, "DIGITALOCEAN_TOKEN", ""),
+    spaces_key: kit.env_or(arena, "SPACES_ACCESS_KEY_ID", ""),
+    spaces_secret: kit.env_or(arena, "SPACES_SECRET_ACCESS_KEY", ""),
   }
   problem := do_credentials_problem(arena, &creds)
   if problem.len > 0 { return BuildResult{ ok: false, target: "do_image", error: problem } }

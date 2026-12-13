@@ -9,6 +9,7 @@ use "heap/strings"
 use "std/fs"
 use "std/process"
 use "std/time"
+use kit "../deps/kit"
 
 // Raw contents of core/VERSION, embedded at build time. VERSION is the single
 // source of truth: release CI fails when the pushed tag does not match it.
@@ -16,12 +17,9 @@ const VersionFile: []const u8 = #load("VERSION")
 
 /// draw release version (VERSION file, trimmed), stamped into SBOMs, provenance and `draw version`.
 pub fn draw_version() str {
-  a: usize = 0
-  b := VersionFile.len
-  for a < b && (VersionFile[a] == ' ' || VersionFile[a] == '\n' || VersionFile[a] == '\r' || VersionFile[a] == '\t') { a += 1 }
-  for b > a && (VersionFile[b - 1] == ' ' || VersionFile[b - 1] == '\n' || VersionFile[b - 1] == '\r' || VersionFile[b - 1] == '\t') { b -= 1 }
-  if a < b && VersionFile[a] == 'v' { a += 1 }
-  return VersionFile[a..b]
+  s := kit.trim_ascii(VersionFile)
+  if s.len > 0 && s[0] == 'v' { return s[1..] }
+  return s
 }
 
 pub struct BuildResult {
@@ -53,7 +51,7 @@ pub struct BuildResult {
 }
 
 pub fn now_unix_secs() i64 {
-  return time.realtime_now().seconds
+  return kit.now_unix_secs()
 }
 
 fn parent_dir(path: str) str {
@@ -129,25 +127,25 @@ pub fn write_sbom_as(arena: *mem.Arena, recipe: *const RecipeSpec, stem: str, re
   strings.push(
     &b,
     strings.format(
-    arena,
-    "{{\"spdxVersion\":\"SPDX-2.3\",\"dataLicense\":\"CC0-1.0\",\"SPDXID\":\"SPDXRef-DOCUMENT\",\"name\":{},\"documentNamespace\":{},\"creationInfo\":{{\"created\":{},\"creators\":[{}]}},\"packages\":[",
-    json.write_string(arena, recipe.name),
-    json.write_string(arena, doc_ns),
-    json.write_string(arena, created_iso),
-    json.write_string(arena, strings.format(arena, "Tool: draw-{}", draw_version())),
-  ),
+      arena,
+      "{{\"spdxVersion\":\"SPDX-2.3\",\"dataLicense\":\"CC0-1.0\",\"SPDXID\":\"SPDXRef-DOCUMENT\",\"name\":{},\"documentNamespace\":{},\"creationInfo\":{{\"created\":{},\"creators\":[{}]}},\"packages\":[",
+      json.write_string(arena, recipe.name),
+      json.write_string(arena, doc_ns),
+      json.write_string(arena, created_iso),
+      json.write_string(arena, strings.format(arena, "Tool: draw-{}", draw_version())),
+    ),
   )
   // Root built artifact package
   strings.push(
     &b,
     strings.format(
-    arena,
-    "{{\"SPDXID\":\"SPDXRef-Artifact\",\"name\":{},\"versionInfo\":{},\"downloadLocation\":\"NOASSERTION\",\"filesAnalyzed\":false,\"primaryPackagePurpose\":\"CONTAINER\",\"checksums\":[{{\"algorithm\":\"SHA256\",\"checksumValue\":{}}}],\"comment\":{}}}",
-    json.write_string(arena, res.primary_tag),
-    json.write_string(arena, res.recipe_hash),
-    json.write_string(arena, res.context_hash),
-    json.write_string(arena, strings.format(arena, "target={} digest={}", res.target, digest)),
-  ),
+      arena,
+      "{{\"SPDXID\":\"SPDXRef-Artifact\",\"name\":{},\"versionInfo\":{},\"downloadLocation\":\"NOASSERTION\",\"filesAnalyzed\":false,\"primaryPackagePurpose\":\"CONTAINER\",\"checksums\":[{{\"algorithm\":\"SHA256\",\"checksumValue\":{}}}],\"comment\":{}}}",
+      json.write_string(arena, res.primary_tag),
+      json.write_string(arena, res.recipe_hash),
+      json.write_string(arena, res.context_hash),
+      json.write_string(arena, strings.format(arena, "target={} digest={}", res.target, digest)),
+    ),
   )
   // Stage base image packages
   for i in 0..recipe.stages.len {
@@ -155,12 +153,12 @@ pub fn write_sbom_as(arena: *mem.Arena, recipe: *const RecipeSpec, stem: str, re
     strings.push(
       &b,
       strings.format(
-      arena,
-      ",{{\"SPDXID\":\"SPDXRef-Stage-{}\",\"name\":{},\"versionInfo\":{},\"downloadLocation\":\"NOASSERTION\",\"filesAnalyzed\":false,\"primaryPackagePurpose\":\"CONTAINER\"}}",
-      i,
-      json.write_string(arena, s.from),
-      json.write_string(arena, s.name),
-    ),
+        arena,
+        ",{{\"SPDXID\":\"SPDXRef-Stage-{}\",\"name\":{},\"versionInfo\":{},\"downloadLocation\":\"NOASSERTION\",\"filesAnalyzed\":false,\"primaryPackagePurpose\":\"CONTAINER\"}}",
+        i,
+        json.write_string(arena, s.from),
+        json.write_string(arena, s.name),
+      ),
     )
   }
   // VM base image package when target != oci
@@ -168,22 +166,22 @@ pub fn write_sbom_as(arena: *mem.Arena, recipe: *const RecipeSpec, stem: str, re
     strings.push(
       &b,
       strings.format(
-      arena,
-      ",{{\"SPDXID\":\"SPDXRef-VmBase\",\"name\":{},\"versionInfo\":{},\"downloadLocation\":\"NOASSERTION\",\"filesAnalyzed\":false,\"primaryPackagePurpose\":\"OPERATING-SYSTEM\"}}",
-      json.write_string(arena, recipe.vm.base_image),
-      json.write_string(arena, recipe.target),
-    ),
+        arena,
+        ",{{\"SPDXID\":\"SPDXRef-VmBase\",\"name\":{},\"versionInfo\":{},\"downloadLocation\":\"NOASSERTION\",\"filesAnalyzed\":false,\"primaryPackagePurpose\":\"OPERATING-SYSTEM\"}}",
+        json.write_string(arena, recipe.vm.base_image),
+        json.write_string(arena, recipe.target),
+      ),
     )
   }
   if scan.os_id.len > 0 {
     strings.push(
       &b,
       strings.format(
-      arena,
-      ",{{\"SPDXID\":\"SPDXRef-OS\",\"name\":{},\"versionInfo\":{},\"downloadLocation\":\"NOASSERTION\",\"filesAnalyzed\":false,\"primaryPackagePurpose\":\"OPERATING-SYSTEM\"}}",
-      json.write_string(arena, scan.os_id),
-      json.write_string(arena, scan.os_version),
-    ),
+        arena,
+        ",{{\"SPDXID\":\"SPDXRef-OS\",\"name\":{},\"versionInfo\":{},\"downloadLocation\":\"NOASSERTION\",\"filesAnalyzed\":false,\"primaryPackagePurpose\":\"OPERATING-SYSTEM\"}}",
+        json.write_string(arena, scan.os_id),
+        json.write_string(arena, scan.os_version),
+      ),
     )
   }
   for i in 0..scan.packages.len {
@@ -191,13 +189,13 @@ pub fn write_sbom_as(arena: *mem.Arena, recipe: *const RecipeSpec, stem: str, re
     strings.push(
       &b,
       strings.format(
-      arena,
-      ",{{\"SPDXID\":\"SPDXRef-Package-{}\",\"name\":{},\"versionInfo\":{},\"downloadLocation\":\"NOASSERTION\",\"filesAnalyzed\":false,\"primaryPackagePurpose\":\"LIBRARY\",\"externalRefs\":[{{\"referenceCategory\":\"PACKAGE-MANAGER\",\"referenceType\":\"purl\",\"referenceLocator\":{}}}]}}",
-      i,
-      json.write_string(arena, pk.name),
-      json.write_string(arena, pk.version),
-      json.write_string(arena, os_package_purl(arena, scan, pk)),
-    ),
+        arena,
+        ",{{\"SPDXID\":\"SPDXRef-Package-{}\",\"name\":{},\"versionInfo\":{},\"downloadLocation\":\"NOASSERTION\",\"filesAnalyzed\":false,\"primaryPackagePurpose\":\"LIBRARY\",\"externalRefs\":[{{\"referenceCategory\":\"PACKAGE-MANAGER\",\"referenceType\":\"purl\",\"referenceLocator\":{}}}]}}",
+        i,
+        json.write_string(arena, pk.name),
+        json.write_string(arena, pk.version),
+        json.write_string(arena, os_package_purl(arena, scan, pk)),
+      ),
     )
   }
   strings.push(&b, "],\"relationships\":[{\"spdxElementId\":\"SPDXRef-DOCUMENT\",\"relationshipType\":\"DESCRIBES\",\"relatedSpdxElement\":\"SPDXRef-Artifact\"}")
@@ -214,10 +212,10 @@ pub fn write_sbom_as(arena: *mem.Arena, recipe: *const RecipeSpec, stem: str, re
     strings.push(
       &b,
       strings.format(
-      arena,
-      ",{{\"spdxElementId\":\"SPDXRef-Artifact\",\"relationshipType\":\"BUILD_TOOL_OF\",\"relatedSpdxElement\":\"SPDXRef-Stage-{}\"}}",
-      i,
-    ),
+        arena,
+        ",{{\"spdxElementId\":\"SPDXRef-Artifact\",\"relationshipType\":\"BUILD_TOOL_OF\",\"relatedSpdxElement\":\"SPDXRef-Stage-{}\"}}",
+        i,
+      ),
     )
   }
   strings.push(&b, "]}\n")
@@ -421,11 +419,11 @@ pub fn append_os_components(arena: *mem.Arena, b: *strings.Builder, scan: *const
     strings.push(
       b,
       strings.format(
-      arena,
-      "{{\"type\":\"operating-system\",\"name\":{},\"version\":{}}}",
-      json.write_string(arena, scan.os_id),
-      json.write_string(arena, scan.os_version),
-    ),
+        arena,
+        "{{\"type\":\"operating-system\",\"name\":{},\"version\":{}}}",
+        json.write_string(arena, scan.os_id),
+        json.write_string(arena, scan.os_version),
+      ),
     )
     n += 1
   }
@@ -436,13 +434,13 @@ pub fn append_os_components(arena: *mem.Arena, b: *strings.Builder, scan: *const
     strings.push(
       b,
       strings.format(
-      arena,
-      "{{\"type\":\"library\",\"bom-ref\":{},\"name\":{},\"version\":{},\"purl\":{}}}",
-      json.write_string(arena, purl),
-      json.write_string(arena, p.name),
-      json.write_string(arena, p.version),
-      json.write_string(arena, purl),
-    ),
+        arena,
+        "{{\"type\":\"library\",\"bom-ref\":{},\"name\":{},\"version\":{},\"purl\":{}}}",
+        json.write_string(arena, purl),
+        json.write_string(arena, p.name),
+        json.write_string(arena, p.version),
+        json.write_string(arena, purl),
+      ),
     )
     n += 1
   }
@@ -475,28 +473,28 @@ pub fn write_cyclonedx_sbom(
   strings.push(
     &b,
     strings.format(
-    arena,
-    "{{\"bomFormat\":\"CycloneDX\",\"specVersion\":\"1.5\",\"version\":1,\"metadata\":{{\"timestamp\":{},\"tools\":[{{\"vendor\":\"17robots\",\"name\":\"draw\",\"version\":{}}}],\"component\":{{\"type\":\"container\",\"name\":{},\"version\":{},\"properties\":[{{\"name\":\"draw:target\",\"value\":{}}},{{\"name\":\"draw:recipe_hash\",\"value\":{}}},{{\"name\":\"draw:context_hash\",\"value\":{}}}]}}}},\"components\":[",
-    json.write_string(arena, ts),
-    json.write_string(arena, draw_version()),
-    json.write_string(arena, res.primary_tag),
-    json.write_string(arena, res.recipe_hash),
-    json.write_string(arena, res.target),
-    json.write_string(arena, res.recipe_hash),
-    json.write_string(arena, res.context_hash),
-  ),
+      arena,
+      "{{\"bomFormat\":\"CycloneDX\",\"specVersion\":\"1.5\",\"version\":1,\"metadata\":{{\"timestamp\":{},\"tools\":[{{\"vendor\":\"17robots\",\"name\":\"draw\",\"version\":{}}}],\"component\":{{\"type\":\"container\",\"name\":{},\"version\":{},\"properties\":[{{\"name\":\"draw:target\",\"value\":{}}},{{\"name\":\"draw:recipe_hash\",\"value\":{}}},{{\"name\":\"draw:context_hash\",\"value\":{}}}]}}}},\"components\":[",
+      json.write_string(arena, ts),
+      json.write_string(arena, draw_version()),
+      json.write_string(arena, res.primary_tag),
+      json.write_string(arena, res.recipe_hash),
+      json.write_string(arena, res.target),
+      json.write_string(arena, res.recipe_hash),
+      json.write_string(arena, res.context_hash),
+    ),
   )
   for s in recipe.stages {
     if comp_count > 0 { strings.push(&b, ",") }
     strings.push(
       &b,
       strings.format(
-      arena,
-      "{{\"type\":\"container\",\"name\":{},\"version\":{},\"purl\":{}}}",
-      json.write_string(arena, s.from),
-      json.write_string(arena, s.name),
-      json.write_string(arena, strings.format(arena, "pkg:oci/{}", s.from)),
-    ),
+        arena,
+        "{{\"type\":\"container\",\"name\":{},\"version\":{},\"purl\":{}}}",
+        json.write_string(arena, s.from),
+        json.write_string(arena, s.name),
+        json.write_string(arena, strings.format(arena, "pkg:oci/{}", s.from)),
+      ),
     )
     comp_count += 1
   }
@@ -505,11 +503,11 @@ pub fn write_cyclonedx_sbom(
     strings.push(
       &b,
       strings.format(
-      arena,
-      "{{\"type\":\"operating-system\",\"name\":{},\"version\":{}}}",
-      json.write_string(arena, recipe.vm.base_image),
-      json.write_string(arena, recipe.target),
-    ),
+        arena,
+        "{{\"type\":\"operating-system\",\"name\":{},\"version\":{}}}",
+        json.write_string(arena, recipe.vm.base_image),
+        json.write_string(arena, recipe.target),
+      ),
     )
     comp_count += 1
   }
@@ -518,11 +516,11 @@ pub fn write_cyclonedx_sbom(
     strings.push(
       &b,
       strings.format(
-      arena,
-      "{{\"type\":\"container\",\"name\":{},\"purl\":{}}}",
-      json.write_string(arena, recipe.vm.from_oci),
-      json.write_string(arena, strings.format(arena, "pkg:oci/{}", recipe.vm.from_oci)),
-    ),
+        arena,
+        "{{\"type\":\"container\",\"name\":{},\"purl\":{}}}",
+        json.write_string(arena, recipe.vm.from_oci),
+        json.write_string(arena, strings.format(arena, "pkg:oci/{}", recipe.vm.from_oci)),
+      ),
     )
     comp_count += 1
   }

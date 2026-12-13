@@ -7,7 +7,6 @@
 
 use "core/bytes"
 use "core/crypto/hmac"
-use "core/crypto/sha256"
 use "core/io"
 use "core/parse"
 use "heap/container/array"
@@ -19,6 +18,7 @@ use "std/fs"
 use "std/net/http"
 use "std/process"
 use "std/time"
+use kit "../deps/kit"
 
 struct HttpResp {
   status: u16,
@@ -734,9 +734,8 @@ fn aws_image_step(arena: *mem.Arena, w: *AwsImageWait) PollStep {
 // Any failure after RunInstances terminates the builder; any after CreateImage also deregisters the AMI
 // and deletes its snapshots. A cleanup step that fails is reported after the build's own error.
 fn build_aws_ami(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const BuildOptions, script: str, ctx_hash: str, tag_name: str) BuildResult {
-  empty_e: []u8
-  ak := process.environment(arena, "AWS_ACCESS_KEY_ID") catch empty_e
-  sk := process.environment(arena, "AWS_SECRET_ACCESS_KEY") catch empty_e
+  ak := kit.env_or(arena, "AWS_ACCESS_KEY_ID", "")
+  sk := kit.env_or(arena, "AWS_SECRET_ACCESS_KEY", "")
   if ak.len == 0 || sk.len == 0 {
     return BuildResult{ ok: false, target: "aws_ami", error: "target = aws_ami requires AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY" }
   }
@@ -899,8 +898,7 @@ fn gcp_image_step(arena: *mem.Arena, w: *GcpImageWait) PollStep {
 // image is `READY` -> delete the VM. Any failure deletes the builder VM; any after the image was
 // requested also deletes the image.
 fn build_gcp_image(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const BuildOptions, script: str, ctx_hash: str, tag_name: str) BuildResult {
-  empty_e: []u8
-  tok := process.environment(arena, "GCP_ACCESS_TOKEN") catch empty_e
+  tok := kit.env_or(arena, "GCP_ACCESS_TOKEN", "")
   if tok.len == 0 {
     return BuildResult{ ok: false, target: "gcp_image", error: "target = gcp_image requires GCP_ACCESS_TOKEN" }
   }
