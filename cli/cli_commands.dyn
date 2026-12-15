@@ -1,7 +1,6 @@
 // Draw CLI subcommand implementations (`init`, `import`, `validate`, `render`,
 // `build`, `bake`, `sign`, `verify`, `watch`, `inspect`, `history`, `sbom`, `prune`).
 
-use "core/bytes"
 use "core/parse"
 use "heap/container/array"
 use "heap/mem"
@@ -12,7 +11,7 @@ use "std/time"
 use core "../core"
 use kit "../deps/kit"
 
-fn cmd_init(arena: *mem.Arena, args: [][]const u8) i32 {
+fn cmd_init(arena: *mem.Arena, args: []const str) i32 {
   out_path := first_positional(args)
   if out_path.len == 0 { out_path = "image.dcf" }
   if fs.exists(out_path) {
@@ -21,20 +20,15 @@ fn cmd_init(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   schema_path := "$draw/recipe"
   tgt := flag_or(args, "--target", "oci")
-  body: str = ""
-  if bytes.equal(tgt, "aws_ami") {
-    body = "// Golden AWS EC2 worker AMI recipe (Podman + desk agent pre-baked)\nname = desk-worker-ami\ntarget = aws_ami\ntags = [\"desk-worker\"]\noutput_dcf = \"./generated/ami.dcf\"\n\nvm {\n  base_image = \"ami-0c55b159cbfafe1f0\"\n  region = us-east-1\n  instance_type = t3.small\n  disk_size = 20GB\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent, version = \"0.1.0\" }\n  { kind = shell, name = tune, inline = [\"sysctl -w net.ipv4.ip_forward=1\"] }\n]\n"
-  } else if bytes.equal(tgt, "gcp_image") {
-    body = "// Golden GCP Compute worker image recipe (Podman + desk agent pre-baked)\nname = desk-worker-gcp\ntarget = gcp_image\ntags = [\"desk-worker\"]\noutput_dcf = \"./generated/gcp_image.dcf\"\n\nvm {\n  base_image = \"projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64\"\n  project = \"my-gcp-project\"\n  region = us-central1\n  zone = us-central1-a\n  instance_type = e2-small\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent, version = \"0.1.0\" }\n]\n"
-  } else if bytes.equal(tgt, "do_image") {
-    body = "// Golden DigitalOcean custom image recipe: a local QEMU boot runs the provisioners, then draw flattens the\n// disk, uploads it to Spaces and imports it (needs `qemu-img`, `qemu-system-x86_64`, `genisoimage` or `mkisofs`,\n// and DIGITALOCEAN_TOKEN, SPACES_ACCESS_KEY_ID, SPACES_SECRET_ACCESS_KEY in the environment)\nname = desk-worker-do\ntarget = do_image\ntags = [\"desk-worker\"]\noutput_dcf = \"./generated/do_image.dcf\"\n\nvm {\n  base_image = \"./noble-server-cloudimg-amd64.img\"\n  boot = true\n  region = nyc3\n  spaces_bucket = \"my-images\"\n  distribution = \"Ubuntu\"\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent, version = \"0.1.0\" }\n]\n"
-  } else if bytes.equal(tgt, "qemu") {
-    body = "// Local QEMU qcow2 golden VM recipe (needs `qemu-img` on PATH and an existing base_image)\nname = local-vm\ntarget = qemu\ntags = [\"local-vm\"]\noutput_dcf = \"./generated/vm.dcf\"\n\nvm {\n  base_image = \"./base-ubuntu.qcow2\"\n  disk_size = 10GB\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent }\n]\n"
-  } else {
-    body = "// OCI container image recipe (add `stages { builder { ... } runtime { ... } }` for multi-stage builds)\nname = my-app\ntags = [\"localhost/my-app:v1\"]\nfrom = \"docker.io/library/alpine:3.20\"\nworkdir = /app\nenv { APP_ENV = prod }\nrun = [\"echo 'hello from draw' > /app/banner.txt\"]\nexpose = 8080\ncmd = \"cat /app/banner.txt\"\noutput_dcf = \"./generated/image.dcf\"\n"
+  body := case tgt {
+    "aws_ami" => "// Golden AWS EC2 worker AMI recipe (Podman + desk agent pre-baked)\nname = desk-worker-ami\ntarget = aws_ami\ntags = [\"desk-worker\"]\noutput_dcf = \"./generated/ami.dcf\"\n\nvm {\n  base_image = \"ami-0c55b159cbfafe1f0\"\n  region = us-east-1\n  instance_type = t3.small\n  disk_size = 20GB\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent, version = \"0.1.0\" }\n  { kind = shell, name = tune, inline = [\"sysctl -w net.ipv4.ip_forward=1\"] }\n]\n"
+    "gcp_image" => "// Golden GCP Compute worker image recipe (Podman + desk agent pre-baked)\nname = desk-worker-gcp\ntarget = gcp_image\ntags = [\"desk-worker\"]\noutput_dcf = \"./generated/gcp_image.dcf\"\n\nvm {\n  base_image = \"projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64\"\n  project = \"my-gcp-project\"\n  region = us-central1\n  zone = us-central1-a\n  instance_type = e2-small\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent, version = \"0.1.0\" }\n]\n"
+    "do_image" => "// Golden DigitalOcean custom image recipe: a local QEMU boot runs the provisioners, then draw flattens the\n// disk, uploads it to Spaces and imports it (needs `qemu-img`, `qemu-system-x86_64`, `genisoimage` or `mkisofs`,\n// and DIGITALOCEAN_TOKEN, SPACES_ACCESS_KEY_ID, SPACES_SECRET_ACCESS_KEY in the environment)\nname = desk-worker-do\ntarget = do_image\ntags = [\"desk-worker\"]\noutput_dcf = \"./generated/do_image.dcf\"\n\nvm {\n  base_image = \"./noble-server-cloudimg-amd64.img\"\n  boot = true\n  region = nyc3\n  spaces_bucket = \"my-images\"\n  distribution = \"Ubuntu\"\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent, version = \"0.1.0\" }\n]\n"
+    "qemu" => "// Local QEMU qcow2 golden VM recipe (needs `qemu-img` on PATH and an existing base_image)\nname = local-vm\ntarget = qemu\ntags = [\"local-vm\"]\noutput_dcf = \"./generated/vm.dcf\"\n\nvm {\n  base_image = \"./base-ubuntu.qcow2\"\n  disk_size = 10GB\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent }\n]\n"
+    _ => "// OCI container image recipe (add `stages { builder { ... } runtime { ... } }` for multi-stage builds)\nname = my-app\ntags = [\"localhost/my-app:v1\"]\nfrom = \"docker.io/library/alpine:3.20\"\nworkdir = /app\nenv { APP_ENV = prod }\nrun = [\"echo 'hello from draw' > /app/banner.txt\"]\nexpose = 8080\ncmd = \"cat /app/banner.txt\"\noutput_dcf = \"./generated/image.dcf\"\n"
   }
   content := strings.format(arena, "//@schema {}\n{}", schema_path, body)
-  fs.write_all(out_path, content) catch {
+  fs.write_text(out_path, content) catch {
     console.eprintln("error: failed to write '{}'", out_path)
     return 1
   }
@@ -42,7 +36,7 @@ fn cmd_init(arena: *mem.Arena, args: [][]const u8) i32 {
   return 0
 }
 
-fn cmd_import(arena: *mem.Arena, args: [][]const u8) i32 {
+fn cmd_import(arena: *mem.Arena, args: []const str) i32 {
   in_path := first_positional(args)
   if in_path.len == 0 {
     console.eprintln("usage: draw import <Dockerfile> [-o image.dcf] [--name NAME]")
@@ -50,14 +44,14 @@ fn cmd_import(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   out_path := kit.find_flag(args, "-o")
   rname := flag_or(args, "--name", "imported-app")
-  raw := fs.read_all(arena, in_path, 4 * mem.MiB) catch {
+  raw := fs.read_text(arena, in_path) catch {
     console.eprintln("error: cannot read '{}'", in_path)
     return 1
   }
   schema_path := "$draw/recipe"
   dcf_text := core.convert_dockerfile_to_dcf(arena, raw, rname, schema_path)
   if out_path.len > 0 {
-    fs.write_all(out_path, dcf_text) catch {
+    fs.write_text(out_path, dcf_text) catch {
       console.eprintln("error: failed to write '{}'", out_path)
       return 1
     }
@@ -68,7 +62,7 @@ fn cmd_import(arena: *mem.Arena, args: [][]const u8) i32 {
   return 0
 }
 
-fn cmd_validate(arena: *mem.Arena, args: [][]const u8) i32 {
+fn cmd_validate(arena: *mem.Arena, args: []const str) i32 {
   path := first_positional(args)
   if path.len == 0 {
     console.eprintln("usage: draw validate <image.dcf>")
@@ -84,7 +78,7 @@ fn cmd_validate(arena: *mem.Arena, args: [][]const u8) i32 {
   return 0
 }
 
-fn cmd_render(arena: *mem.Arena, args: [][]const u8) i32 {
+fn cmd_render(arena: *mem.Arena, args: []const str) i32 {
   path := first_positional(args)
   if path.len == 0 {
     console.eprintln("usage: draw render <image.dcf>")
@@ -95,7 +89,7 @@ fn cmd_render(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("error: {}", loaded.error)
     return 1
   }
-  if bytes.equal(loaded.recipe.target, "oci") {
+  if loaded.recipe.target == "oci" {
     opts := build_opts_from_args(arena, args)
     ctx_h := core.hash_context_dir_with_ignores(arena, loaded.recipe.context, effective_emit_path(&loaded.recipe, &opts), loaded.recipe.ignore)
     console.print("{}", core.render_containerfile(arena, &loaded.recipe, ctx_h, &opts))
@@ -105,7 +99,7 @@ fn cmd_render(arena: *mem.Arena, args: [][]const u8) i32 {
   return 0
 }
 
-fn cmd_build(arena: *mem.Arena, args: [][]const u8) i32 {
+fn cmd_build(arena: *mem.Arena, args: []const str) i32 {
   path := first_positional(args)
   if path.len == 0 {
     console.eprintln("usage: draw build <image.dcf> [--arg k=v] [--push] [--no-cache] [--emit-dcf PATH] [--dry-run]")
@@ -118,7 +112,7 @@ fn cmd_build(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   opts := build_opts_from_args(arena, args)
   res := core.BuildResult{}
-  if bytes.equal(loaded.recipe.target, "oci") {
+  if loaded.recipe.target == "oci" {
     res = core.build_oci_recipe(arena, &loaded.recipe, &opts)
   } else {
     res = core.build_vm_recipe(arena, &loaded.recipe, &opts)
@@ -130,9 +124,13 @@ fn cmd_build(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("build failed: {}", res.error)
     return 1
   }
-  status_s: str = "built"
-  if res.cached { status_s = "cached (up-to-date)" }
-  if opts.dry_run { status_s = "dry-run" }
+  status_s := if opts.dry_run {
+    "dry-run"
+  } else if res.cached {
+    "cached (up-to-date)"
+  } else {
+    "built"
+  }
   console.println("{}: {} [{}] -> {} (recipe={}, ctx={}, pushed={})", status_s, res.primary_tag, res.target, res.artifact_id, res.recipe_hash, res.context_hash, res.pushed)
   if res.emitted_dcf_path.len > 0 {
     console.println("emitted artifact DCF -> {}", res.emitted_dcf_path)
@@ -147,7 +145,7 @@ fn cmd_build(arena: *mem.Arena, args: [][]const u8) i32 {
   return 0
 }
 
-fn cmd_bake(arena: *mem.Arena, args: [][]const u8) i32 {
+fn cmd_bake(arena: *mem.Arena, args: []const str) i32 {
   path := first_positional(args)
   if path.len == 0 { path = "bake.dcf" }
   loaded := core.load_bake_file(arena, path)
@@ -177,7 +175,7 @@ fn cmd_bake(arena: *mem.Arena, args: [][]const u8) i32 {
   return 0
 }
 
-fn cmd_sign(arena: *mem.Arena, args: [][]const u8) i32 {
+fn cmd_sign(arena: *mem.Arena, args: []const str) i32 {
   path := first_positional(args)
   if path.len == 0 {
     console.eprintln("usage: draw sign <image.dcf> [--key PATH] [--push] [--no-tls-verify]")
@@ -189,13 +187,12 @@ fn cmd_sign(arena: *mem.Arena, args: [][]const u8) i32 {
     return 1
   }
   r := &loaded.recipe
-  if !bytes.equal(r.target, "oci") {
+  if r.target != "oci" {
     console.eprintln("error: draw sign signs OCI images; sign '{}' ({}) with `draw build --sign`", r.name, r.target)
     return 1
   }
   ctx_h := core.hash_context_dir_with_ignores(arena, r.context, r.output_dcf, r.ignore)
-  tag: str = strings.format(arena, "localhost/{}:latest", r.name)
-  if r.tags.len > 0 { tag = r.tags[0] }
+  tag := if r.tags.len > 0 { r.tags[0] } else { strings.format(arena, "localhost/{}:latest", r.name) }
   push := kit.has_flag(args, "--push")
   tls_v := r.tls_verify && !kit.has_flag(args, "--no-tls-verify")
 
@@ -290,7 +287,7 @@ fn cmd_sign(arena: *mem.Arena, args: [][]const u8) i32 {
   return 0
 }
 
-fn cmd_verify(arena: *mem.Arena, args: [][]const u8) i32 {
+fn cmd_verify(arena: *mem.Arena, args: []const str) i32 {
   sig_path := first_positional(args)
   if sig_path.len == 0 {
     console.eprintln("usage: draw verify <sig.json|slsa.intoto.json|registry/repo:tag> --pub KEY_PATH_OR_B64 [--provenance] [--skip-sbom] [--no-tls-verify]")
@@ -307,26 +304,29 @@ fn cmd_verify(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   want_prov := kit.has_flag(args, "--provenance")
   require_sbom := !kit.has_flag(args, "--skip-sbom")
-  vr := core.VerifyResult{}
-  if !fs.exists(sig_path) && (bytes.contains(sig_path, "/") || bytes.contains(sig_path, ":")) {
+  vr := if !fs.exists(sig_path) && (strings.contains(sig_path, "/") || strings.contains(sig_path, ":")) {
     tls_v := !kit.has_flag(args, "--no-tls-verify")
-    if want_prov {
-      vr = core.verify_oci_provenance(arena, sig_path, pub_arg, tls_v, require_sbom)
+    break if want_prov {
+      core.verify_oci_provenance(arena, sig_path, pub_arg, tls_v, require_sbom)
     } else {
-      vr = core.verify_oci_attestation(arena, sig_path, pub_arg, tls_v, require_sbom)
+      core.verify_oci_attestation(arena, sig_path, pub_arg, tls_v, require_sbom)
     }
   } else if want_prov {
-    vr = core.verify_slsa_provenance_file(arena, sig_path, pub_arg, require_sbom)
+    core.verify_slsa_provenance_file(arena, sig_path, pub_arg, require_sbom)
   } else {
-    vr = core.verify_signature_file(arena, sig_path, pub_arg, require_sbom)
+    core.verify_signature_file(arena, sig_path, pub_arg, require_sbom)
   }
   if !vr.ok {
     console.eprintln("VERIFY FAILED: {}", vr.error)
     return 1
   }
-  sbom_s: str = "not checked"
-  if vr.sbom_verified { sbom_s = "SPDX SHA-256 verified" }
-  if vr.sbom_skipped { sbom_s = "skipped (--skip-sbom)" }
+  sbom_s := if vr.sbom_skipped {
+    "skipped (--skip-sbom)"
+  } else if vr.sbom_verified {
+    "SPDX SHA-256 verified"
+  } else {
+    "not checked"
+  }
   if vr.slsa_verified {
     console.println("VERIFIED (DSSE SLSA v1.0): {} [{}] digest={} (ed25519 ok, sbom={})", vr.artifact, vr.primary_tag, vr.digest, sbom_s)
   } else {
@@ -348,7 +348,7 @@ fn clone_str_slice(arena: *mem.Arena, items: []const str) []str {
   return out
 }
 
-fn cmd_watch(arena: *mem.Arena, args: [][]const u8) i32 {
+fn cmd_watch(arena: *mem.Arena, args: []const str) i32 {
   path := first_positional(args)
   if path.len == 0 {
     console.eprintln("usage: draw watch <image.dcf> [--interval MS] [--push] [--emit-dcf PATH] [--once]")
@@ -391,7 +391,7 @@ fn cmd_watch(arena: *mem.Arena, args: [][]const u8) i32 {
     // re-parsing and full SHA-256 content hashing completely.
     if has_valid_recipe && has_recipe_meta && cur_meta_ok && meta_equal(&cur_meta, &last_recipe_meta) {
       cur_sig := core.context_stat_signature(tick_arena, cached_context, cached_emit_path, cached_ignore)
-      if bytes.equal(cur_sig, last_stat_sig) {
+      if cur_sig == last_stat_sig {
         if once { return 0 }
         time.sleep(interval_ms * time.Millisecond)
         continue
@@ -402,7 +402,7 @@ fn cmd_watch(arena: *mem.Arena, args: [][]const u8) i32 {
     if !loaded.ok {
       has_valid_recipe = false
       has_recipe_meta = false
-      if !bytes.equal(loaded.error, last_err) {
+      if loaded.error != last_err {
         console.eprintln("draw watch: waiting for valid recipe '{}': {}", path, loaded.error)
         prev_r := strings.clone(tick_arena, last_recipe_hash)
         prev_c := strings.clone(tick_arena, last_ctx_hash)
@@ -424,7 +424,7 @@ fn cmd_watch(arena: *mem.Arena, args: [][]const u8) i32 {
     emit_path := effective_emit_path(r, &opts)
     stat_sig := core.context_stat_signature(tick_arena, r.context, emit_path, r.ignore)
     ctx_h := core.hash_context_dir_with_ignores(tick_arena, r.context, emit_path, r.ignore)
-    changed := !bytes.equal(r.recipe_hash, last_recipe_hash) || !bytes.equal(ctx_h, last_ctx_hash)
+    changed := r.recipe_hash != last_recipe_hash || ctx_h != last_ctx_hash
     if changed {
       if last_recipe_hash.len > 0 {
         console.println("draw watch: change detected (recipe={}, ctx={}) — rebuilding '{}'...", r.recipe_hash, ctx_h, r.name)
@@ -432,7 +432,7 @@ fn cmd_watch(arena: *mem.Arena, args: [][]const u8) i32 {
       tick_opts := opts
       tick_opts.precomputed_ctx_hash = ctx_h
       res := core.BuildResult{}
-      if bytes.equal(r.target, "oci") {
+      if r.target == "oci" {
         res = core.build_oci_recipe(tick_arena, r, &tick_opts)
       } else {
         res = core.build_vm_recipe(tick_arena, r, &tick_opts)
@@ -444,9 +444,13 @@ fn cmd_watch(arena: *mem.Arena, args: [][]const u8) i32 {
         console.eprintln("draw watch: build failed: {}", res.error)
         if once { return 1 }
       } else {
-        st: str = "built"
-        if res.cached { st = "up-to-date" }
-        if opts.dry_run { st = "dry-run" }
+        st := if opts.dry_run {
+          "dry-run"
+        } else if res.cached {
+          "up-to-date"
+        } else {
+          "built"
+        }
         console.println("draw watch: {} {} -> {} (recipe={}, ctx={})", st, res.primary_tag, res.artifact_id, res.recipe_hash, res.context_hash)
         if res.emitted_dcf_path.len > 0 {
           console.println("draw watch: emitted -> {}", res.emitted_dcf_path)
@@ -473,7 +477,7 @@ fn cmd_watch(arena: *mem.Arena, args: [][]const u8) i32 {
   return 0
 }
 
-fn cmd_inspect(arena: *mem.Arena, args: [][]const u8) i32 {
+fn cmd_inspect(arena: *mem.Arena, args: []const str) i32 {
   path := first_positional(args)
   if path.len == 0 {
     console.eprintln("usage: draw inspect <image.dcf>")
@@ -498,7 +502,7 @@ fn cmd_inspect(arena: *mem.Arena, args: [][]const u8) i32 {
   if r.output_dcf.len > 0 {
     console.println("Output DCF:   {}", r.output_dcf)
   }
-  if bytes.equal(r.target, "oci") {
+  if r.target == "oci" {
     cli := core.detect_oci_builder(arena)
     if cli.len > 0 {
       cid := core.check_oci_cache(arena, cli, primary_tag, r.recipe_hash, ctx_h, core.containerfile_render_hash(arena, r, ctx_h, &opts))
@@ -512,8 +516,8 @@ fn cmd_inspect(arena: *mem.Arena, args: [][]const u8) i32 {
   return 0
 }
 
-fn cmd_history(arena: *mem.Arena, _args: [][]const u8) i32 {
-  raw := fs.read_all(arena, ".draw/history.log", 2 * mem.MiB) catch {
+fn cmd_history(arena: *mem.Arena, _args: []const str) i32 {
+  raw := fs.read_text(arena, ".draw/history.log") catch {
     console.println("No builds recorded.")
     return 0
   }
@@ -525,7 +529,7 @@ fn cmd_history(arena: *mem.Arena, _args: [][]const u8) i32 {
   return 0
 }
 
-fn cmd_sbom(arena: *mem.Arena, args: [][]const u8) i32 {
+fn cmd_sbom(arena: *mem.Arena, args: []const str) i32 {
   path := first_positional(args)
   if path.len == 0 {
     console.eprintln("usage: draw sbom <image.dcf> [--out FILE] [--push] [--no-inspect] [--no-tls-verify] [--deny-pkg PAT]... [--max-components N] [--require-packages]")
@@ -538,8 +542,7 @@ fn cmd_sbom(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   r := &loaded.recipe
   ctx_h := core.hash_context_dir_with_ignores(arena, r.context, r.output_dcf, r.ignore)
-  tag: str = strings.format(arena, "localhost/{}:latest", r.name)
-  if r.tags.len > 0 { tag = r.tags[0] }
+  tag := if r.tags.len > 0 { r.tags[0] } else { strings.format(arena, "localhost/{}:latest", r.name) }
   res := core.BuildResult{
     ok: true,
     target: r.target,
@@ -593,14 +596,17 @@ fn cmd_sbom(arena: *mem.Arena, args: [][]const u8) i32 {
   return 0
 }
 
-fn cmd_prune(arena: *mem.Arena, args: [][]const u8) i32 {
+fn cmd_prune(arena: *mem.Arena, args: []const str) i32 {
   keep_s := flag_or(args, "--keep", "20")
   keep := parse.value<usize>(keep_s) catch 20
   prune_imgs := kit.has_flag(args, "--images")
   pr := core.prune_draw_dir(arena, ".draw", keep, prune_imgs)
-  img_s: str = "skipped"
-  if prune_imgs {
-    if pr.images_pruned { img_s = "pruned" } else { img_s = "none" }
+  img_s := if !prune_imgs {
+    "skipped"
+  } else if pr.images_pruned {
+    "pruned"
+  } else {
+    "none"
   }
   console.println("pruned .draw: removed {} scratch file(s), trimmed {} history line(s), images={}", pr.files_removed, pr.history_trimmed, img_s)
   return 0

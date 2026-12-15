@@ -1,16 +1,16 @@
 // Pure-Dyn static documentation site generator for Draw.
 // Usage: draw-site ROOT OUTPUT
 
-use "core/bytes"
+use "heap/strings"
 use kitsite "../deps/kit/site"
 
-const Tagline: []const u8 = "A DCF-native container & golden VM image baker — replacing Dockerfiles and Packer with typed recipes, content-addressed caching, and SBOM provenance."
+const Tagline: str = "A DCF-native container & golden VM image baker — replacing Dockerfiles and Packer with typed recipes, content-addressed caching, and SBOM provenance."
 
-const Logo: []const u8 = "<svg class=\"logo\" viewBox=\"0 0 32 32\" aria-hidden=\"true\"><rect width=\"32\" height=\"32\" rx=\"6\"/><path d=\"M16 7l8.5 4.8v8.4L16 25l-8.5-4.8v-8.4zM16 7v9.2m0 0l8.5-4.4M16 16.2L7.5 11.8\"/></svg>"
+const Logo: str = "<svg class=\"logo\" viewBox=\"0 0 32 32\" aria-hidden=\"true\"><rect width=\"32\" height=\"32\" rx=\"6\"/><path d=\"M16 7l8.5 4.8v8.4L16 25l-8.5-4.8v-8.4zM16 7v9.2m0 0l8.5-4.4M16 16.2L7.5 11.8\"/></svg>"
 
-const HeroOciSample: []const u8 = "//@schema $draw/recipe\nname = pulse-api\ntarget = oci\ntags = [\"ghcr.io/acme/pulse-api:prod\"]\ncontext = \"../apps/api\"\noutput_dcf = \"../generated/prod/api.dcf\"\nignore = [\"node_modules\", \".git\"]\n\nstages = [\n  {\n    name = runtime\n    from = \"docker.io/oven/bun:1.2-alpine\"\n    workdir = /app\n    cache_mounts = [\"/root/.bun/install/cache\"]\n    steps = [\n      { copy { src = \"package.json\", dst = \"/app/\" } }\n      { run = \"bun install --production\" }\n      { copy { src = \"src\", dst = \"/app/src\" } }\n    ]\n    expose = [8080]\n    cmd = [\"bun\", \"run\", \"src/index.ts\"]\n  }\n]\n"
+const HeroOciSample: str = "//@schema $draw/recipe\nname = pulse-api\ntarget = oci\ntags = [\"ghcr.io/acme/pulse-api:prod\"]\ncontext = \"../apps/api\"\noutput_dcf = \"../generated/prod/api.dcf\"\nignore = [\"node_modules\", \".git\"]\n\nstages = [\n  {\n    name = runtime\n    from = \"docker.io/oven/bun:1.2-alpine\"\n    workdir = /app\n    cache_mounts = [\"/root/.bun/install/cache\"]\n    steps = [\n      { copy { src = \"package.json\", dst = \"/app/\" } }\n      { run = \"bun install --production\" }\n      { copy { src = \"src\", dst = \"/app/src\" } }\n    ]\n    expose = [8080]\n    cmd = [\"bun\", \"run\", \"src/index.ts\"]\n  }\n]\n"
 
-const HeroVmSample: []const u8 = "//@schema $draw/recipe\n// Golden AWS worker AMI with Podman + desk agent pre-baked\nname = desk-worker-prod\ntarget = aws_ami\ntags = [\"desk-worker-prod\"]\noutput_dcf = \"../generated/prod/worker_ami.dcf\"\n\nvm {\n  base_image = \"ami-0c55b159cbfafe1f0\"\n  region = us-east-1\n  instance_type = t3.small\n  disk_size = 20GB\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent, version = \"0.5.0\" }\n  { kind = shell, name = harden, inline = [\"sysctl -w net.ipv4.ip_forward=1\"] }\n]\n"
+const HeroVmSample: str = "//@schema $draw/recipe\n// Golden AWS worker AMI with Podman + desk agent pre-baked\nname = desk-worker-prod\ntarget = aws_ami\ntags = [\"desk-worker-prod\"]\noutput_dcf = \"../generated/prod/worker_ami.dcf\"\n\nvm {\n  base_image = \"ami-0c55b159cbfafe1f0\"\n  region = us-east-1\n  instance_type = t3.small\n  disk_size = 20GB\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent, version = \"0.5.0\" }\n  { kind = shell, name = harden, inline = [\"sysctl -w net.ipv4.ip_forward=1\"] }\n]\n"
 
 fn render_home(o: *kitsite.Out, site: *const kitsite.Site) {
   kitsite.head(o, "", "Draw — DCF-Native Image Baker", Tagline)
@@ -29,10 +29,10 @@ fn render_home(o: *kitsite.Out, site: *const kitsite.Site) {
 
   kitsite.raw(o, "<div class=\"hero-code\">\n<div class=\"hero-window\">\n<div class=\"hero-chrome\"><span class=\"dots\" aria-hidden=\"true\"><i></i><i></i><i></i></span><div class=\"hero-tabs\" role=\"tablist\" aria-label=\"Draw recipe examples\"><button type=\"button\" role=\"tab\" aria-selected=\"true\" class=\"hero-tab active\" data-tab=\"oci\">api.dcf (OCI)</button><button type=\"button\" role=\"tab\" aria-selected=\"false\" class=\"hero-tab\" data-tab=\"vm\">worker_ami.dcf (VM)</button></div><span class=\"chrome-tag\">$draw/recipe</span></div>\n")
   kitsite.raw(o, "<div class=\"hero-pane\" data-pane=\"oci\"><div class=\"code\" data-lang=\"dcf\"><pre><code>")
-  kitsite.highlight_dcf(o, bytes.trim_right(HeroOciSample))
+  kitsite.highlight_dcf(o, strings.trim_right(HeroOciSample))
   kitsite.raw(o, "</code></pre></div></div>\n")
   kitsite.raw(o, "<div class=\"hero-pane\" data-pane=\"vm\" hidden><div class=\"code\" data-lang=\"dcf\"><pre><code>")
-  kitsite.highlight_dcf(o, bytes.trim_right(HeroVmSample))
+  kitsite.highlight_dcf(o, strings.trim_right(HeroVmSample))
   kitsite.raw(o, "</code></pre></div></div>\n")
   kitsite.raw(o, "<div class=\"hero-term\"><span class=\"t-prompt\">$</span> <span class=\"t-cmd\">draw build api.dcf</span><span class=\"t-out\">built ghcr.io/acme/pulse-api:prod &#8594; generated/prod/api.dcf</span></div>\n</div>\n</div>\n</div>\n")
 
@@ -78,21 +78,6 @@ fn render_home(o: *kitsite.Out, site: *const kitsite.Site) {
 }
 
 fn main() i32 {
-  top_tabs: [4]kitsite.NavLink = [
-    kitsite.NavLink{ href: "docs/getting-started.html#install", label: "Install", section: "" },
-    kitsite.NavLink{ href: "docs/getting-started.html", label: "Guide", section: "guide" },
-    kitsite.NavLink{ href: "docs/vm-images.html", label: "Golden VMs", section: "" },
-    kitsite.NavLink{ href: "docs/cli.html", label: "Reference", section: "reference" },
-  ]
-  side_links: [4]kitsite.NavLink = [
-    kitsite.NavLink{ href: "https://17robots.github.io/", label: "17robots Hub", section: "" },
-    kitsite.NavLink{ href: "https://17robots.github.io/dcf/", label: "DCF Config", section: "" },
-    kitsite.NavLink{ href: "https://17robots.github.io/dam/", label: "Dam IaC", section: "" },
-    kitsite.NavLink{ href: "https://17robots.github.io/desk/", label: "Desk Orchestrator", section: "" },
-  ]
-  path_overrides: [1]kitsite.PathRule = [
-    kitsite.PathRule{ source: "docs/CONFIG.md", output: "docs/config.html" },
-  ]
   cfg := kitsite.Config{
     tool: "draw",
     brand: "Draw",
@@ -101,9 +86,21 @@ fn main() i32 {
     logo_svg: Logo,
     search_placeholder: "Search Draw docs...",
     default_version: "0.3.1",
-    top_tabs: top_tabs[..],
-    side_links: side_links[..],
-    path_overrides: path_overrides[..],
+    top_tabs: [
+      .{ href: "docs/getting-started.html#install", label: "Install", section: "" },
+      .{ href: "docs/getting-started.html", label: "Guide", section: "guide" },
+      .{ href: "docs/vm-images.html", label: "Golden VMs", section: "" },
+      .{ href: "docs/cli.html", label: "Reference", section: "reference" },
+    ],
+    side_links: [
+      .{ href: "https://17robots.github.io/", label: "17robots Hub", section: "" },
+      .{ href: "https://17robots.github.io/dcf/", label: "DCF Config", section: "" },
+      .{ href: "https://17robots.github.io/dam/", label: "Dam IaC", section: "" },
+      .{ href: "https://17robots.github.io/desk/", label: "Desk Orchestrator", section: "" },
+    ],
+    path_overrides: [
+      .{ source: "docs/CONFIG.md", output: "docs/config.html" },
+    ],
   }
   return kitsite.run(&cfg, render_home)
 }

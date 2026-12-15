@@ -3,7 +3,6 @@
 // registry/DO/cloud sequences, zero-copy/slice.copy request bodies, and redirect
 // protection (max 5 hops, drops `Authorization` across origins, refuses `https` -> `http`).
 
-use "core/bytes"
 use "core/io"
 use "core/slice"
 use "heap/mem"
@@ -20,7 +19,7 @@ pub struct NativeHttpResp {
 }
 
 fn to_native_resp(resp: *const http.ClientResponse) NativeHttpResp {
-  return NativeHttpResp{
+  return .{
     status: resp.status,
     raw: resp.raw,
     body: resp.body,
@@ -31,7 +30,7 @@ fn to_native_resp(resp: *const http.ClientResponse) NativeHttpResp {
 fn without_auth_header(arena: *mem.Arena, headers: []const http.Header) []const http.Header {
   n: usize = 0
   for h in headers {
-    if !bytes.equal_ascii_fold(h.name, "Authorization") { n += 1 }
+    if !strings.equal_ascii_fold(h.name, "Authorization") { n += 1 }
   }
   if n == 0 {
     empty: []const http.Header
@@ -40,7 +39,7 @@ fn without_auth_header(arena: *mem.Arena, headers: []const http.Header) []const 
   out := mem.push_array<http.Header>(arena, n)
   k: usize = 0
   for h in headers {
-    if !bytes.equal_ascii_fold(h.name, "Authorization") {
+    if !strings.equal_ascii_fold(h.name, "Authorization") {
       out[k] = h
       k += 1
     }
@@ -52,8 +51,7 @@ fn without_auth_header(arena: *mem.Arena, headers: []const http.Header) []const 
 /// OS system root CAs are loaded once into `owner_arena` (which must outlive the pool) so repeated
 /// HTTPS handshakes never re-read the OS CA bundle.
 pub fn native_http_pool_init(owner_arena: *mem.Arena, tls_verify: bool, timeout_secs: i64, preload_roots: bool) http.ClientPool {
-  t_ns := timeout_secs * time.Second
-  if t_ns <= 0 { t_ns = 30 * time.Second }
+  t_ns := if timeout_secs > 0 { timeout_secs * time.Second } else { 30 * time.Second }
   pool := http.ClientPool{
     tls_insecure_skip_verify: !tls_verify,
     timeout_ns: t_ns,
@@ -97,15 +95,14 @@ pub fn native_http_do_pooled(
   if headers.len > 0 {
     hdr_buf = mem.push_array<http.Header>(req_arena, headers.len)
     for i in 0..headers.len {
-      hdr_buf[i] = http.Header{
+      hdr_buf[i] = .{
         name: strings.clone(req_arena, headers[i].name),
         value: strings.clone(req_arena, headers[i].value),
       }
     }
   }
 
-  t_ns := timeout_secs * time.Second
-  if t_ns <= 0 { t_ns = 30 * time.Second }
+  t_ns := if timeout_secs > 0 { timeout_secs * time.Second } else { 30 * time.Second }
   pool.tls_insecure_skip_verify = !tls_verify
   pool.timeout_ns = t_ns
 
@@ -122,9 +119,9 @@ pub fn native_http_do_pooled(
     next := strings.clone(req_arena, resolve_location(req_arena, cur_url, loc))
     if is_tls_downgrade(cur_url, next) { return to_native_resp(&resp) }
     if !same_origin(cur_url, next) { cur_hdrs = without_auth_header(req_arena, cur_hdrs) }
-    if resp.status == 303 || ((resp.status == 301 || resp.status == 302) && bytes.equal(cur_method, "POST")) {
+    if resp.status == 303 || ((resp.status == 301 || resp.status == 302) && cur_method == "POST") {
       cur_method = "GET"
-      cur_body = ""
+      cur_body = []
     }
     cur_url = next
     hop += 1

@@ -1,7 +1,6 @@
 // Regression tests for the signing trust root, image digests, registry attachments, the build cache
 // key, the context hash / ignore rules and the SBOM gates.
 
-use "core/bytes"
 use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
@@ -10,14 +9,12 @@ use "std/testing"
 
 const OtherDigest: str = "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
 
-fn contains(hay: []const u8, needle: []const u8) bool {
-  _ = bytes.find(hay, needle) catch { return false }
-  return true
+fn contains(hay: str, needle: str) bool {
+  return strings.contains(hay, needle)
 }
 
 fn read_text(arena: *mem.Arena, path: str) str {
-  empty: []u8
-  return fs.read_all(arena, path, 1024 * 1024) catch empty
+  return fs.read_text(arena, path) catch ""
 }
 
 // Verify needs an explicit trusted key, signing needs a real image digest,
@@ -36,9 +33,9 @@ fn test_verify_trust_root_digest_and_signed_sbom() {
   empty_kp := SigningKeypair{}
   kp := ensure_signing_key(arena, key_path) catch empty_kp
   testing.expect(kp.public_b64.len > 0, "signing key generated")
-  _ = fs.write_all(pub_path, "c3RhbGUtcHVibGljLWtleS1mcm9tLWFub3RoZXIta2V5IQ==\n") catch {}
+  _ = fs.write_text(pub_path, "c3RhbGUtcHVibGljLWtleS1mcm9tLWFub3RoZXIta2V5IQ==\n") catch {}
   _ = ensure_signing_key(arena, key_path) catch empty_kp
-  testing.expect(bytes.equal(trim_ascii(read_text(arena, pub_path)), kp.public_b64), "stale .pub regenerated from the private key")
+  testing.expect(strings.trim(read_text(arena, pub_path)) == kp.public_b64, "stale .pub regenerated from the private key")
 
   loaded := parse_recipe_source(arena, "name = trust-unit\ntags = [\"localhost/trust-unit:v1\"]\nfrom = \"docker.io/library/alpine:3.20\"\n", "trust.dcf")
   testing.expect(loaded.ok, loaded.error)
@@ -72,7 +69,7 @@ fn test_verify_trust_root_digest_and_signed_sbom() {
   testing.expect(sig.len > 0, "genuine signature written")
   good := verify_signature_file(arena, sig, pub_path, true)
   testing.expect(good.ok && good.sbom_verified, good.error)
-  testing.expect(bytes.equal(good.digest, TestDigest), "the signed digest is the image digest")
+  testing.expect(good.digest == TestDigest, "the signed digest is the image digest")
   testing.expect(contains(read_text(arena, sig), TestDigest), "envelope payload carries the image digest")
 
   // A signed SBOM that has gone missing fails, unless the caller opts out.
@@ -93,11 +90,11 @@ fn test_image_digest_normalization() {
   defer mem.arena_release(arena)
 
   hex := TestDigest[7..]
-  testing.expect(bytes.equal(normalize_image_digest(arena, TestDigest), TestDigest), "sha256:<hex> kept")
-  testing.expect(bytes.equal(normalize_image_digest(arena, hex), TestDigest), "bare hex gets the prefix")
-  testing.expect(bytes.equal(normalize_image_digest(arena, strings.format(arena, "localhost:5000/app@{}", TestDigest)), TestDigest), "RepoDigests entry parsed after '@'")
+  testing.expect(normalize_image_digest(arena, TestDigest) == TestDigest, "sha256:<hex> kept")
+  testing.expect(normalize_image_digest(arena, hex) == TestDigest, "bare hex gets the prefix")
+  testing.expect(normalize_image_digest(arena, strings.format(arena, "localhost:5000/app@{}", TestDigest)) == TestDigest, "RepoDigests entry parsed after '@'")
   upper := strings.format(arena, "ghcr.io/org/app@sha256:{}", "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF")
-  testing.expect(bytes.equal(normalize_image_digest(arena, upper), TestDigest), "hex is lowercased")
+  testing.expect(normalize_image_digest(arena, upper) == TestDigest, "hex is lowercased")
   testing.expect(normalize_image_digest(arena, "localhost/app:v1").len == 0, "a tag is not a digest")
   testing.expect(normalize_image_digest(arena, "sha256:abc").len == 0, "short digest rejected")
   testing.expect(normalize_subject_sha256(arena, "localhost/app:v1").len == 0, "no hashed stand-in for a tag")
@@ -119,15 +116,15 @@ fn test_remote_verify_binds_to_image_digest() {
   testing.expect(bound.ok, bound.error)
   replay := bind_to_image(arena, vr, "localhost:5000/app:v2", OtherDigest)
   testing.expect(!replay.ok && contains(replay.error, "different image"), "a signature for another image is rejected")
-  undigested := bind_to_image(arena, VerifyResult{ ok: true, digest: "r1" }, "localhost:5000/app:v1", TestDigest)
+  undigested := bind_to_image(arena, .{ ok: true, digest: "r1" }, "localhost:5000/app:v1", TestDigest)
   testing.expect(!undigested.ok, "a signature over a non-digest is rejected")
 
   parts := parse_oci_ref(arena, "localhost:5000/app:v1", false)
-  testing.expect(parts.ok && bytes.equal(parts.scheme, "http"), "insecure local registry ref")
+  testing.expect(parts.ok && parts.scheme == "http", "insecure local registry ref")
   tags := attachment_tags(arena, &parts, TestDigest, "sig")
   testing.expect(tags.len == 2, "digest and tag attachment names")
-  testing.expect(bytes.equal(tags[0], strings.format(arena, "sha256-{}.sig", TestDigest[7..])), "digest-addressed attachment first")
-  testing.expect(bytes.equal(tags[1], "v1.sig"), "tag-addressed attachment second")
+  testing.expect(tags[0] == strings.format(arena, "sha256-{}.sig", TestDigest[7..]), "digest-addressed attachment first")
+  testing.expect(tags[1] == "v1.sig", "tag-addressed attachment second")
   testing.expect(attachment_tags(arena, &parts, "", "sbom").len == 1, "no digest, tag attachment only")
 }
 
@@ -138,13 +135,13 @@ fn test_blob_upload_location() {
 
   parts := parse_oci_ref(arena, "localhost:5000/app:v1", false)
   rel := upload_location_url(arena, &parts, "/v2/app/blobs/uploads/abc?_state=x")
-  testing.expect(bytes.equal(rel, "http://localhost:5000/v2/app/blobs/uploads/abc?_state=x"), rel)
+  testing.expect(rel == "http://localhost:5000/v2/app/blobs/uploads/abc?_state=x", rel)
   abs := upload_location_url(arena, &parts, "http://localhost:5000/v2/app/blobs/uploads/abc")
-  testing.expect(bytes.equal(abs, "http://localhost:5000/v2/app/blobs/uploads/abc"), abs)
+  testing.expect(abs == "http://localhost:5000/v2/app/blobs/uploads/abc", abs)
   portless := upload_location_url(arena, &parts, "http://localhost/v2/app/blobs/uploads/abc")
-  testing.expect(bytes.equal(portless, "http://localhost:5000/v2/app/blobs/uploads/abc"), portless)
+  testing.expect(portless == "http://localhost:5000/v2/app/blobs/uploads/abc", portless)
   bare := upload_location_url(arena, &parts, "abc")
-  testing.expect(bytes.equal(bare, "http://localhost:5000/v2/app/blobs/uploads/abc"), bare)
+  testing.expect(bare == "http://localhost:5000/v2/app/blobs/uploads/abc", bare)
 }
 
 // No 5,000 package cap, incomplete scans are detected, deny is case-insensitive.
@@ -155,12 +152,12 @@ fn test_package_scan_has_no_cap_and_fails_closed() {
   b := strings.Builder{ arena: arena }
   strings.push(&b, "os|alpine|3.20.3\n")
   for i in 0..6000 {
-    strings.push(&b, strings.format(arena, "apk|pkg{}|1.0-r0|x86_64|\n", i))
+    strings.push_format(&b, "apk|pkg{}|1.0-r0|x86_64|\n", i)
   }
   strings.push(&b, "apk|OpenSSL|1.1.1w-r1|x86_64|\n")
-  truncated := strings.bytes(&b)
+  truncated := strings.text(&b)
   strings.push(&b, "end|ok\n")
-  full := strings.bytes(&b)
+  full := strings.text(&b)
 
   scan := parse_package_scan(arena, full)
   testing.expect(scan.complete, "scan with end marker is complete")
@@ -186,7 +183,7 @@ fn test_package_scan_has_no_cap_and_fails_closed() {
   // A scan that cannot run fails the gate, unless the caller allows unenforced policy.
   deny_c := array.make_in<str>(arena)
   array.push(&deny_c, "busybox")
-  gated := RecipeSpec{ sbom_policy: SbomPolicySpec{ deny: deny_c.items } }
+  gated := RecipeSpec{ sbom_policy: .{ deny: deny_c.items } }
   warn: str = ""
   gate := enforce_recipe_sbom_policy(arena, &gated, "localhost/draw-no-such-image:none", "", false, &warn)
   testing.expect(contains(gate, "cannot be enforced"), "unscannable image fails the gate")
@@ -206,30 +203,30 @@ fn test_render_hash_covers_build_inputs() {
   plain := containerfile_render_hash(arena, r, ctx, &BuildOptions{})
 
   args := array.make_borrowing<KvPair>(arena)
-  array.push(&args, KvPair{ key: "X", value: "y" })
+  array.push(&args, .{ key: "X", value: "y" })
   with_arg := containerfile_render_hash(arena, r, ctx, &BuildOptions{ cli_args: args.items })
-  testing.expect(!bytes.equal(plain, with_arg), "--arg changes the cache key")
+  testing.expect(plain != with_arg, "--arg changes the cache key")
   args2 := array.make_borrowing<KvPair>(arena)
-  array.push(&args2, KvPair{ key: "X", value: "z" })
-  testing.expect(!bytes.equal(with_arg, containerfile_render_hash(arena, r, ctx, &BuildOptions{ cli_args: args2.items })), "--arg value changes the cache key")
+  array.push(&args2, .{ key: "X", value: "z" })
+  testing.expect(with_arg != containerfile_render_hash(arena, r, ctx, &BuildOptions{ cli_args: args2.items }), "--arg value changes the cache key")
 
   plats := array.make_in<str>(arena)
   array.push(&plats, "linux/arm64")
-  testing.expect(!bytes.equal(plain, containerfile_render_hash(arena, r, ctx, &BuildOptions{ cli_platforms: plats.items })), "--platform changes the cache key")
-  testing.expect(!bytes.equal(plain, containerfile_render_hash(arena, r, ctx, &BuildOptions{ cli_cache_from: plats.items })), "--cache-from changes the cache key")
-  testing.expect(!bytes.equal(plain, containerfile_render_hash(arena, r, ctx, &BuildOptions{ cli_cache_to: plats.items })), "--cache-to changes the cache key")
+  testing.expect(plain != containerfile_render_hash(arena, r, ctx, &BuildOptions{ cli_platforms: plats.items }), "--platform changes the cache key")
+  testing.expect(plain != containerfile_render_hash(arena, r, ctx, &BuildOptions{ cli_cache_from: plats.items }), "--cache-from changes the cache key")
+  testing.expect(plain != containerfile_render_hash(arena, r, ctx, &BuildOptions{ cli_cache_to: plats.items }), "--cache-to changes the cache key")
 
   // The stamped label and the cache check agree for the same options.
   o := BuildOptions{ cli_args: args.items }
   cf := render_containerfile(arena, r, ctx, &o)
-  testing.expect(bytes.ends_with(cf, strings.format(arena, "LABEL draw.render_hash=\"{}\"\n", with_arg)), "label matches the cache key")
+  testing.expect(strings.ends_with(cf, strings.format(arena, "LABEL draw.render_hash=\"{}\"\n", with_arg)), "label matches the cache key")
 }
 
 fn write_file_in(arena: *mem.Arena, dir: str, rel: str, body: str) {
   full := strings.format(arena, "{}/{}", dir, rel)
-  slash := bytes.find_last_byte(full, '/') catch 0
+  slash := strings.find_last_byte(full, '/') catch 0
   _ = fs.make_directory_all(full[..slash]) catch {}
-  _ = fs.write_all(full, body) catch {}
+  _ = fs.write_text(full, body) catch {}
 }
 
 fn ctx_hash(arena: *mem.Arena, dir: str, extra: []const str) str {
@@ -245,16 +242,15 @@ fn test_context_hash_covers_what_the_builder_receives() {
   defer scratch_leave(arena, &sc)
   dir := sc.dir
   write_file_in(arena, dir, "app.txt", "v1")
-  none: []const str
-  h := ctx_hash(arena, dir, none)
+  h := ctx_hash(arena, dir, [])
   for rel in ["build/out.bin", "node_modules/x/index.js", "a.tmp", "a.swp", "a.swo", "notes~"] {
     write_file_in(arena, dir, rel, "data")
-    h2 := ctx_hash(arena, dir, none)
-    testing.expect(!bytes.equal(h, h2), strings.format(arena, "{} changes the context hash", rel))
+    h2 := ctx_hash(arena, dir, [])
+    testing.expect(h != h2, strings.format(arena, "{} changes the context hash", rel))
     h = h2
   }
   write_file_in(arena, dir, ".git/HEAD", "ref")
-  testing.expect(bytes.equal(h, ctx_hash(arena, dir, none)), ".git is never sent, so never hashed")
+  testing.expect(h == ctx_hash(arena, dir, []), ".git is never sent, so never hashed")
 }
 
 // .dockerignore semantics (root-anchored, `**`, `!`), no depth limit, symlink targets.
@@ -286,25 +282,25 @@ fn test_context_ignore_semantics_depth_and_symlinks() {
 
   write_file_in(arena, dir, "sub/debug.log", "v2")
   h2 := ctx_hash(arena, dir, rules)
-  testing.expect(!bytes.equal(h, h2), "a nested .log is sent, so it is hashed")
+  testing.expect(h != h2, "a nested .log is sent, so it is hashed")
   write_file_in(arena, dir, "target/other.txt", "v2")
-  testing.expect(bytes.equal(h2, ctx_hash(arena, dir, rules)), "an excluded file is not hashed")
+  testing.expect(h2 == ctx_hash(arena, dir, rules), "an excluded file is not hashed")
   write_file_in(arena, dir, "target/keep.txt", "v2")
   h3 := ctx_hash(arena, dir, rules)
-  testing.expect(!bytes.equal(h2, h3), "a re-included file is hashed")
+  testing.expect(h2 != h3, "a re-included file is hashed")
 
   // .dockerignore in the context root is honoured, root-anchored.
   write_file_in(arena, dir, ".dockerignore", "secret.env\n")
   h4 := ctx_hash(arena, dir, rules)
   write_file_in(arena, dir, "secret.env", "x")
-  testing.expect(bytes.equal(h4, ctx_hash(arena, dir, rules)), ".dockerignore patterns exclude")
+  testing.expect(h4 == ctx_hash(arena, dir, rules), ".dockerignore patterns exclude")
 
   // Deeply nested files are hashed (no depth limit).
   deep := "a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/deep.txt"
   write_file_in(arena, dir, deep, "v1")
   h5 := ctx_hash(arena, dir, rules)
   write_file_in(arena, dir, deep, "v2")
-  testing.expect(!bytes.equal(h5, ctx_hash(arena, dir, rules)), "a file 16 levels deep is hashed")
+  testing.expect(h5 != ctx_hash(arena, dir, rules), "a file 16 levels deep is hashed")
 
   // A symlink is hashed by its target text.
   link := strings.format(arena, "{}/current", dir)
@@ -312,12 +308,12 @@ fn test_context_ignore_semantics_depth_and_symlinks() {
   h6 := ctx_hash(arena, dir, rules)
   _ = fs.remove(link) catch {}
   _ = fs.symbolic_link("sub/debug.log", link) catch {}
-  testing.expect(!bytes.equal(h6, ctx_hash(arena, dir, rules)), "retargeting a symlink changes the context hash")
+  testing.expect(h6 != ctx_hash(arena, dir, rules), "retargeting a symlink changes the context hash")
 
   // The builder gets the same list draw hashed with.
   lines := context_ignore_lines(arena, dir, "", rules)
-  testing.expect(lines.len == 9 && bytes.equal(lines[0], ".git") && bytes.equal(lines[4], "secret.env") && bytes.equal(lines[7], "!target/keep.txt"), "builtins, .dockerignore, then the recipe list")
-  testing.expect(bytes.equal(lines[8], ".draw"), "and .draw last, so no ! pattern re-includes it")
+  testing.expect(lines.len == 9 && lines[0] == ".git" && lines[4] == "secret.env" && lines[7] == "!target/keep.txt", "builtins, .dockerignore, then the recipe list")
+  testing.expect(lines[8] == ".draw", "and .draw last, so no ! pattern re-includes it")
 }
 
 // Gates that cannot run fail the build unless explicitly allowed.
@@ -356,7 +352,7 @@ fn test_attachment_push_failure_is_reported() {
 
   sc := scratch_enter(arena, "draw-push-fail-test")
   defer scratch_leave(arena, &sc)
-  _ = fs.write_all("a.sig.json", "{}") catch {}
+  _ = fs.write_text("a.sig.json", "{}") catch {}
   err := push_oci_attestation(arena, "127.0.0.1:1/app:v1", TestDigest, "a.sig.json", false)
   testing.expect(err.len > 0, "push to an unreachable registry fails")
   testing.expect(push_oci_sbom(arena, "127.0.0.1:1/app:v1", TestDigest, "missing.json", false).len > 0, "push of a missing file fails")
@@ -368,17 +364,17 @@ fn test_emitted_image_digest_is_a_pull_reference() {
   defer mem.arena_release(arena)
 
   res := BuildResult{ target: "oci", primary_tag: "localhost:5000/org/app:v1", image_digest: TestDigest, digest_pullable: true }
-  testing.expect(bytes.equal(image_digest_ref(arena, &res), strings.format(arena, "localhost:5000/org/app@{}", TestDigest)), "repo@digest")
+  testing.expect(image_digest_ref(arena, &res) == strings.format(arena, "localhost:5000/org/app@{}", TestDigest), "repo@digest")
   res.primary_tag = "ghcr.io/org/app"
-  testing.expect(bytes.equal(image_digest_ref(arena, &res), strings.format(arena, "ghcr.io/org/app@{}", TestDigest)), "untagged ref")
+  testing.expect(image_digest_ref(arena, &res) == strings.format(arena, "ghcr.io/org/app@{}", TestDigest), "untagged ref")
   res.image_digest = strings.format(arena, "ghcr.io/org/app@{}", TestDigest)
-  testing.expect(bytes.equal(image_digest_ref(arena, &res), res.image_digest), "already a reference")
+  testing.expect(image_digest_ref(arena, &res) == res.image_digest, "already a reference")
   // A VM build has no image digest, only its artifact id; IMAGE_DIGEST stays what the build set.
   vm := BuildResult{ target: "aws_ami", primary_tag: "desk-worker", artifact_id: "ami-123" }
   testing.expect(image_digest_ref(arena, &vm).len == 0, "VM builds carry no image digest")
   // A docker image id is not a registry digest: no registry resolves `<repo>@<id>`, so the tag.
   local := BuildResult{ target: "oci", primary_tag: "localhost/app:v1", image_digest: TestDigest, digest_pullable: false }
-  testing.expect(bytes.equal(image_digest_ref(arena, &local), "localhost/app:v1"), "unpullable digest falls back to the tag")
+  testing.expect(image_digest_ref(arena, &local) == "localhost/app:v1", "unpullable digest falls back to the tag")
 }
 
 // The ssh:// builder sends exactly the files the context hash covers,
@@ -408,13 +404,13 @@ fn test_ssh_context_list_is_the_hashed_list() {
   }
   testing.expect(sent.len == n_hashed && sent.len > 0, "tar sends one path per hashed entry")
   for i in 0..sent.len {
-    testing.expect(bytes.equal(sent[i], hashed[i].rel), strings.format(arena, "sent path {} is the hashed entry", sent[i]))
-    testing.expect(!bytes.equal(sent[i], "secret.env") && !bytes.equal(sent[i], "private.pem"), strings.format(arena, "ignored file {} is not sent", sent[i]))
-    testing.expect(!bytes.equal(sent[i], ".draw") && !bytes.starts_with(sent[i], ".draw/"), strings.format(arena, "{} under .draw/ is never sent, even re-included", sent[i]))
+    testing.expect(sent[i] == hashed[i].rel, strings.format(arena, "sent path {} is the hashed entry", sent[i]))
+    testing.expect(sent[i] != "secret.env" && sent[i] != "private.pem", strings.format(arena, "ignored file {} is not sent", sent[i]))
+    testing.expect(sent[i] != ".draw" && !strings.starts_with(sent[i], ".draw/"), strings.format(arena, "{} under .draw/ is never sent, even re-included", sent[i]))
   }
   saw_src := false
   for p in sent {
-    if bytes.equal(p, "src/main.c") { saw_src = true }
+    if p == "src/main.c" { saw_src = true }
   }
   testing.expect(saw_src, "nested files are sent")
 
@@ -430,18 +426,18 @@ fn test_pushed_digest_sources() {
 
   hex := TestDigest[7..]
   meta := strings.format(arena, "{{\"buildx.build.ref\":\"x\",\"containerimage.digest\":\"{}\"}}", TestDigest)
-  testing.expect(bytes.equal(buildx_metadata_digest(arena, meta), TestDigest), "buildx --metadata-file digest")
+  testing.expect(buildx_metadata_digest(arena, meta) == TestDigest, "buildx --metadata-file digest")
   testing.expect(buildx_metadata_digest(arena, "{}").len == 0, "no digest in metadata")
   testing.expect(buildx_metadata_digest(arena, "not json").len == 0, "bad metadata")
 
   rds := strings.format(arena, "ghcr.io/other/app@{} localhost:5000/org/app@{}\n", OtherDigest, TestDigest)
-  testing.expect(bytes.equal(repo_digest_for(arena, rds, "localhost:5000/org/app:v1"), TestDigest), "RepoDigests entry for the tag's repo")
+  testing.expect(repo_digest_for(arena, rds, "localhost:5000/org/app:v1") == TestDigest, "RepoDigests entry for the tag's repo")
   testing.expect(repo_digest_for(arena, rds, "localhost:5000/org/none:v1").len == 0, "no entry for another repo")
 
   out := strings.format(arena, "STEP 1/2: FROM alpine\nWriting manifest\nDRAW_PUSHED_DIGEST={}\n", TestDigest)
-  testing.expect(bytes.equal(parse_remote_pushed_digest(arena, out, "localhost:5000/org/app:v1"), TestDigest), "podman digestfile line")
+  testing.expect(parse_remote_pushed_digest(arena, out, "localhost:5000/org/app:v1") == TestDigest, "podman digestfile line")
   dout := strings.format(arena, "pushed\nDRAW_PUSHED_DIGEST=ghcr.io/x/y@{} localhost:5000/org/app@sha256:{} \n", OtherDigest, hex)
-  testing.expect(bytes.equal(parse_remote_pushed_digest(arena, dout, "localhost:5000/org/app:v1"), TestDigest), "docker RepoDigests line")
+  testing.expect(parse_remote_pushed_digest(arena, dout, "localhost:5000/org/app:v1") == TestDigest, "docker RepoDigests line")
   testing.expect(parse_remote_pushed_digest(arena, "built\n", "localhost:5000/org/app:v1").len == 0, "no push line, no digest")
 
   // A pushed build whose registry tag now points elsewhere is not signed.
@@ -482,10 +478,10 @@ fn test_upload_location_credentials() {
   testing.expect(!same_origin("http://a.io/x", "https://a.io/x"), "different scheme")
   testing.expect(is_tls_downgrade("https://a.io/x", "http://a.io/x"), "downgrade")
   testing.expect(!is_tls_downgrade("http://a.io/x", "https://b.io/x"), "upgrade is fine")
-  testing.expect(bytes.equal(resolve_location(arena, "https://a.io/v2/x/blobs/sha256:1", "/cdn/b"), "https://a.io/cdn/b"), "absolute path")
-  testing.expect(bytes.equal(resolve_location(arena, "https://a.io/v2/x/blobs/1?q=1", "c"), "https://a.io/v2/x/blobs/c"), "relative path")
-  testing.expect(bytes.equal(resolve_location(arena, "https://a.io/v2/", "//b.io/z"), "https://b.io/z"), "scheme-relative")
-  testing.expect(bytes.equal(resolve_location(arena, "https://a.io/v2/", "http://c.io/z"), "http://c.io/z"), "absolute URL")
+  testing.expect(resolve_location(arena, "https://a.io/v2/x/blobs/sha256:1", "/cdn/b") == "https://a.io/cdn/b", "absolute path")
+  testing.expect(resolve_location(arena, "https://a.io/v2/x/blobs/1?q=1", "c") == "https://a.io/v2/x/blobs/c", "relative path")
+  testing.expect(resolve_location(arena, "https://a.io/v2/", "//b.io/z") == "https://b.io/z", "scheme-relative")
+  testing.expect(resolve_location(arena, "https://a.io/v2/", "http://c.io/z") == "http://c.io/z", "absolute URL")
 }
 
 // A base64 public key containing `/` is a key, not a missing file.
@@ -499,11 +495,11 @@ fn test_raw_public_key_with_slash() {
   kp := empty_kp
   for _ in 0..200 {
     kp = generate_ed25519_keypair(arena) catch empty_kp
-    if bytes.contains(kp.public_b64, "/") { break }
+    if strings.contains(kp.public_b64, "/") { break }
   }
-  testing.expect(bytes.contains(kp.public_b64, "/"), "found a key whose base64 has a slash")
+  testing.expect(strings.contains(kp.public_b64, "/"), "found a key whose base64 has a slash")
   key_path := scratch_path(arena, &sc, "k")
-  _ = fs.write_all(key_path, strings.format(arena, "{}\n", kp.private_b64)) catch {}
+  _ = fs.write_text(key_path, strings.format(arena, "{}\n", kp.private_b64)) catch {}
   res := BuildResult{ ok: true, target: "oci", primary_tag: "localhost/slash:v1", image_digest: TestDigest, recipe_hash: "r", context_hash: "c" }
   sig := sign_build_result(arena, "slash-unit", &res, key_path) catch ""
   testing.expect(sig.len > 0, "signed")
@@ -531,12 +527,12 @@ fn test_vm_builds_sign() {
   testing.expect(fin.ok, fin.error)
   testing.expect(fin.signature_path.len > 0 && fin.provenance_path.len > 0, "signature and provenance written")
   vr := verify_signature_file(arena, fin.signature_path, strings.format(arena, "{}.pub", key_path), true)
-  testing.expect(vr.ok && bytes.equal(vr.digest, "ami-0123456789abcdef0"), vr.error)
+  testing.expect(vr.ok && vr.digest == "ami-0123456789abcdef0", vr.error)
 
   // A qemu disk is signed by the SHA-256 of the disk file.
-  _ = fs.write_all(disk, "disk") catch {}
+  _ = fs.write_text(disk, "disk") catch {}
   q := BuildResult{ target: "qemu", artifact_id: disk }
-  testing.expect(bytes.equal(signed_subject_digest(arena, &q), strings.format(arena, "sha256:{}", sha256_hex(arena, "disk"))), "qemu disk digest")
+  testing.expect(signed_subject_digest(arena, &q) == strings.format(arena, "sha256:{}", sha256_hex(arena, "disk")), "qemu disk digest")
   none := BuildResult{ target: "oci", artifact_id: "abc" }
   testing.expect(signed_subject_digest(arena, &none).len == 0, "an OCI image without a digest has nothing to sign")
 }
@@ -566,7 +562,7 @@ fn test_docker_cache_push_gate_decision() {
 
   // The refusal happens before anything is built.
   cli := detect_oci_builder(arena)
-  if cli.len > 0 && bytes.ends_with(cli, "docker") {
+  if cli.len > 0 && strings.ends_with(cli, "docker") {
     loaded := parse_recipe_source(arena, "name = cache-gate-unit\ntags = [\"127.0.0.1:1/app:v1\"]\nfrom = \"alpine:3.20\"\npush = true\nsign = true\ncache_to = [\"type=inline\"]\n", "c.dcf")
     testing.expect(loaded.ok, loaded.error)
     r := build_oci_recipe(arena, &loaded.recipe, &BuildOptions{})
@@ -577,7 +573,7 @@ fn test_docker_cache_push_gate_decision() {
   args := build_oci_command_args(arena, "/usr/bin/docker", ".draw/p.Containerfile", &pr, &BuildOptions{ buildx_metadata_file: ".draw/p.meta.json" }, "", "")
   has_meta := false
   for i in 0..args.len {
-    if bytes.equal(args[i], "--metadata-file") && i + 1 < args.len && bytes.equal(args[i + 1], ".draw/p.meta.json") { has_meta = true }
+    if args[i] == "--metadata-file" && i + 1 < args.len && args[i + 1] == ".draw/p.meta.json" { has_meta = true }
   }
   testing.expect(has_meta, "buildx --push records its digest")
 }
@@ -596,10 +592,10 @@ fn test_key_in_read_only_dir() {
   empty_kp := SigningKeypair{}
   kp := generate_ed25519_keypair(arena) catch empty_kp
   key_path := strings.format(arena, "{}/k", dir)
-  _ = fs.write_all(key_path, strings.format(arena, "{}\n", kp.private_b64)) catch {}
+  _ = fs.write_text(key_path, strings.format(arena, "{}\n", kp.private_b64)) catch {}
   testing.expect(chmod_dir(dir, 0o555), "directory made read-only")
   loaded := ensure_signing_key(arena, key_path) catch empty_kp
-  testing.expect(bytes.equal(loaded.public_b64, kp.public_b64), "the key loads although its .pub cannot be written")
+  testing.expect(loaded.public_b64 == kp.public_b64, "the key loads although its .pub cannot be written")
 }
 
 fn chmod_dir(path: str, mode: usize) bool {
@@ -628,17 +624,17 @@ fn test_bake_targets_have_own_files() {
 
   a := bake_artifact_stem(arena, "app", "amd")
   b := bake_artifact_stem(arena, "app", "arm")
-  testing.expect(!bytes.equal(a, b) && bytes.equal(a, "app.amd"), a)
-  testing.expect(bytes.equal(bake_artifact_stem(arena, "app", "x/../y"), "app.x____y"), "target names cannot escape .draw/")
+  testing.expect(a != b && a == "app.amd", a)
+  testing.expect(bake_artifact_stem(arena, "app", "x/../y") == "app.x____y", "target names cannot escape .draw/")
   r := RecipeSpec{ name: "app" }
-  testing.expect(bytes.equal(build_stem(&r, &BuildOptions{}), "app"), "plain builds keep the recipe name")
-  testing.expect(bytes.equal(build_stem(&r, &BuildOptions{ artifact_stem: a }), "app.amd"), "bake targets use their stem")
+  testing.expect(build_stem(&r, &BuildOptions{}) == "app", "plain builds keep the recipe name")
+  testing.expect(build_stem(&r, &BuildOptions{ artifact_stem: a }) == "app.amd", "bake targets use their stem")
 
   sc := scratch_enter(arena, "draw-bake-files-test")
   defer scratch_leave(arena, &sc)
   p1 := private_temp_file(arena, "app.push-digest", "")
   p2 := private_temp_file(arena, "app.push-digest", "")
-  testing.expect(p1.len > 0 && p2.len > 0 && !bytes.equal(p1, p2), "each push gets its own digest file")
+  testing.expect(p1.len > 0 && p2.len > 0 && p1 != p2, "each push gets its own digest file")
   meta := fs.metadata(p1) catch fs.Metadata{}
   testing.expect((meta.mode & 0o077) == 0, "the digest file is private")
 }
@@ -660,28 +656,22 @@ fn test_perf_glob_pruning_stat_sig_and_history_append() {
   // Selective `!` pruning: `!README.md` still prunes `.git` and `node_modules`, while
   // `!target/keep.txt` only descends into `target/`.
   rules := compile_ignore_rules(arena, [".git", "node_modules", "target", "!README.md", "!target/keep.txt", ".draw"])
-  seg_git: [1]str = [".git"]
-  seg_nm: [1]str = ["node_modules"]
-  seg_tgt: [1]str = ["target"]
-  seg_draw: [1]str = [".draw"]
-  testing.expect(!excluded_dir_may_reinclude(rules, seg_git[..]), ".git stays pruned with !README.md")
-  testing.expect(!excluded_dir_may_reinclude(rules, seg_nm[..]), "node_modules stays pruned with !README.md")
-  testing.expect(excluded_dir_may_reinclude(rules, seg_tgt[..]), "target descends for !target/keep.txt")
-  testing.expect(!excluded_dir_may_reinclude(rules, seg_draw[..]), ".draw at end overrides all negations")
+  testing.expect(!excluded_dir_may_reinclude(rules, [".git"]), ".git stays pruned with !README.md")
+  testing.expect(!excluded_dir_may_reinclude(rules, ["node_modules"]), "node_modules stays pruned with !README.md")
+  testing.expect(excluded_dir_may_reinclude(rules, ["target"]), "target descends for !target/keep.txt")
+  testing.expect(!excluded_dir_may_reinclude(rules, [".draw"]), ".draw at end overrides all negations")
 
   // Stat-only signature tracks changes without reading file contents and ignores excluded files.
   sc := scratch_enter(arena, "draw-stat-sig-test")
   defer scratch_leave(arena, &sc)
   dir := sc.dir
   write_file_in(arena, dir, "app.txt", "hello")
-  ig_a := ["*.log"]
-  ig: []const str = ig_a[..]
-  s1 := context_stat_signature(arena, dir, "", ig)
+  s1 := context_stat_signature(arena, dir, "", ["*.log"])
   write_file_in(arena, dir, "ignored.log", "noise")
-  testing.expect(bytes.equal(s1, context_stat_signature(arena, dir, "", ig)), "ignored files do not alter stat signature")
+  testing.expect(s1 == context_stat_signature(arena, dir, "", ["*.log"]), "ignored files do not alter stat signature")
   write_file_in(arena, dir, "app.txt", "hello world!")
-  s2 := context_stat_signature(arena, dir, "", ig)
-  testing.expect(!bytes.equal(s1, s2), "size/mtime change updates stat signature")
+  s2 := context_stat_signature(arena, dir, "", ["*.log"])
+  testing.expect(s1 != s2, "size/mtime change updates stat signature")
 
   // Append-mode build history preserves all entries across multiple builds.
   rec := RecipeSpec{ name: "hist-app", target: "oci", recipe_hash: "r1" }
@@ -689,6 +679,6 @@ fn test_perf_glob_pruning_stat_sig_and_history_append() {
   res2 := BuildResult{ primary_tag: "localhost/hist:2", artifact_id: "id2", recipe_hash: "r2", context_hash: "c2", cached: true }
   record_build_history(arena, &rec, &res1)
   record_build_history(arena, &rec, &res2)
-  raw := fs.read_all(arena, ".draw/history.log", 65536) catch []
+  raw := fs.read_text(arena, ".draw/history.log") catch ""
   testing.expect(contains(raw, "id=id1") && contains(raw, "id=id2") && contains(raw, "status=cached"), "history append keeps every build line")
 }

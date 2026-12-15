@@ -2,7 +2,6 @@
 // Parses `bake.dcf`, computes dependency waves (`depends_on`), and builds independent
 // targets concurrently with `posix.spawn`, inheriting shared args/platforms/cache/push.
 
-use "core/bytes"
 use "core/slice"
 use atomic "core/sync/atomic"
 use "heap/container/array"
@@ -10,7 +9,6 @@ use "heap/container/map"
 use "heap/mem"
 use "heap/strings"
 use "std/fs"
-use "std/thread"
 use "std/thread/posix"
 use dcf "../deps/dcf"
 use schemas "../schemas"
@@ -68,19 +66,19 @@ pub struct BakeRunResult {
 }
 
 pub fn load_bake_file(arena: *mem.Arena, path: str) LoadBakeResult {
-  src := fs.read_all(arena, path, 4 * mem.MiB) catch {
-    return LoadBakeResult{ ok: false, error: strings.format(arena, "cannot read bake file '{}'", path) }
+  src := fs.read_text(arena, path) catch {
+    return .{ ok: false, error: strings.format(arena, "cannot read bake file '{}'", path) }
   }
   return parse_bake_source(arena, src, path)
 }
 
-pub fn parse_bake_source(arena: *mem.Arena, source: []const u8, filename: str) LoadBakeResult {
+pub fn parse_bake_source(arena: *mem.Arena, source: str, filename: str) LoadBakeResult {
   problem: dcf.Problem
   schema := dcf.parse_schema(arena, schemas.BakeSchemaSrc) catch {
-    return LoadBakeResult{ ok: false, error: "internal bake schema error" }
+    return .{ ok: false, error: "internal bake schema error" }
   }
   val := dcf.parse_tree(arena, source, &problem) catch {
-    return LoadBakeResult{ ok: false, error: strings.format(arena, "{}: {}", filename, dcf.describe(arena, &problem)) }
+    return .{ ok: false, error: strings.format(arena, "{}: {}", filename, dcf.describe(arena, &problem)) }
   }
   problems := dcf.check_all(arena, val, schema)
   if problems.len > 0 {
@@ -89,10 +87,10 @@ pub fn parse_bake_source(arena: *mem.Arena, source: []const u8, filename: str) L
       if i > 0 { strings.push(&b, "\n") }
       strings.push(&b, dcf.describe(arena, &problems[i]))
     }
-    return LoadBakeResult{ ok: false, error: strings.bytes(&b) }
+    return .{ ok: false, error: strings.text(&b) }
   }
   resolved := dcf.resolve(arena, val, schema, &problem) catch {
-    return LoadBakeResult{ ok: false, error: dcf.describe(arena, &problem) }
+    return .{ ok: false, error: dcf.describe(arena, &problem) }
   }
 
   spec := BakeSpec{
@@ -114,7 +112,7 @@ pub fn parse_bake_source(arena: *mem.Arena, source: []const u8, filename: str) L
       it = it.next
     }
   }
-  if tcount == 0 { return LoadBakeResult{ ok: false, error: "bake file declares zero targets" } }
+  if tcount == 0 { return .{ ok: false, error: "bake file declares zero targets" } }
   targets := mem.push_array<BakeTargetSpec>(arena, tcount)
   tk: usize = 0
   it := tnode.first
@@ -122,7 +120,7 @@ pub fn parse_bake_source(arena: *mem.Arena, source: []const u8, filename: str) L
     if dcf.kind(it) == .Table && it.key.len > 0 {
       p_node := dcf.get(it, "push")
       has_p := dcf.kind(p_node) == .Bool
-      targets[tk] = BakeTargetSpec{
+      targets[tk] = .{
         name: it.key,
         recipe_path: val_str(dcf.get(it, "recipe"), ""),
         tags: decode_str_list(arena, dcf.get(it, "tags")),
@@ -140,7 +138,7 @@ pub fn parse_bake_source(arena: *mem.Arena, source: []const u8, filename: str) L
     it = it.next
   }
   spec.targets = targets
-  return LoadBakeResult{ bake: spec, ok: true }
+  return .{ bake: spec, ok: true }
 }
 
 fn find_bake_target_idx(name_idx: *const map.Map<str, usize>, name: str) isize {
@@ -179,10 +177,10 @@ pub fn plan_bake_waves(arena: *mem.Arena, bake: *const BakeSpec, selected: []con
     for name in selected {
       idx := find_bake_target_idx(&name_idx, name)
       if idx < 0 {
-        return BakePlan{ ok: false, error: strings.format(arena, "unknown bake target '{}'", name) }
+        return .{ ok: false, error: strings.format(arena, "unknown bake target '{}'", name) }
       }
       if !mark_bake_needed(bake, &name_idx, #cast(usize, idx), needed) {
-        return BakePlan{ ok: false, error: strings.format(arena, "bake target '{}' has an unknown dependency", name) }
+        return .{ ok: false, error: strings.format(arena, "bake target '{}' has an unknown dependency", name) }
       }
     }
   }
@@ -192,7 +190,7 @@ pub fn plan_bake_waves(arena: *mem.Arena, bake: *const BakeSpec, selected: []con
     if !needed[i] { continue }
     for dep in bake.targets[i].depends_on {
       if find_bake_target_idx(&name_idx, dep) < 0 {
-        return BakePlan{ ok: false, error: strings.format(arena, "bake target '{}' depends_on unknown target '{}'", bake.targets[i].name, dep) }
+        return .{ ok: false, error: strings.format(arena, "bake target '{}' depends_on unknown target '{}'", bake.targets[i].name, dep) }
       }
     }
   }
@@ -224,9 +222,7 @@ pub fn plan_bake_waves(arena: *mem.Arena, bake: *const BakeSpec, selected: []con
         wlen += 1
       }
     }
-    if wlen == 0 {
-      return BakePlan{ ok: false, error: "cyclic `depends_on` detected in bake targets" }
-    }
+    if wlen == 0 { return .{ ok: false, error: "cyclic `depends_on` detected in bake targets" } }
     wave_idxs := mem.push_array<usize>(arena, wlen)
     for k in 0..wlen {
       idx := wave_scratch[k]
@@ -234,11 +230,11 @@ pub fn plan_bake_waves(arena: *mem.Arena, bake: *const BakeSpec, selected: []con
       done[idx] = true
       remaining -= 1
     }
-    array.push(&waves, BakeWave{ target_indices: wave_idxs })
+    array.push(&waves, .{ target_indices: wave_idxs })
   }
   out_waves := mem.push_array<BakeWave>(arena, waves.items.len)
   _ = slice.copy(out_waves, waves.items)
-  return BakePlan{ waves: out_waves, ok: true }
+  return .{ waves: out_waves, ok: true }
 }
 
 const MaxBakeWorkers: usize = 8
@@ -271,7 +267,7 @@ pub fn bake_artifact_stem(arena: *mem.Arena, recipe_name: str, target_name: str)
       strings.push(&b, "_")
     }
   }
-  return strings.bytes(&b)
+  return strings.text(&b)
 }
 
 fn bake_run_target(ctx: *BakeWorkerCtx) {
@@ -281,7 +277,7 @@ fn bake_run_target(ctx: *BakeWorkerCtx) {
   recipe_full := join_path(arena, b.base_dir, t.recipe_path)
   loaded := load_recipe_file(arena, recipe_full)
   if !loaded.ok {
-    ctx.out = BuildResult{ ok: false, error: loaded.error }
+    ctx.out = .{ ok: false, error: loaded.error }
     return
   }
 
@@ -302,23 +298,19 @@ fn bake_run_target(ctx: *BakeWorkerCtx) {
     ak += 1
   }
 
-  plats := ctx.base_opts.cli_platforms
-  if plats.len == 0 {
-    if t.platforms.len > 0 {
-      plats = t.platforms
-    } else if b.platforms.len > 0 {
-      plats = b.platforms
-    }
+  plats := if ctx.base_opts.cli_platforms.len > 0 {
+    ctx.base_opts.cli_platforms
+  } else if t.platforms.len > 0 {
+    t.platforms
+  } else {
+    b.platforms
   }
 
   c_from := merge_str_slices(arena, merge_str_slices(arena, b.cache_from, t.cache_from), ctx.base_opts.cli_cache_from)
   c_to := merge_str_slices(arena, merge_str_slices(arena, b.cache_to, t.cache_to), ctx.base_opts.cli_cache_to)
 
-  push_flag := ctx.base_opts.force_push || b.push
-  if t.has_push { push_flag = ctx.base_opts.force_push || t.push }
-
-  bake_out: str = ""
-  if t.output_dcf.len > 0 { bake_out = join_path(arena, b.base_dir, t.output_dcf) }
+  push_flag := ctx.base_opts.force_push || if t.has_push { t.push } else { b.push }
+  bake_out := if t.output_dcf.len > 0 { join_path(arena, b.base_dir, t.output_dcf) } else { "" }
 
   opts := BuildOptions{
     cli_args: merged_args,
@@ -338,7 +330,7 @@ fn bake_run_target(ctx: *BakeWorkerCtx) {
     artifact_stem: bake_artifact_stem(arena, loaded.recipe.name, t.name),
   }
 
-  if bytes.equal(loaded.recipe.target, "oci") {
+  if loaded.recipe.target == "oci" {
     ctx.out = build_oci_recipe(arena, &loaded.recipe, &opts)
   } else {
     ctx.out = build_vm_recipe(arena, &loaded.recipe, &opts)
@@ -357,7 +349,7 @@ fn bake_pool_worker(pool: *BakeWavePool) {
 // Executes all selected bake targets in topological parallel waves (capped at MaxBakeWorkers threads).
 pub fn run_bake(arena: *mem.Arena, bake: *const BakeSpec, selected: []const str, opts: *const BuildOptions) BakeRunResult {
   plan := plan_bake_waves(arena, bake, selected)
-  if !plan.ok { return BakeRunResult{ ok: false, error: plan.error } }
+  if !plan.ok { return .{ ok: false, error: plan.error } }
 
   total_targets: usize = 0
   for w in plan.waves { total_targets += w.target_indices.len }
@@ -369,7 +361,7 @@ pub fn run_bake(arena: *mem.Arena, bake: *const BakeSpec, selected: []const str,
     ctxs := mem.push_array<BakeWorkerCtx>(arena, wn)
     for i in 0..wn {
       tidx := w.target_indices[i]
-      ctxs[i] = BakeWorkerCtx{
+      ctxs[i] = .{
         bake: bake,
         target: &bake.targets[tidx],
         base_opts: opts,
@@ -382,14 +374,13 @@ pub fn run_bake(arena: *mem.Arena, bake: *const BakeSpec, selected: []const str,
         bake_run_target(&ctxs[0])
       }
     } else {
-      n_workers := wn
-      if n_workers > MaxBakeWorkers { n_workers = MaxBakeWorkers }
+      n_workers := if wn > MaxBakeWorkers { MaxBakeWorkers } else { wn }
       pool := BakeWavePool{ ctxs: ctxs, next: atomic.atomic_usize(0) }
       helpers := n_workers - 1
       threads: [8]*posix.Thread
       no_t: *posix.Thread = nil
       for i in 0..helpers {
-        threads[i] = posix.spawn<BakeWavePool>(arena, bake_pool_worker, &pool, thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch no_t
+        threads[i] = posix.spawn<BakeWavePool>(arena, bake_pool_worker, &pool, .{ stack_size: 512 * mem.KiB }) catch no_t
       }
       // Main thread participates as one of the workers (and drains all targets if spawn failed).
       bake_pool_worker(&pool)
@@ -427,7 +418,7 @@ pub fn run_bake(arena: *mem.Arena, bake: *const BakeSpec, selected: []const str,
       }
       mem.arena_release(ctxs[i].res_arena)
       tname := bake.targets[w.target_indices[i]].name
-      all_res[res_count] = BakeTargetResult{ target_name: tname, result: copied }
+      all_res[res_count] = .{ target_name: tname, result: copied }
       res_count += 1
       if !copied.ok {
         wave_ok = false
@@ -436,7 +427,7 @@ pub fn run_bake(arena: *mem.Arena, bake: *const BakeSpec, selected: []const str,
         }
       }
     }
-    if !wave_ok { return BakeRunResult{ ok: false, results: all_res[..res_count], error: wave_err } }
+    if !wave_ok { return .{ ok: false, results: all_res[..res_count], error: wave_err } }
   }
-  return BakeRunResult{ ok: true, results: all_res[..res_count] }
+  return .{ ok: true, results: all_res[..res_count] }
 }

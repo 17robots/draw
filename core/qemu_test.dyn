@@ -2,7 +2,7 @@
 // file at the disk path (draw <= v0.11.2 wrote a text manifest there and reported success).
 // The qemu tools are shell stubs found through `BuildOptions.vm_tool_path`.
 
-use "core/bytes"
+use "core/io"
 use "heap/mem"
 use "heap/strings"
 use "std/fs"
@@ -14,7 +14,7 @@ fn write_stub_tool(path: str, body: str) bool {
   _ = fs.remove(path) catch {}
   f := fs.create_private_executable(path) catch { return false }
   defer fs.close(&f)
-  fs.write(&f, body) catch { return false }
+  io.write_str(fs.writer(&f), body) catch { return false }
   return true
 }
 
@@ -45,7 +45,7 @@ fn test_qemu_without_qemu_img_fails_and_writes_no_disk() {
   _ = fs.make_directory_all(strings.format(arena, "{}/out", dir)) catch {}
   base := strings.format(arena, "{}/base.qcow2", dir)
   out := strings.format(arena, "{}/out/disk.qcow2", dir)
-  _ = fs.write_all(base, "QFI\xfbbase") catch {}
+  _ = fs.write_text(base, "QFI\xfbbase") catch {}
 
   r := qemu_recipe(arena, "qemu-noimg", base, out, "")
   opts := BuildOptions{ vm_tool_path: strings.format(arena, "{}/bin", dir) }
@@ -82,7 +82,7 @@ fn test_qemu_missing_or_unreadable_base_fails_and_writes_no_disk() {
   expect_no_disk(arena, out, "directory as base")
 
   empty_base := strings.format(arena, "{}/empty.qcow2", dir)
-  _ = fs.write_all(empty_base, "") catch {}
+  _ = fs.write_text(empty_base, "") catch {}
   empty_r := qemu_recipe(arena, "qemu-nobase", empty_base, out, "")
   res3 := build_vm_recipe(arena, &empty_r, &opts)
   testing.expect(!res3.ok && contains(res3.error, "is empty"), res3.error)
@@ -90,7 +90,7 @@ fn test_qemu_missing_or_unreadable_base_fails_and_writes_no_disk() {
 
   // An unreadable base (skipped where permissions do not apply, e.g. running as root).
   locked := strings.format(arena, "{}/locked.qcow2", dir)
-  _ = fs.write_all(locked, "QFI\xfbbase") catch {}
+  _ = fs.write_text(locked, "QFI\xfbbase") catch {}
   lf := fs.open(locked) catch fs.File{}
   if fs.is_open(&lf) {
     _ = fs.set_permissions(&lf, 0) catch {}
@@ -119,7 +119,7 @@ fn test_qemu_builds_disk_with_stub_tools() {
   _ = fs.make_directory_all(".draw") catch {}
   log := strings.format(arena, "{}/qemu-img.log", dir)
   testing.expect(write_stub_tool(strings.format(arena, "{}/bin/qemu-img", dir), qemu_img_stub(arena, log)), "stub qemu-img written")
-  _ = fs.write_all(rel_base, "QFI\xfbbase") catch {}
+  _ = fs.write_text(rel_base, "QFI\xfbbase") catch {}
   // The output directory does not exist yet: the build creates it.
   out := strings.format(arena, "{}/images/disk.qcow2", dir)
   emit := strings.format(arena, "{}/generated/vm.dcf", dir)
@@ -129,14 +129,13 @@ fn test_qemu_builds_disk_with_stub_tools() {
   opts := BuildOptions{ vm_tool_path: strings.format(arena, "{}/bin", dir) }
   res := build_vm_recipe(arena, &r, &opts)
   testing.expect(res.ok, res.error)
-  testing.expect(bytes.equal(res.artifact_id, out), "the artifact is the disk path")
-  testing.expect(bytes.equal(read_text(arena, out), "QFI\xfbstub-overlay"), "the disk is what qemu-img wrote")
+  testing.expect(res.artifact_id == out, "the artifact is the disk path")
+  testing.expect(read_text(arena, out) == "QFI\xfbstub-overlay", "the disk is what qemu-img wrote")
   testing.expect(!fs.exists(strings.format(arena, "{}.partial", out)), "the partial disk was moved into place")
   testing.expect(contains(read_text(arena, emit), strings.format(arena, "ARTIFACT_ID = \"{}\"", out)), "output DCF names the disk")
   testing.expect(fs.exists(".draw/qemu-ok-seed/user-data"), "NoCloud user-data written")
   // The backing file is absolute, so the overlay does not resolve it from its own directory.
-  empty_e: []u8
-  cwd := process.current_directory(arena) catch empty_e
+  cwd := process.current_directory(arena) catch ""
   args := read_text(arena, log)
   testing.expect(contains(args, strings.format(arena, "create -f qcow2 -F qcow2 -b {}/{} {}.partial", cwd, rel_base, out)), args)
 }
@@ -153,7 +152,7 @@ fn test_qemu_later_step_failure_leaves_no_disk() {
   base := strings.format(arena, "{}/base.qcow2", dir)
   out := strings.format(arena, "{}/disk.qcow2", dir)
   log := strings.format(arena, "{}/qemu-img.log", dir)
-  _ = fs.write_all(base, "QFI\xfbbase") catch {}
+  _ = fs.write_text(base, "QFI\xfbbase") catch {}
 
   // qemu-img writes part of a disk, then fails.
   _ = write_stub_tool(strings.format(arena, "{}/fail/qemu-img", dir), "#!/bin/sh\nfor a in \"$@\"; do last=\"$a\"; done\nprintf 'QFI' > \"$last\"\necho 'qemu-img: disk full' >&2\nexit 1\n")
@@ -209,7 +208,7 @@ fn test_qemu_boot_succeeds_only_when_provisioning_reports_success() {
   img_log := strings.format(arena, "{}/qemu-img.log", dir)
   sys_log := strings.format(arena, "{}/qemu-system.log", dir)
   _ = fs.make_directory_all(dir) catch {}
-  _ = fs.write_all(base, "QFI\xfbbase") catch {}
+  _ = fs.write_text(base, "QFI\xfbbase") catch {}
   r := qemu_recipe(arena, "qemu-bootres", base, out, ", boot = true")
 
   // Each case: what the guest printed on its serial console, and whether the build succeeds.
@@ -229,7 +228,7 @@ fn test_qemu_boot_succeeds_only_when_provisioning_reports_success() {
     res := build_vm_recipe(arena, &r, &BuildOptions{ vm_tool_path: bin })
     if i == 0 {
       testing.expect(res.ok, res.error)
-      testing.expect(bytes.equal(read_text(arena, out), "QFI\xfbstub-overlay"), "the provisioned disk is moved into place")
+      testing.expect(read_text(arena, out) == "QFI\xfbstub-overlay", "the provisioned disk is moved into place")
       args := read_text(arena, sys_log)
       testing.expect(contains(args, "-serial file:.draw/qemu-bootres-serial.log") && contains(args, "-display none"), args)
       testing.expect(!contains(args, "-nographic"), "the serial console is not mixed into stdout")

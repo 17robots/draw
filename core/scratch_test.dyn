@@ -23,13 +23,12 @@ fn scratch_enter(arena: *mem.Arena, prefix: str) Scratch {
   empty_tmp := testing.TemporaryDirectory{}
   tmp := testing.temporary_directory(arena, prefix) catch empty_tmp
   testing.expect(tmp.active, "scratch directory created")
-  if !tmp.active { return Scratch{} }
-  empty: []u8
-  prev := process.current_directory(arena) catch empty
+  if !tmp.active { return .{} }
+  prev := process.current_directory(arena) catch ""
   moved := true
   process.set_current_directory(tmp.path) catch { moved = false }
   testing.expect(moved, "moved into the scratch directory")
-  return Scratch{ dir: tmp.path, prev_cwd: prev, tmp: tmp }
+  return .{ dir: tmp.path, prev_cwd: prev, tmp: tmp }
 }
 
 // Goes back to the previous working directory and removes the scratch directory.
@@ -47,7 +46,6 @@ fn scratch_path(arena: *mem.Arena, s: *const Scratch, rel: str) str {
 
 // The absolute path of `rel` under the working directory (a test's scratch directory).
 fn cwd_path(arena: *mem.Arena, rel: str) str {
-  empty: []u8
-  cwd := process.current_directory(arena) catch empty
+  cwd := process.current_directory(arena) catch ""
   return strings.format(arena, "{}/{}", cwd, rel)
 }

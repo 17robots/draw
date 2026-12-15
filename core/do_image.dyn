@@ -17,7 +17,6 @@
 // SPACES_SECRET_ACCESS_KEY). They are never passed to a tool, and every error is scrubbed of them
 // and of the presigned URL before it is reported.
 
-use "core/bytes"
 use "heap/container/array"
 use json "heap/encoding/json"
 use "heap/mem"
@@ -65,7 +64,7 @@ fn build_do_image(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const Bui
     spaces_secret: kit.env_or(arena, "SPACES_SECRET_ACCESS_KEY", ""),
   }
   problem := do_credentials_problem(arena, &creds)
-  if problem.len > 0 { return BuildResult{ ok: false, target: "do_image", error: problem } }
+  if problem.len > 0 { return .{ ok: false, target: "do_image", error: problem } }
   return bake_do_image(arena, recipe, opts, &creds, script, ctx_hash, tag_name)
 }
 
@@ -91,11 +90,10 @@ fn s3_uri_encode(arena: *mem.Arena, s: str, keep_slash: bool) str {
     if is_unreserved {
       strings.push_byte(&b, ch)
     } else {
-      esc: [3]u8 = ['%', hex_chars[(ch >> 4) & 0x0f], hex_chars[ch & 0x0f]]
-      strings.push(&b, esc[..])
+      strings.push_bytes(&b, ['%', hex_chars[(ch >> 4) & 0x0f], hex_chars[ch & 0x0f]])
     }
   }
-  return strings.bytes(&b)
+  return strings.text(&b)
 }
 
 fn spaces_object_path(arena: *mem.Arena, api: *const SpacesApi, key: str) str {
@@ -109,12 +107,12 @@ fn sigv4_authorization(arena: *mem.Arena, t: *const AmzTime, region: str, servic
   signed_b := strings.Builder{ arena: arena }
   for i in 0..headers.len {
     h := &headers[i]
-    strings.push_format(&canon_headers, "{}:{}\n", h.key, trim_ascii(h.value))
+    strings.push_format(&canon_headers, "{}:{}\n", h.key, strings.trim(h.value))
     if i > 0 { strings.push_byte(&signed_b, ';') }
     strings.push(&signed_b, h.key)
   }
-  signed := strings.bytes(&signed_b)
-  canon_req := strings.format(arena, "{}\n{}\n{}\n{}\n{}\n{}", method, path, canon_query, strings.bytes(&canon_headers), signed, payload_hash)
+  signed := strings.text(&signed_b)
+  canon_req := strings.format(arena, "{}\n{}\n{}\n{}\n{}\n{}", method, path, canon_query, strings.text(&canon_headers), signed, payload_hash)
   sig := sigv4_signature(arena, t, region, service, secret_key, canon_req)
   return strings.format(arena, "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}", access_key, sigv4_scope(arena, t, region, service), signed, sig)
 }
@@ -142,26 +140,51 @@ struct SpacesResp {
 fn spaces_request(arena: *mem.Arena, api: *const SpacesApi, method: str, key: str, query: str, body: []const u8) SpacesResp {
   t := amz_time_now(arena)
   path := spaces_object_path(arena, api, key)
-  canon_query := query
-  if query.len > 0 && !bytes.contains(query, "=") { canon_query = strings.format(arena, "{}=", query) }
-  payload_hash := sha256_hex(arena, body)
-  canon: [3]KvPair = [
-    KvPair{ key: "host", value: extract_host_from_url(api.endpoint) },
-    KvPair{ key: "x-amz-content-sha256", value: payload_hash },
-    KvPair{ key: "x-amz-date", value: t.amz_date },
-  ]
-  auth := sigv4_authorization(arena, &t, api.region, "s3", api.access_key, api.secret_key, method, path, canon_query, canon[..], payload_hash)
-  hdrs: [3]http.Header = [
-    http.Header{ name: "Authorization", value: auth },
-    http.Header{ name: "X-Amz-Content-Sha256", value: payload_hash },
-    http.Header{ name: "X-Amz-Date", value: t.amz_date },
-  ]
-  url := strings.format(arena, "{}{}", api.endpoint, path)
-  if query.len > 0 { url = strings.format(arena, "{}?{}", url, query) }
-  resp := native_http_do_pooled(arena, api.pool, method, url, hdrs[..], body, true, 300) catch {
-    return SpacesResp{ status: 0, body: "native HTTP request failed", ok: false }
+  canon_query := if query.len > 0 && !strings.contains(query, "=") {
+    strings.format(arena, "{}=", query)
+  } else {
+    query
   }
-  return SpacesResp{ status: resp.status, body: resp.body, etag: native_header(&resp, "ETag"), ok: resp.ok }
+  payload_hash := sha256_hex(arena, body)
+  auth := sigv4_authorization(
+    arena,
+    &t,
+    api.region,
+    "s3",
+    api.access_key,
+    api.secret_key,
+    method,
+    path,
+    canon_query,
+    [
+      .{ key: "host", value: extract_host_from_url(api.endpoint) },
+      .{ key: "x-amz-content-sha256", value: payload_hash },
+      .{ key: "x-amz-date", value: t.amz_date },
+    ],
+    payload_hash,
+  )
+  url := if query.len > 0 {
+    strings.format(arena, "{}{}?{}", api.endpoint, path, query)
+  } else {
+    strings.format(arena, "{}{}", api.endpoint, path)
+  }
+  resp := native_http_do_pooled(
+    arena,
+    api.pool,
+    method,
+    url,
+    [
+      .{ name: "Authorization", value: auth },
+      .{ name: "X-Amz-Content-Sha256", value: payload_hash },
+      .{ name: "X-Amz-Date", value: t.amz_date },
+    ],
+    body,
+    true,
+    300,
+  ) catch {
+    return .{ status: 0, body: "native HTTP request failed", ok: false }
+  }
+  return .{ status: resp.status, body: strings.from_bytes(resp.body), etag: native_header(&resp, "ETag"), ok: resp.ok }
 }
 
 // Whether a failed request is worth retrying: no answer, a timeout, throttling or a server error.
@@ -186,16 +209,15 @@ struct SpacesCall {
 fn spaces_call_step(arena: *mem.Arena, c: *SpacesCall) PollStep {
   r := spaces_request(arena, c.api, c.method, c.key, c.query, c.body)
   // CompleteMultipartUpload can answer 200 with an error document: that is a failure to retry.
-  if r.ok && !bytes.contains(r.body, "<Error>") {
+  if r.ok && !strings.contains(r.body, "<Error>") {
     c.etag = strings.clone(c.keep, r.etag)
     c.answer = strings.clone(c.keep, r.body)
-    return PollStep{ state: PollDone }
+    return .{ state: PollDone }
   }
-  if r.ok { return PollStep{ state: PollWaiting, detail: strings.format(arena, "{} answered with an error: {}", c.what, trim_ascii(r.body)) } }
+  if r.ok { return .{ state: PollWaiting, detail: strings.format(arena, "{} answered with an error: {}", c.what, strings.trim(r.body)) } }
   hr := HttpResp{ status: r.status, body: r.body, ok: r.ok }
   detail := http_failure_detail(arena, c.what, &hr)
-  if transient_status(r.status) { return PollStep{ state: PollWaiting, detail: detail } }
-  return PollStep{ state: PollFailed, detail: detail }
+  return .{ state: if transient_status(r.status) { PollWaiting } else { PollFailed }, detail: detail }
 }
 
 // Runs `c` until it succeeds ("" ), fails for good, or `deadline` passes (then the error says it
@@ -216,7 +238,7 @@ fn spaces_cleanup(arena: *mem.Arena, api: *const SpacesApi, key: str, query: str
   last: str = ""
   for attempt in 0..3 {
     if attempt > 0 { time.sleep(interval) }
-    r := spaces_request(arena, api, "DELETE", key, query, "")
+    r := spaces_request(arena, api, "DELETE", key, query, [])
     if r.ok || r.status == 404 { return "" }
     hr := HttpResp{ status: r.status, body: r.body, ok: r.ok }
     last = http_failure_detail(arena, what, &hr)
@@ -258,11 +280,11 @@ struct UploadOutcome {
 // multipart upload is aborted.
 fn spaces_upload(arena: *mem.Arena, api: *const SpacesApi, key: str, path: str, part_size: u64, wait: i64, interval: i64) UploadOutcome {
   info := fs.metadata(path) catch {
-    return UploadOutcome{ error: strings.format(arena, "cannot read the flattened disk '{}'", path) }
+    return .{ error: strings.format(arena, "cannot read the flattened disk '{}'", path) }
   }
   size := info.size
   f := fs.open(path) catch {
-    return UploadOutcome{ error: strings.format(arena, "cannot read the flattened disk '{}'", path) }
+    return .{ error: strings.format(arena, "cannot read the flattened disk '{}'", path) }
   }
   defer fs.close(&f)
   deadline := time.deadline_after(wait)
@@ -271,17 +293,17 @@ fn spaces_upload(arena: *mem.Arena, api: *const SpacesApi, key: str, path: str, 
     scratch := mem.arena_alloc(0)
     defer mem.arena_release(scratch)
     data := read_up_to(scratch, &f, size)
-    if data.len != size { return UploadOutcome{ error: strings.format(arena, "cannot read the flattened disk '{}'", path) } }
+    if data.len != size { return .{ error: strings.format(arena, "cannot read the flattened disk '{}'", path) } }
     c := SpacesCall{ api: api, method: "PUT", key: key, body: data, what: strings.format(arena, "Spaces PUT {}", key), keep: arena }
-    return UploadOutcome{ error: spaces_call(arena, &c, &deadline, wait, interval) }
+    return .{ error: spaces_call(arena, &c, &deadline, wait, interval) }
   }
 
   init := SpacesCall{ api: api, method: "POST", key: key, query: "uploads", what: "Spaces CreateMultipartUpload", keep: arena }
   why := spaces_call(arena, &init, &deadline, wait, interval)
-  if why.len > 0 { return UploadOutcome{ error: why } }
+  if why.len > 0 { return .{ error: why } }
   upload_id := extract_xml_tag(init.answer, "<UploadId>", "</UploadId>")
   if upload_id.len == 0 {
-    return UploadOutcome{ error: strings.format(arena, "Spaces CreateMultipartUpload returned no UploadId: {}", trim_ascii(init.answer)) }
+    return .{ error: strings.format(arena, "Spaces CreateMultipartUpload returned no UploadId: {}", strings.trim(init.answer)) }
   }
   id_q := url_encode_form(arena, upload_id)
   abort_q := strings.format(arena, "uploadId={}", id_q)
@@ -321,7 +343,7 @@ fn spaces_upload(arena: *mem.Arena, api: *const SpacesApi, key: str, path: str, 
       if perr.len > 0 { perr = strings.clone(arena, perr) }
     }
     if perr.len > 0 {
-      return UploadOutcome{ error: perr, cleanup: spaces_cleanup(arena, api, key, abort_q, "Spaces AbortMultipartUpload", interval) }
+      return .{ error: perr, cleanup: spaces_cleanup(arena, api, key, abort_q, "Spaces AbortMultipartUpload", interval) }
     }
     strings.push_format(&done, "<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>", part, etag)
     off += n
@@ -331,9 +353,9 @@ fn spaces_upload(arena: *mem.Arena, api: *const SpacesApi, key: str, path: str, 
   fin := SpacesCall{ api: api, method: "POST", key: key, query: abort_q, body: strings.bytes(&done), what: "Spaces CompleteMultipartUpload", keep: arena }
   why = spaces_call(arena, &fin, &deadline, wait, interval)
   if why.len > 0 {
-    return UploadOutcome{ error: why, cleanup: spaces_cleanup(arena, api, key, abort_q, "Spaces AbortMultipartUpload", interval) }
+    return .{ error: why, cleanup: spaces_cleanup(arena, api, key, abort_q, "Spaces AbortMultipartUpload", interval) }
   }
-  return UploadOutcome{}
+  return .{}
 }
 
 // --- DigitalOcean API ---
@@ -347,7 +369,7 @@ struct DoApi {
 
 // The numeric id of the image in a `POST /v2/images` answer, or "".
 fn do_image_id(arena: *mem.Arena, body: str) str {
-  doc := json.parse(arena, body) catch { return "" }
+  doc := json.parse_borrowed(arena, body) catch { return "" }
   img := json.get<*const json.Value>(doc, "image") catch { return "" }
   id := json.get<u64>(img, "id") catch { return "" }
   if id == 0 { return "" }
@@ -363,19 +385,19 @@ struct DoImageWait {
 // Only `available` is done; `deleted` / `retired`, or an `error_message`, fails the import.
 fn do_image_step(arena: *mem.Arena, w: *DoImageWait) PollStep {
   r := curl_request_pooled(arena, w.api.pool, "GET", w.image_url, w.api.headers, "")
-  if !r.ok { return PollStep{ state: PollWaiting, detail: http_failure_detail(arena, "DigitalOcean GET image", &r) } }
-  doc := json.parse(arena, r.body) catch { return PollStep{ state: PollWaiting, detail: "DigitalOcean GET image returned no image" } }
-  img := json.get<*const json.Value>(doc, "image") catch { return PollStep{ state: PollWaiting, detail: "DigitalOcean GET image returned no image" } }
+  if !r.ok { return .{ state: PollWaiting, detail: http_failure_detail(arena, "DigitalOcean GET image", &r) } }
+  doc := json.parse_borrowed(arena, r.body) catch { return .{ state: PollWaiting, detail: "DigitalOcean GET image returned no image" } }
+  img := json.get<*const json.Value>(doc, "image") catch { return .{ state: PollWaiting, detail: "DigitalOcean GET image returned no image" } }
   st := json.get<str>(img, "status") catch ""
   em := json.get<str>(img, "error_message") catch ""
-  if bytes.equal(st, "available") { return PollStep{ state: PollDone } }
-  if bytes.equal(st, "deleted") || bytes.equal(st, "retired") {
-    if em.len > 0 { return PollStep{ state: PollFailed, detail: strings.format(arena, "DigitalOcean image {} entered {} state: {}", w.image_id, st, em) } }
-    return PollStep{ state: PollFailed, detail: strings.format(arena, "DigitalOcean image {} entered {} state", w.image_id, st) }
+  if st == "available" { return .{ state: PollDone } }
+  if st == "deleted" || st == "retired" {
+    if em.len > 0 { return .{ state: PollFailed, detail: strings.format(arena, "DigitalOcean image {} entered {} state: {}", w.image_id, st, em) } }
+    return .{ state: PollFailed, detail: strings.format(arena, "DigitalOcean image {} entered {} state", w.image_id, st) }
   }
-  if em.len > 0 { return PollStep{ state: PollFailed, detail: strings.format(arena, "DigitalOcean image {} failed to import: {}", w.image_id, em) } }
-  if st.len == 0 { return PollStep{ state: PollWaiting, detail: "DigitalOcean GET image returned no status" } }
-  return PollStep{ state: PollWaiting, detail: strings.format(arena, "image status {}", st) }
+  if em.len > 0 { return .{ state: PollFailed, detail: strings.format(arena, "DigitalOcean image {} failed to import: {}", w.image_id, em) } }
+  if st.len == 0 { return .{ state: PollWaiting, detail: "DigitalOcean GET image returned no status" } }
+  return .{ state: PollWaiting, detail: strings.format(arena, "image status {}", st) }
 }
 
 // Deletes the image (tried up to three times; a 404 means it is already gone). "" when done.
@@ -414,20 +436,19 @@ fn do_failure(arena: *mem.Arena, secrets: []const str, why: str, cleaned: str, p
   } else {
     msg = strings.format(arena, "{}; cleanup failed: {}", why, strings.join(arena, left.items, "; "))
   }
-  return BuildResult{ ok: false, target: "do_image", error: scrub_secrets(arena, msg, secrets) }
+  return .{ ok: false, target: "do_image", error: scrub_secrets(arena, msg, secrets) }
 }
 
 // Flattens the overlay `src` (and its backing image) into the standalone compressed qcow2 `dst`.
 // Returns why it failed, or ""; a failure leaves no file at `dst`.
 fn qemu_flatten(arena: *mem.Arena, tools: *const QemuTools, src: str, dst: str, wait: i64) str {
   _ = fs.remove(dst) catch {}
-  args: [7][]const u8 = [tools.qimg, "convert", "-O", "qcow2", "-c", src, dst]
-  cap := process.capture(
+  cap := process.capture_text(
     arena,
     tools.qimg,
-    args[..],
-    process.Options{ environment: inherit_env(arena), group: true },
-    process.CaptureOptions{ timeout: wait, output_limit: 8192, error_limit: 8192 },
+    [tools.qimg, "convert", "-O", "qcow2", "-c", src, dst],
+    .{ environment: inherit_env(arena), group: true },
+    .{ timeout: wait, output_limit: 8192, error_limit: 8192 },
   ) catch {
     _ = fs.remove(dst) catch {}
     return "failed to run qemu-img convert"
@@ -438,7 +459,7 @@ fn qemu_flatten(arena: *mem.Arena, tools: *const QemuTools, src: str, dst: str, 
   }
   if !cap.exit.finished || cap.exit.code != 0 {
     _ = fs.remove(dst) catch {}
-    return strings.format(arena, "qemu-img convert failed: {}", trim_ascii(cap.errors))
+    return strings.format(arena, "qemu-img convert failed: {}", strings.trim(cap.errors))
   }
   if !fs.exists(dst) { return strings.format(arena, "qemu-img convert reported success but wrote no disk at '{}'", dst) }
   return ""
@@ -461,43 +482,44 @@ fn presign_expiry_secs(img_wait: i64) u32 {
 // The `POST /v2/images` body.
 fn do_import_body(arena: *mem.Arena, recipe: *const RecipeSpec, img_name: str, url: str) str {
   b := strings.Builder{ arena: arena }
-  strings.push(&b, strings.format(arena, "{{\"name\":{},\"url\":{},\"region\":{}", json.write_string(arena, img_name), json.write_string(arena, url), json.write_string(arena, recipe.vm.region)))
+  strings.push_format(&b, "{{\"name\":{},\"url\":{},\"region\":{}", json.write_string(arena, img_name), json.write_string(arena, url), json.write_string(arena, recipe.vm.region))
   if recipe.vm.distribution.len > 0 {
-    strings.push(&b, strings.format(arena, ",\"distribution\":{}", json.write_string(arena, recipe.vm.distribution)))
+    strings.push_format(&b, ",\"distribution\":{}", json.write_string(arena, recipe.vm.distribution))
   }
-  strings.push(&b, strings.format(arena, ",\"description\":{}", json.write_string(arena, strings.format(arena, "Baked by draw (recipe {}, hash {})", recipe.name, recipe.recipe_hash))))
+  strings.push_format(&b, ",\"description\":{}", json.write_string(arena, strings.format(arena, "Baked by draw (recipe {}, hash {})", recipe.name, recipe.recipe_hash)))
   strings.push(&b, ",\"tags\":[")
   for i in 0..recipe.tags.len {
     if i > 0 { strings.push(&b, ",") }
     strings.push(&b, json.write_string(arena, recipe.tags[i]))
   }
   strings.push(&b, "]}")
-  return strings.bytes(&b)
+  return strings.text(&b)
 }
 
 fn bake_do_image(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const BuildOptions, creds: *const DoCredentials, script: str, ctx_hash: str, tag_name: str) BuildResult {
   secrets: [3]str = [creds.token, creds.spaces_secret, creds.spaces_key]
-  out_disk := recipe.vm.output_path
-  if out_disk.len == 0 { out_disk = strings.format(arena, ".draw/{}-{}.qcow2", recipe.name, recipe.recipe_hash) }
-  no_problems: []const str
+  out_disk := if recipe.vm.output_path.len > 0 {
+    recipe.vm.output_path
+  } else {
+    strings.format(arena, ".draw/{}-{}.qcow2", recipe.name, recipe.recipe_hash)
+  }
   if !recipe.vm.boot {
-    return do_failure(arena, secrets[..], "target = do_image requires `vm.boot = true` (the provisioners run in a local QEMU boot before the disk is uploaded)", "nothing was built or uploaded", no_problems)
+    return do_failure(arena, secrets[..], "target = do_image requires `vm.boot = true` (the provisioners run in a local QEMU boot before the disk is uploaded)", "nothing was built or uploaded", [])
   }
   tools := QemuTools{}
   pre := qemu_preflight(arena, recipe, opts, "do_image", &tools)
-  if pre.len > 0 { return do_failure(arena, secrets[..], pre, "nothing was built or uploaded", no_problems) }
+  if pre.len > 0 { return do_failure(arena, secrets[..], pre, "nothing was built or uploaded", []) }
 
   prov_wait := cloud_wait(recipe, opts, DefaultProvisionWaitSecs)
   img_wait := cloud_wait(recipe, opts, DefaultImageWaitSecs)
   interval := cloud_poll_interval(opts)
-  part_size := opts.upload_part_size
-  if part_size == 0 { part_size = DefaultUploadPartSize }
+  part_size := if opts.upload_part_size != 0 { opts.upload_part_size } else { DefaultUploadPartSize }
 
   // 1. Bake the provisioned overlay in a local QEMU boot.
   overlay := strings.format(arena, "{}.overlay.partial", out_disk)
   why := qemu_bake_disk(arena, recipe, opts, &tools, script, overlay)
   if why.len > 0 {
-    return do_failure(arena, secrets[..], why, strings.format(arena, "nothing was uploaded and no disk was written to '{}'", out_disk), no_problems)
+    return do_failure(arena, secrets[..], why, strings.format(arena, "nothing was uploaded and no disk was written to '{}'", out_disk), [])
   }
 
   // 2. Flatten it into a standalone qcow2: DigitalOcean cannot read an overlay's backing file.
@@ -505,21 +527,20 @@ fn bake_do_image(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const Buil
   why = qemu_flatten(arena, &tools, overlay, partial, prov_wait)
   _ = fs.remove(overlay) catch {}
   if why.len > 0 {
-    return do_failure(arena, secrets[..], why, strings.format(arena, "nothing was uploaded and no disk was written to '{}'", out_disk), no_problems)
+    return do_failure(arena, secrets[..], why, strings.format(arena, "nothing was uploaded and no disk was written to '{}'", out_disk), [])
   }
   fs.rename(partial, out_disk) catch {
     _ = fs.remove(partial) catch {}
-    return do_failure(arena, secrets[..], strings.format(arena, "cannot move the flattened disk into place at '{}'", out_disk), "nothing was uploaded", no_problems)
+    return do_failure(arena, secrets[..], strings.format(arena, "cannot move the flattened disk into place at '{}'", out_disk), "nothing was uploaded", [])
   }
 
   // 3. Upload it to Spaces.
-  ep := trim_trailing_slash(recipe.vm.endpoint)
-  if ep.len == 0 { ep = "https://api.digitalocean.com" }
-  sp_region := recipe.vm.spaces_region
-  if sp_region.len == 0 { sp_region = recipe.vm.region }
-  sp_ep := trim_trailing_slash(recipe.vm.spaces_endpoint)
-  if sp_ep.len == 0 { sp_ep = strings.format(arena, "https://{}.digitaloceanspaces.com", sp_region) }
-  spaces_pool := native_http_pool_init(arena, true, 300, bytes.starts_with(sp_ep, "https://"))
+  ep_raw := trim_trailing_slash(recipe.vm.endpoint)
+  ep := if ep_raw.len > 0 { ep_raw } else { "https://api.digitalocean.com" }
+  sp_region := if recipe.vm.spaces_region.len > 0 { recipe.vm.spaces_region } else { recipe.vm.region }
+  sp_ep_raw := trim_trailing_slash(recipe.vm.spaces_endpoint)
+  sp_ep := if sp_ep_raw.len > 0 { sp_ep_raw } else { strings.format(arena, "https://{}.digitaloceanspaces.com", sp_region) }
+  spaces_pool := native_http_pool_init(arena, true, 300, strings.starts_with(sp_ep, "https://"))
   defer http.pool_close(&spaces_pool)
   spaces := SpacesApi{ endpoint: sp_ep, region: sp_region, bucket: recipe.vm.spaces_bucket, access_key: creds.spaces_key, secret_key: creds.spaces_secret, pool: &spaces_pool }
   // Unique per build, so concurrent builds of one recipe never share (or clean up) an object or an
@@ -531,8 +552,7 @@ fn bake_do_image(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const Buil
   if up.error.len > 0 {
     _ = fs.remove(out_disk) catch {}
     // A PUT that timed out may still have landed: delete the object whatever happened.
-    cleanup: [2]str = [up.cleanup, spaces_delete_object(arena, &spaces, key, interval)]
-    return do_failure(arena, secrets[..], up.error, "the uploaded object was deleted and no image was created", cleanup[..])
+    return do_failure(arena, secrets[..], up.error, "the uploaded object was deleted and no image was created", [up.cleanup, spaces_delete_object(arena, &spaces, key, interval)])
   }
 
   // 4. Import it from a presigned URL. The request is not retried: a lost answer may still have
@@ -540,30 +560,31 @@ fn bake_do_image(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const Buil
   t := amz_time_now(arena)
   url := s3_presign_get(arena, sp_ep, spaces_object_path(arena, &spaces, key), sp_region, creds.spaces_key, creds.spaces_secret, &t, presign_expiry_secs(img_wait))
   all_secrets: [4]str = [url, creds.token, creds.spaces_secret, creds.spaces_key]
-  do_hdrs: [2]KvPair = [
-    KvPair{ key: "Authorization", value: strings.format(arena, "Bearer {}", creds.token) },
-    KvPair{ key: "Content-Type", value: "application/json" },
-  ]
-  do_pool := native_http_pool_init(arena, true, 30, bytes.starts_with(ep, "https://"))
+  do_pool := native_http_pool_init(arena, true, 30, strings.starts_with(ep, "https://"))
   defer http.pool_close(&do_pool)
-  api := DoApi{ endpoint: ep, headers: do_hdrs[..], pool: &do_pool }
+  api := DoApi{
+    endpoint: ep,
+    headers: [
+      .{ key: "Authorization", value: strings.format(arena, "Bearer {}", creds.token) },
+      .{ key: "Content-Type", value: "application/json" },
+    ],
+    pool: &do_pool,
+  }
   r := curl_request_pooled(arena, api.pool, "POST", strings.format(arena, "{}/v2/images", ep), api.headers, do_import_body(arena, recipe, img_name, url))
   if !r.ok {
     _ = fs.remove(out_disk) catch {}
-    cleanup: [1]str = [spaces_delete_object(arena, &spaces, key, interval)]
     why2 := http_failure_detail(arena, "DigitalOcean POST /v2/images", &r)
     if r.status == 0 || r.status >= 500 {
       why2 = strings.format(arena, "{} (check the account for a stray image named {})", why2, img_name)
     }
-    return do_failure(arena, all_secrets[..], why2, "the uploaded object was deleted", cleanup[..])
+    return do_failure(arena, all_secrets[..], why2, "the uploaded object was deleted", [spaces_delete_object(arena, &spaces, key, interval)])
   }
   image_id := do_image_id(arena, r.body)
   if image_id.len == 0 {
     // Never report an image id DigitalOcean did not return.
     _ = fs.remove(out_disk) catch {}
-    cleanup: [1]str = [spaces_delete_object(arena, &spaces, key, interval)]
-    why3 := strings.format(arena, "DigitalOcean POST /v2/images returned no image id (check the account for a stray image named {}): {}", img_name, trim_ascii(r.body))
-    return do_failure(arena, all_secrets[..], why3, "the uploaded object was deleted", cleanup[..])
+    why3 := strings.format(arena, "DigitalOcean POST /v2/images returned no image id (check the account for a stray image named {}): {}", img_name, strings.trim(r.body))
+    return do_failure(arena, all_secrets[..], why3, "the uploaded object was deleted", [spaces_delete_object(arena, &spaces, key, interval)])
   }
 
   // 5. Only an `available` image is a result.
@@ -571,12 +592,12 @@ fn bake_do_image(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const Buil
   img := poll_until<DoImageWait>(arena, img_wait, interval, do_image_step, &w)
   if img.state != PollDone {
     _ = fs.remove(out_disk) catch {}
-    why4 := img.detail
-    if img.state == PollTimedOut {
-      why4 = strings.format(arena, "DigitalOcean image {} did not become available within {} (last: {})", image_id, describe_wait(arena, img_wait), img.detail)
+    why4 := if img.state == PollTimedOut {
+      strings.format(arena, "DigitalOcean image {} did not become available within {} (last: {})", image_id, describe_wait(arena, img_wait), img.detail)
+    } else {
+      img.detail
     }
-    cleanup: [2]str = [do_delete_image(arena, &api, image_id, interval), spaces_delete_object(arena, &spaces, key, interval)]
-    return do_failure(arena, all_secrets[..], why4, "the image and the uploaded object were deleted", cleanup[..])
+    return do_failure(arena, all_secrets[..], why4, "the image and the uploaded object were deleted", [do_delete_image(arena, &api, image_id, interval), spaces_delete_object(arena, &spaces, key, interval)])
   }
 
   // 6. The image no longer needs the upload.
@@ -602,8 +623,7 @@ fn bake_do_image(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const Buil
     if final.emitted_dcf_path.len > 0 {
       _ = fs.remove(final.emitted_dcf_path) catch {}
     }
-    cleanup: [2]str = [do_delete_image(arena, &api, image_id, interval), spaces_delete_object(arena, &spaces, key, interval)]
-    return do_failure(arena, all_secrets[..], final.error, strings.format(arena, "the image {} and the uploaded object were deleted", image_id), cleanup[..])
+    return do_failure(arena, all_secrets[..], final.error, strings.format(arena, "the image {} and the uploaded object were deleted", image_id), [do_delete_image(arena, &api, image_id, interval), spaces_delete_object(arena, &spaces, key, interval)])
   }
   return final
 }

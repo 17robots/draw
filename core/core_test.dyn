@@ -1,6 +1,6 @@
 // Unit tests for draw core: schema validation, multi-stage OCI rendering, Dockerfile import, VM cloud-init & hashing.
 
-use "core/bytes"
+use "heap/encoding/base64"
 use "heap/mem"
 use "heap/strings"
 use "std/fs"
@@ -16,7 +16,7 @@ fn test_parse_multistage_oci_recipe_and_render() {
 
   loaded := parse_recipe_source(arena, src, "demo.dcf")
   testing.expect(loaded.ok, loaded.error)
-  testing.expect(bytes.equal(loaded.recipe.name, "demo-api"), "name decoded")
+  testing.expect(loaded.recipe.name == "demo-api", "name decoded")
   testing.expect(loaded.recipe.stages.len == 2, "two stages decoded")
 
   cf := render_containerfile(arena, &loaded.recipe, "abcdef0123456789", &BuildOptions{})
@@ -35,13 +35,13 @@ fn test_render_hash_label_tracks_rendered_output() {
   cf := render_containerfile(arena, &loaded.recipe, "00112233aabbccdd", &BuildOptions{})
   want := containerfile_render_hash(arena, &loaded.recipe, "00112233aabbccdd", &BuildOptions{})
   label := strings.format(arena, "LABEL draw.render_hash=\"{}\"\n", want)
-  testing.expect(bytes.ends_with(cf, label), "render hash label is stamped last")
-  testing.expect(bytes.equal(want, containerfile_render_hash(arena, &loaded.recipe, "00112233aabbccdd", &BuildOptions{})), "render hash is deterministic")
-  testing.expect(!bytes.equal(want, containerfile_render_hash(arena, &loaded.recipe, "ffeeddccbbaa9988", &BuildOptions{})), "render hash covers the context label")
+  testing.expect(strings.ends_with(cf, label), "render hash label is stamped last")
+  testing.expect(want == containerfile_render_hash(arena, &loaded.recipe, "00112233aabbccdd", &BuildOptions{}), "render hash is deterministic")
+  testing.expect(want != containerfile_render_hash(arena, &loaded.recipe, "ffeeddccbbaa9988", &BuildOptions{}), "render hash covers the context label")
 
   other := parse_recipe_source(arena, "name = rh\ntarget = oci\nfrom = \"alpine:3.20\"\nrun = [\"echo two\"]\n", "rh.dcf")
   testing.expect(other.ok, other.error)
-  testing.expect(!bytes.equal(want, containerfile_render_hash(arena, &other.recipe, "00112233aabbccdd", &BuildOptions{})), "different rendered steps give a different render hash")
+  testing.expect(want != containerfile_render_hash(arena, &other.recipe, "00112233aabbccdd", &BuildOptions{}), "different rendered steps give a different render hash")
 }
 
 fn test_semantic_error_on_bad_copy_from_stage() {
@@ -62,7 +62,7 @@ fn test_dockerfile_import_roundtrips_cleanly() {
   loaded := parse_recipe_source(arena, dcf_text, "imported.dcf")
   testing.expect(loaded.ok, loaded.error)
   testing.expect(loaded.recipe.stages.len == 2, "imported 2 stages")
-  testing.expect(bytes.equal(loaded.recipe.stages[1].copy[0].from, "build"), "preserved multi-stage --from=build")
+  testing.expect(loaded.recipe.stages[1].copy[0].from == "build", "preserved multi-stage --from=build")
 }
 
 fn test_vm_aws_ami_recipe_and_provision_script() {
@@ -87,19 +87,19 @@ fn test_context_hash_excludes_output_dcf() {
   dir := sc.dir
   _ = fs.make_directory_all("generated") catch {}
 
-  _ = fs.write_all("msg.txt", "hello v1\n") catch {}
-  _ = fs.write_all("generated/image.dcf", "ARTIFACT_ID = \"aaa\"\n") catch {}
+  _ = fs.write_text("msg.txt", "hello v1\n") catch {}
+  _ = fs.write_text("generated/image.dcf", "ARTIFACT_ID = \"aaa\"\n") catch {}
   h1 := hash_context_dir_excluding(arena, dir, "./generated/image.dcf")
 
   // Rewriting generated/image.dcf must NOT change context hash
-  _ = fs.write_all("generated/image.dcf", "ARTIFACT_ID = \"bbb\"\n") catch {}
+  _ = fs.write_text("generated/image.dcf", "ARTIFACT_ID = \"bbb\"\n") catch {}
   h2 := hash_context_dir_excluding(arena, dir, "./generated/image.dcf")
-  testing.expect(bytes.equal(h1, h2), "output_dcf excluded from context hash")
+  testing.expect(h1 == h2, "output_dcf excluded from context hash")
 
   // Editing msg.txt MUST change context hash
-  _ = fs.write_all("msg.txt", "hello v2\n") catch {}
+  _ = fs.write_text("msg.txt", "hello v2\n") catch {}
   h3 := hash_context_dir_excluding(arena, dir, "./generated/image.dcf")
-  testing.expect(!bytes.equal(h1, h3), "source file edit changes context hash")
+  testing.expect(h1 != h3, "source file edit changes context hash")
 }
 
 fn test_drawignore_cache_mounts_secrets_and_digest() {
@@ -116,14 +116,14 @@ fn test_drawignore_cache_mounts_secrets_and_digest() {
   defer scratch_leave(arena, &sc)
   dir := sc.dir
   _ = fs.make_directory_all("target") catch {}
-  _ = fs.write_all(".drawignore", "*.env\n") catch {}
-  _ = fs.write_all("app.txt", "v1") catch {}
+  _ = fs.write_text(".drawignore", "*.env\n") catch {}
+  _ = fs.write_text("app.txt", "v1") catch {}
   h1 := hash_context_dir_with_ignores(arena, dir, "", loaded.recipe.ignore)
-  _ = fs.write_all("debug.log", "noise") catch {}
-  _ = fs.write_all("secret.env", "SECRET=1") catch {}
-  _ = fs.write_all("target/out.bin", "binary") catch {}
+  _ = fs.write_text("debug.log", "noise") catch {}
+  _ = fs.write_text("secret.env", "SECRET=1") catch {}
+  _ = fs.write_text("target/out.bin", "binary") catch {}
   h2 := hash_context_dir_with_ignores(arena, dir, "", loaded.recipe.ignore)
-  testing.expect(bytes.equal(h1, h2), "ignored files from .drawignore and recipe.ignore do not change context hash")
+  testing.expect(h1 == h2, "ignored files from .drawignore and recipe.ignore do not change context hash")
 }
 
 fn test_ordered_steps_and_relative_output_dcf() {
@@ -134,14 +134,14 @@ fn test_ordered_steps_and_relative_output_dcf() {
   loaded := parse_recipe_source(arena, src, "app/image.dcf")
   testing.expect(loaded.ok, loaded.error)
   cf := render_containerfile(arena, &loaded.recipe, "1234567890abcdef", &BuildOptions{})
-  i1 := bytes.find(cf, "COPY pkg.json /app/pkg.json") catch 999999
-  i2 := bytes.find(cf, "RUN echo install") catch 999999
-  i3 := bytes.find(cf, "COPY main.ts /app/main.ts") catch 999999
+  i1 := strings.find(cf, "COPY pkg.json /app/pkg.json") catch 999999
+  i2 := strings.find(cf, "RUN echo install") catch 999999
+  i3 := strings.find(cf, "COPY main.ts /app/main.ts") catch 999999
   testing.expect(i1 < i2 && i2 < i3 && i3 < 999999, "interleaved COPY -> RUN -> COPY order preserved")
 
   // Verify join_path resolves app + ../generated/image.dcf -> generated/image.dcf
   resolved := join_path(arena, "app", "../generated/image.dcf")
-  testing.expect(bytes.equal(resolved, "generated/image.dcf"), "relative ../ path normalized cleanly")
+  testing.expect(resolved == "generated/image.dcf", "relative ../ path normalized cleanly")
 }
 
 fn test_concise_shorthands_and_keyed_stages() {
@@ -152,20 +152,20 @@ fn test_concise_shorthands_and_keyed_stages() {
   single_src := "name = api\ntags = [\"localhost/api:dev\"]\nfrom = \"docker.io/library/python:3.12-slim\"\nworkdir = /app\ncopy = [\"requirements.txt .\", \"app.py .\"]\nrun = \"pip install -r requirements.txt\"\nexpose = 8000\ncmd = \"python app.py\"\nhealthcheck = \"curl -f http://localhost:8000/health\"\n"
   s1 := parse_recipe_source(arena, single_src, "single.dcf")
   testing.expect(s1.ok, s1.error)
-  testing.expect(s1.recipe.tags.len == 1 && bytes.equal(s1.recipe.tags[0], "localhost/api:dev"), "single tag shorthand")
-  testing.expect(s1.recipe.stages.len == 1 && bytes.equal(s1.recipe.stages[0].name, "main"), "single stage defaults to main")
+  testing.expect(s1.recipe.tags.len == 1 && s1.recipe.tags[0] == "localhost/api:dev", "single tag shorthand")
+  testing.expect(s1.recipe.stages.len == 1 && s1.recipe.stages[0].name == "main", "single stage defaults to main")
   testing.expect(s1.recipe.stages[0].expose.len == 1 && s1.recipe.stages[0].expose[0] == 8000, "single expose shorthand")
-  testing.expect(s1.recipe.stages[0].copy.len == 2 && bytes.equal(s1.recipe.stages[0].copy[0].src, "requirements.txt"), "copy string shorthand")
-  testing.expect(s1.recipe.stages[0].cmd.len == 2 && bytes.equal(s1.recipe.stages[0].cmd[0], "python") && bytes.equal(s1.recipe.stages[0].cmd[1], "app.py"), "cmd string split")
-  testing.expect(s1.recipe.stages[0].healthcheck.enabled && bytes.equal(s1.recipe.stages[0].healthcheck.cmd, "curl -f http://localhost:8000/health"), "healthcheck string shorthand")
+  testing.expect(s1.recipe.stages[0].copy.len == 2 && s1.recipe.stages[0].copy[0].src == "requirements.txt", "copy string shorthand")
+  testing.expect(s1.recipe.stages[0].cmd.len == 2 && s1.recipe.stages[0].cmd[0] == "python" && s1.recipe.stages[0].cmd[1] == "app.py", "cmd string split")
+  testing.expect(s1.recipe.stages[0].healthcheck.enabled && s1.recipe.stages[0].healthcheck.cmd == "curl -f http://localhost:8000/health", "healthcheck string shorthand")
 
   // 2. Multi-stage keyed map (`stages { builder { ... } runtime { ... } }`) + `builder:/out/app /app` copy + string steps
   multi_src := "name = go-app\ntags = [\"localhost/go-app:v1\"]\nstages {\n  builder {\n    from = \"docker.io/library/golang:1.23-alpine\"\n    workdir = /src\n    steps = [\n      { copy = \". .\" }\n      \"go build -o /out/app .\"\n    ]\n  }\n  runtime {\n    from = \"docker.io/library/alpine:3.20\"\n    copy = [\"builder:/out/app /usr/local/bin/app\"]\n    expose = [8080]\n    cmd = [\"/usr/local/bin/app\"]\n  }\n}\n"
   s2 := parse_recipe_source(arena, multi_src, "multi.dcf")
   testing.expect(s2.ok, s2.error)
   testing.expect(s2.recipe.stages.len == 2, "keyed stages count")
-  testing.expect(bytes.equal(s2.recipe.stages[0].name, "builder") && bytes.equal(s2.recipe.stages[1].name, "runtime"), "keyed stage names preserved in order")
-  testing.expect(bytes.equal(s2.recipe.stages[1].copy[0].from, "builder") && bytes.equal(s2.recipe.stages[1].copy[0].src, "/out/app") && bytes.equal(s2.recipe.stages[1].copy[0].dst, "/usr/local/bin/app"), "stage:src dst copy shorthand")
+  testing.expect(s2.recipe.stages[0].name == "builder" && s2.recipe.stages[1].name == "runtime", "keyed stage names preserved in order")
+  testing.expect(s2.recipe.stages[1].copy[0].from == "builder" && s2.recipe.stages[1].copy[0].src == "/out/app" && s2.recipe.stages[1].copy[0].dst == "/usr/local/bin/app", "stage:src dst copy shorthand")
   cf := render_containerfile(arena, &s2.recipe, "abcdef0123456789", &BuildOptions{})
   testing.expect(contains(cf, "COPY --from=builder /out/app /usr/local/bin/app"), "rendered multi-stage copy")
   testing.expect(contains(cf, "RUN go build -o /out/app ."), "rendered string step")
@@ -174,19 +174,19 @@ fn test_concise_shorthands_and_keyed_stages() {
   vm_src := "name = vm1\ntarget = qemu\nvm { base_image = \"./base.qcow2\" }\nprovisioners = [\n  \"apt-get update && apt-get install -y curl\"\n  { kind = podman }\n]\n"
   s3 := parse_recipe_source(arena, vm_src, "vm.dcf")
   testing.expect(s3.ok, s3.error)
-  testing.expect(s3.recipe.provisioners.len == 2 && bytes.equal(s3.recipe.provisioners[0].kind, "shell") && s3.recipe.provisioners[0].inline.len == 1, "vm string provisioner shorthand")
+  testing.expect(s3.recipe.provisioners.len == 2 && s3.recipe.provisioners[0].kind == "shell" && s3.recipe.provisioners[0].inline.len == 1, "vm string provisioner shorthand")
 }
 
-fn has_arg_pair(args: [][]const u8, flag: str, val: str) bool {
+fn has_arg_pair(args: []const str, flag: str, val: str) bool {
   for i in 0..args.len {
-    if bytes.equal(args[i], flag) && i + 1 < args.len && bytes.equal(args[i + 1], val) { return true }
+    if args[i] == flag && i + 1 < args.len && args[i + 1] == val { return true }
   }
   return false
 }
 
-fn has_arg(args: [][]const u8, flag: str) bool {
+fn has_arg(args: []const str, flag: str) bool {
   for a in args {
-    if bytes.equal(a, flag) { return true }
+    if a == flag { return true }
   }
   return false
 }
@@ -245,8 +245,7 @@ fn test_spdx_sbom_and_ed25519_sign_verify_tamper() {
   res.signature_path = sign_build_result(arena, loaded.recipe.name, &res, key_path) catch ""
   testing.expect(res.signature_path.len > 0 && fs.exists(res.signature_path), "Ed25519 signature written")
 
-  empty_b: []u8
-  sbom_txt := fs.read_all(arena, res.sbom_path, 256 * 1024) catch empty_b
+  sbom_txt := fs.read_text(arena, res.sbom_path) catch ""
   testing.expect(contains(sbom_txt, "\"spdxVersion\":\"SPDX-2.3\""), "standard SPDX-2.3 version")
   testing.expect(contains(sbom_txt, "\"SPDXRef-DOCUMENT\""), "SPDX document ID")
   testing.expect(contains(sbom_txt, "\"SPDXRef-Artifact\""), "SPDX artifact package")
@@ -262,7 +261,7 @@ fn test_spdx_sbom_and_ed25519_sign_verify_tamper() {
   testing.expect(!bad_key_vr.ok, "wrong Ed25519 public key must fail verification")
 
   // Tamper 1 byte in SBOM -> must be detected!
-  _ = fs.write_all(res.sbom_path, strings.format(arena, "{} ", sbom_txt)) catch {}
+  _ = fs.write_text(res.sbom_path, strings.format(arena, "{} ", sbom_txt)) catch {}
   tamper_vr := verify_signature_file(arena, res.signature_path, pub_path, true)
   testing.expect(!tamper_vr.ok, "tampered SBOM must fail digest verification")
 }
@@ -281,8 +280,7 @@ fn test_bake_parallel_waves_and_cycle_detection() {
   testing.expect(plan.waves[1].target_indices.len == 2, "wave 1 runs api & worker in parallel")
 
   // Filtered target pulls in transitive dependency `base`
-  sel: [1]str = ["api"]
-  fplan := plan_bake_waves(arena, &loaded.bake, sel[..])
+  fplan := plan_bake_waves(arena, &loaded.bake, ["api"])
   testing.expect(fplan.ok && fplan.waves.len == 2 && fplan.waves[1].target_indices.len == 1, "filtered target pulls dependency")
 
   // Cycle detection
@@ -306,7 +304,7 @@ fn test_vm_cloud_init_user_data_runs_the_builder_wrapper() {
   testing.expect(contains(ud, "#cloud-config"), "NoCloud cloud-config header")
   testing.expect(contains(ud, "poweroff"), "cloud-init auto-poweroff after baking")
   testing.expect(contains(ud, "/var/lib/draw/build.sh"), "runs the builder wrapper")
-  wrapper_b64 := base64.encode(arena, render_cloud_builder_script(arena, render_vm_provision_script(arena, &loaded.recipe), false))
+  wrapper_b64 := base64.encode_str(arena, render_cloud_builder_script(arena, render_vm_provision_script(arena, &loaded.recipe), false))
   testing.expect(contains(ud, wrapper_b64), "the wrapper reports the provisioning result on the serial console")
 }
 
@@ -318,20 +316,20 @@ fn test_verify_checks_and_oci_ref_parsing() {
   loaded := parse_recipe_source(arena, src, "ver.dcf")
   testing.expect(loaded.ok, loaded.error)
   testing.expect(loaded.recipe.verify.len == 3, "decoded 3 verify checks")
-  testing.expect(bytes.equal(loaded.recipe.verify[0].cmd, "echo ok") && loaded.recipe.verify[0].expect_exit == 0, "string shorthand verify")
-  testing.expect(bytes.equal(loaded.recipe.verify[1].expect, "1.0"), "verify expect substring")
+  testing.expect(loaded.recipe.verify[0].cmd == "echo ok" && loaded.recipe.verify[0].expect_exit == 0, "string shorthand verify")
+  testing.expect(loaded.recipe.verify[1].expect == "1.0", "verify expect substring")
   testing.expect(loaded.recipe.verify[2].expect_exit == 1, "verify expect_exit=1")
 
   p1 := parse_oci_ref(arena, "127.0.0.1:5000/org/ver-app:v1", false)
-  testing.expect(p1.ok && bytes.equal(p1.scheme, "http") && bytes.equal(p1.registry, "127.0.0.1:5000") && bytes.equal(p1.repo, "org/ver-app") && bytes.equal(p1.sig_tag, "v1.sig"), "parse local OCI ref")
+  testing.expect(p1.ok && p1.scheme == "http" && p1.registry == "127.0.0.1:5000" && p1.repo == "org/ver-app" && p1.sig_tag == "v1.sig", "parse local OCI ref")
 
   p2 := parse_oci_ref(arena, "ghcr.io/17robots/app@sha256:abcdef1234", true)
-  testing.expect(p2.ok && bytes.equal(p2.scheme, "https") && bytes.equal(p2.sig_tag, "sha256-abcdef1234.sig"), "parse digest OCI ref")
+  testing.expect(p2.ok && p2.scheme == "https" && p2.sig_tag == "sha256-abcdef1234.sig", "parse digest OCI ref")
 
   // Container-to-VM baking (`vm.from_oci`) renders podman pull + systemd unit
   vm_src := "name = vm-oci\ntarget = qemu\nvm { base_image = \"/tmp/base.qcow2\", from_oci = \"ghcr.io/17robots/app:v1\" }\n"
   vm_loaded := parse_recipe_source(arena, vm_src, "vm_oci.dcf")
-  testing.expect(vm_loaded.ok && bytes.equal(vm_loaded.recipe.vm.from_oci, "ghcr.io/17robots/app:v1"), vm_loaded.error)
+  testing.expect(vm_loaded.ok && vm_loaded.recipe.vm.from_oci == "ghcr.io/17robots/app:v1", vm_loaded.error)
   vscript := render_vm_provision_script(arena, &vm_loaded.recipe)
   testing.expect(contains(vscript, "podman pull 'ghcr.io/17robots/app:v1'") && contains(vscript, "draw-app.service"), "from_oci bakes podman pull + systemd service")
 }
@@ -352,15 +350,14 @@ fn test_cyclonedx_sbom_and_prune() {
   res := BuildResult{ ok: true, target: "oci", primary_tag: "ghcr.io/17robots/cdx-app:v1", recipe_hash: loaded.recipe.recipe_hash, context_hash: "ctx123" }
   sb := write_cyclonedx_sbom(arena, &loaded.recipe, &res, sbom_out, false)
   testing.expect(sb.ok && sb.components == 2 && sb.sha256.len == 64, sb.error)
-  empty_b: []u8
-  raw := fs.read_all(arena, sbom_out, 65536) catch empty_b
+  raw := fs.read_text(arena, sbom_out) catch ""
   testing.expect(contains(raw, "\"bomFormat\":\"CycloneDX\"") && contains(raw, "\"specVersion\":\"1.5\""), "valid CycloneDX 1.5 header")
   testing.expect(contains(raw, "pkg:oci/docker.io/library/alpine:3.20"), "stage base image purl present")
 
   // Test prune_draw_dir removes scratch Containerfile, preserves .sig.json, and trims history.log
-  _ = fs.write_all("prune/old.Containerfile", "FROM alpine\n") catch {}
-  _ = fs.write_all("prune/keep.sig.json", "{}") catch {}
-  _ = fs.write_all("prune/history.log", "1 a\n2 b\n3 c\n4 d\n") catch {}
+  _ = fs.write_text("prune/old.Containerfile", "FROM alpine\n") catch {}
+  _ = fs.write_text("prune/keep.sig.json", "{}") catch {}
+  _ = fs.write_text("prune/history.log", "1 a\n2 b\n3 c\n4 d\n") catch {}
   pr := prune_draw_dir(arena, prune_dir, 2, false)
   testing.expect(pr.files_removed == 1 && pr.history_trimmed == 2, "prune removed 1 scratch file and trimmed 2 history lines")
   testing.expect(!fs.exists("prune/old.Containerfile") && fs.exists("prune/keep.sig.json"), "scratch removed and signature kept")
@@ -389,8 +386,7 @@ fn test_dsse_slsa_provenance_and_sbom_policy() {
   res.provenance_path = ".draw/slsa-unit.slsa.intoto.json"
   testing.expect(fs.exists(res.provenance_path), "DSSE SLSA v1.0 provenance file written")
 
-  empty_b: []u8
-  prov_raw := fs.read_all(arena, res.provenance_path, 256 * 1024) catch empty_b
+  prov_raw := fs.read_text(arena, res.provenance_path) catch ""
   testing.expect(contains(prov_raw, "\"payloadType\":\"application/vnd.in-toto+json\""), "DSSE payloadType present")
   testing.expect(contains(prov_raw, "\"signatures\":[{\"keyid\":\"sha256:"), "DSSE keyid signature present")
 
@@ -398,7 +394,7 @@ fn test_dsse_slsa_provenance_and_sbom_policy() {
   vr := verify_slsa_provenance_file(arena, res.provenance_path, pub_path, true)
   testing.expect(vr.ok && vr.slsa_verified && vr.sbom_verified, vr.error)
   // A RepoDigests-style `repo@sha256:<hex>` digest becomes the subject digest itself.
-  testing.expect(bytes.equal(vr.digest, TestDigest), "SLSA subject is the image digest, not a hash of the tag")
+  testing.expect(vr.digest == TestDigest, "SLSA subject is the image digest, not a hash of the tag")
   vr_auto := verify_signature_file(arena, res.provenance_path, pub_path, true)
   testing.expect(vr_auto.ok && vr_auto.slsa_verified, vr_auto.error)
 
@@ -409,8 +405,8 @@ fn test_dsse_slsa_provenance_and_sbom_policy() {
   testing.expect(!bad_vr.ok, "wrong public key must fail DSSE SLSA verification")
 
   // Tampered SBOM detected via resolvedDependencies digest
-  sbom_txt := fs.read_all(arena, res.sbom_path, 256 * 1024) catch empty_b
-  _ = fs.write_all(res.sbom_path, strings.format(arena, "{} ", sbom_txt)) catch {}
+  sbom_txt := fs.read_text(arena, res.sbom_path) catch ""
+  _ = fs.write_text(res.sbom_path, strings.format(arena, "{} ", sbom_txt)) catch {}
   t_vr := verify_slsa_provenance_file(arena, res.provenance_path, pub_path, true)
   testing.expect(!t_vr.ok, "tampered resolvedDependency SBOM must fail SLSA verification")
 
@@ -435,25 +431,25 @@ fn test_os_package_scan_and_purls() {
   defer mem.arena_release(arena)
 
   apk := parse_package_scan(arena, "os|alpine|3.20.3\napk|musl|1.2.5-r0|x86_64|\napk|busybox|1.36.1-r29|x86_64|\n")
-  testing.expect(bytes.equal(apk.os_id, "alpine") && bytes.equal(apk.os_version, "3.20.3"), "os-release parsed")
+  testing.expect(apk.os_id == "alpine" && apk.os_version == "3.20.3", "os-release parsed")
   testing.expect(apk.packages.len == 2, "two apk packages")
-  testing.expect(bytes.equal(apk.packages[0].name, "musl") && bytes.equal(apk.packages[0].version, "1.2.5-r0"), "name and version kept separate")
+  testing.expect(apk.packages[0].name == "musl" && apk.packages[0].version == "1.2.5-r0", "name and version kept separate")
   testing.expect(
-    bytes.equal(os_package_purl(arena, &apk, &apk.packages[0]), "pkg:apk/alpine/musl@1.2.5-r0?arch=x86_64&distro=alpine-3.20.3"),
+    os_package_purl(arena, &apk, &apk.packages[0]) == "pkg:apk/alpine/musl@1.2.5-r0?arch=x86_64&distro=alpine-3.20.3",
     "apk purl matches scanner format",
   )
 
   // Debian epochs (`1:`) and `+` must be percent-encoded in purls.
   deb := parse_package_scan(arena, "os|debian|12\ndeb|libc6|2.36-9+deb12u4|amd64|\ndeb|login|1:4.13+dfsg1-1|amd64|\n")
   testing.expect(
-    bytes.equal(os_package_purl(arena, &deb, &deb.packages[1]), "pkg:deb/debian/login@1%3A4.13%2Bdfsg1-1?arch=amd64&distro=debian-12"),
+    os_package_purl(arena, &deb, &deb.packages[1]) == "pkg:deb/debian/login@1%3A4.13%2Bdfsg1-1?arch=amd64&distro=debian-12",
     "deb purl escapes epoch and plus",
   )
 
   rpm := parse_package_scan(arena, "os|rocky|9.4\nrpm|bash|5.1.8-9.el9|x86_64|(none)\nrpm|openssl|3.0.7-27.el9|x86_64|1\n")
   testing.expect(rpm.packages[0].epoch.len == 0, "rpm (none) epoch dropped")
   testing.expect(
-    bytes.equal(os_package_purl(arena, &rpm, &rpm.packages[1]), "pkg:rpm/rocky/openssl@3.0.7-27.el9?arch=x86_64&distro=rocky-9.4&epoch=1"),
+    os_package_purl(arena, &rpm, &rpm.packages[1]) == "pkg:rpm/rocky/openssl@3.0.7-27.el9?arch=x86_64&distro=rocky-9.4&epoch=1",
     "rpm purl carries epoch",
   )
 
@@ -476,8 +472,7 @@ fn test_spdx_sbom_lists_scanned_packages_and_stays_signed() {
   scan := parse_package_scan(arena, "os|alpine|3.20.3\napk|musl|1.2.5-r0|x86_64|\n")
   res.sbom_path = write_sbom(arena, &loaded.recipe, &res, &scan)
 
-  empty_b: []u8
-  txt := fs.read_all(arena, res.sbom_path, 256 * 1024) catch empty_b
+  txt := fs.read_text(arena, res.sbom_path) catch ""
   testing.expect(contains(txt, "\"SPDXRef-OS\""), "SPDX has OS package")
   testing.expect(contains(txt, "\"referenceLocator\":\"pkg:apk/alpine/musl@1.2.5-r0?arch=x86_64&distro=alpine-3.20.3\""), "SPDX package carries purl")
   testing.expect(contains(txt, "\"relatedSpdxElement\":\"SPDXRef-Package-0\""), "artifact CONTAINS package")
@@ -496,7 +491,7 @@ fn test_recipe_sbom_gate() {
   sc := scratch_enter(arena, "draw-sbom-gate-test")
   defer scratch_leave(arena, &sc)
   path := "gated.dcf"
-  _ = fs.write_all(
+  _ = fs.write_text(
     path,
     "name = \"gated\"\nfrom = \"alpine:3.20\"\nsbom = {\n  deny = [\"busybox\", \"pkg:apk/alpine/openssl@1.\"]\n  max_components = 3\n  require_packages = true\n}\n",
   ) catch {}
@@ -533,13 +528,13 @@ fn test_cmd_string_is_split_into_words_or_run_by_a_shell() {
   words := split_cmd_string(arena, "  /bin/app --name \"a b\"\t'c \"d\"' \"x\\\"y\" ")
   testing.expect(words.len == 5, strings.format(arena, "five words, got {}", words.len))
   if words.len == 5 {
-    testing.expect(bytes.equal(words[0], "/bin/app") && bytes.equal(words[1], "--name"), words[0])
-    testing.expect(bytes.equal(words[2], "a b"), "double quotes keep spaces")
-    testing.expect(bytes.equal(words[3], "c \"d\""), "single quotes keep double quotes")
-    testing.expect(bytes.equal(words[4], "x\"y"), "a backslash escapes a double quote")
+    testing.expect(words[0] == "/bin/app" && words[1] == "--name", words[0])
+    testing.expect(words[2] == "a b", "double quotes keep spaces")
+    testing.expect(words[3] == "c \"d\"", "single quotes keep double quotes")
+    testing.expect(words[4] == "x\"y", "a backslash escapes a double quote")
   }
   shell := split_cmd_string(arena, "nginx -g 'daemon off;'")
-  testing.expect(shell.len == 3 && bytes.equal(shell[0], "sh") && bytes.equal(shell[1], "-c") && bytes.equal(shell[2], "nginx -g 'daemon off;'"), "shell syntax runs under sh -c")
+  testing.expect(shell.len == 3 && shell[0] == "sh" && shell[1] == "-c" && shell[2] == "nginx -g 'daemon off;'", "shell syntax runs under sh -c")
   testing.expect(split_cmd_string(arena, "echo $HOME").len == 3, "$ needs a shell")
   testing.expect(split_cmd_string(arena, " \t ").len == 0, "blank is no command")
 }
@@ -548,12 +543,12 @@ fn test_shell_single_quote_escaping_and_url_parts() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
 
-  testing.expect(bytes.equal(sh_escape_sq(arena, "it's"), "it'\\''s"), "a single quote closes, escapes and reopens")
-  testing.expect(bytes.equal(sh_escape_sq(arena, "a b$c"), "a b$c"), "nothing else changes inside single quotes")
+  testing.expect(sh_escape_sq(arena, "it's") == "it'\\''s", "a single quote closes, escapes and reopens")
+  testing.expect(sh_escape_sq(arena, "a b$c") == "a b$c", "nothing else changes inside single quotes")
 
-  testing.expect(bytes.equal(extract_host_from_url("https://ec2.us-east-1.amazonaws.com:8443/x/y"), "ec2.us-east-1.amazonaws.com:8443"), "host keeps its port")
-  testing.expect(bytes.equal(extract_path_from_url("https://ec2.us-east-1.amazonaws.com:8443/x/y"), "/x/y"), "path")
-  testing.expect(bytes.equal(extract_host_from_url("http://127.0.0.1:9"), "127.0.0.1:9") && bytes.equal(extract_path_from_url("http://127.0.0.1:9"), "/"), "no path is /")
+  testing.expect(extract_host_from_url("https://ec2.us-east-1.amazonaws.com:8443/x/y") == "ec2.us-east-1.amazonaws.com:8443", "host keeps its port")
+  testing.expect(extract_path_from_url("https://ec2.us-east-1.amazonaws.com:8443/x/y") == "/x/y", "path")
+  testing.expect(extract_host_from_url("http://127.0.0.1:9") == "127.0.0.1:9" && extract_path_from_url("http://127.0.0.1:9") == "/", "no path is /")
 }
 
 fn test_errors_are_scrubbed_of_every_secret() {
@@ -562,6 +557,6 @@ fn test_errors_are_scrubbed_of_every_secret() {
 
   secrets: [3]str = ["tok-1", "", "s3cr3t"]
   out := scrub_secrets(arena, "auth tok-1 failed for s3cr3t (tok-1)", secrets[..])
-  testing.expect(bytes.equal(out, "auth <redacted> failed for <redacted> (<redacted>)"), out)
-  testing.expect(bytes.equal(scrub_secrets(arena, "plain", secrets[..]), "plain"), "an empty secret replaces nothing")
+  testing.expect(out == "auth <redacted> failed for <redacted> (<redacted>)", out)
+  testing.expect(scrub_secrets(arena, "plain", secrets[..]) == "plain", "an empty secret replaces nothing")
 }

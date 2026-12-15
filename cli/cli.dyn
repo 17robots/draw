@@ -1,10 +1,10 @@
 // Draw CLI: DCF-native container & golden VM image baker (Dockerfile + Packer replacement).
 // Entry point, command dispatch, usage/completions, schema installation, and CLI flag helpers.
 
-use "core/bytes"
 use "core/slice"
 use "heap/container/array"
 use "heap/mem"
+use "heap/strings"
 use "std/console"
 use core "../core"
 use kit "../deps/kit"
@@ -14,7 +14,7 @@ use schemas "../schemas"
 // later release unless SHA256SUMS.txt.minisig verifies against kit's release keys.
 const SelfUpdateMinSigned: str = "0.13.3"
 
-pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
+pub fn run(arena: *mem.Arena, args: []const str) i32 {
   if args.len < 2 {
     print_usage()
     return 0
@@ -22,37 +22,40 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   cmd := args[1]
   rest := args[2..]
 
-  if bytes.equal(cmd, "help") || bytes.equal(cmd, "-h") || bytes.equal(cmd, "--help") {
+  if cmd == "help" || cmd == "-h" || cmd == "--help" {
     print_usage()
     return 0
   }
-  if bytes.equal(cmd, "version") || bytes.equal(cmd, "--version") || bytes.equal(cmd, "-V") {
+  if cmd == "version" || cmd == "--version" || cmd == "-V" {
     console.println("draw {}", core.draw_version())
     return 0
   }
-  if bytes.equal(cmd, "completions") { return cmd_completions(arena, rest) }
-  if bytes.equal(cmd, "self-update") {
+  if cmd == "completions" { return cmd_completions(arena, rest) }
+  if cmd == "self-update" {
     return kit.run_self_update(arena, "17robots/draw", "draw", core.draw_version(), SelfUpdateMinSigned, rest, "")
   }
-  if bytes.equal(cmd, "schemas") { return cmd_schemas(arena, rest) }
+  if cmd == "schemas" { return cmd_schemas(arena, rest) }
   ensure_draw_schemas(arena)
-  if bytes.equal(cmd, "init") { return cmd_init(arena, rest) }
-  if bytes.equal(cmd, "import") { return cmd_import(arena, rest) }
-  if bytes.equal(cmd, "validate") { return cmd_validate(arena, rest) }
-  if bytes.equal(cmd, "render") { return cmd_render(arena, rest) }
-  if bytes.equal(cmd, "build") { return cmd_build(arena, rest) }
-  if bytes.equal(cmd, "bake") { return cmd_bake(arena, rest) }
-  if bytes.equal(cmd, "sign") { return cmd_sign(arena, rest) }
-  if bytes.equal(cmd, "verify") { return cmd_verify(arena, rest) }
-  if bytes.equal(cmd, "sbom") { return cmd_sbom(arena, rest) }
-  if bytes.equal(cmd, "prune") { return cmd_prune(arena, rest) }
-  if bytes.equal(cmd, "watch") { return cmd_watch(arena, rest) }
-  if bytes.equal(cmd, "inspect") { return cmd_inspect(arena, rest) }
-  if bytes.equal(cmd, "history") { return cmd_history(arena, rest) }
-
-  console.eprintln("error: unknown command '{}'", cmd)
-  print_usage()
-  return 2
+  return case cmd {
+    "init" => cmd_init(arena, rest)
+    "import" => cmd_import(arena, rest)
+    "validate" => cmd_validate(arena, rest)
+    "render" => cmd_render(arena, rest)
+    "build" => cmd_build(arena, rest)
+    "bake" => cmd_bake(arena, rest)
+    "sign" => cmd_sign(arena, rest)
+    "verify" => cmd_verify(arena, rest)
+    "sbom" => cmd_sbom(arena, rest)
+    "prune" => cmd_prune(arena, rest)
+    "watch" => cmd_watch(arena, rest)
+    "inspect" => cmd_inspect(arena, rest)
+    "history" => cmd_history(arena, rest)
+    _ => {
+      console.eprintln("error: unknown command '{}'", cmd)
+      print_usage()
+      break 2
+    }
+  }
 }
 
 fn print_usage() {
@@ -78,87 +81,84 @@ fn print_usage() {
   console.println("  draw self-update [VERSION] [--check] [--force]                   Upgrade draw to the latest release")
 }
 
-fn cmd_completions(arena: *mem.Arena, args: [][]const u8) i32 {
-  cmds: [18]kit.CompletionCmd = [
-    kit.CompletionCmd{ name: "init", desc: "Scaffold a starter recipe" },
-    kit.CompletionCmd{ name: "import", desc: "Convert Dockerfile to image.dcf" },
-    kit.CompletionCmd{ name: "schemas", desc: "Install DCF schemas for dcf lsp" },
-    kit.CompletionCmd{ name: "validate", desc: "Validate recipe and stage graph" },
-    kit.CompletionCmd{ name: "render", desc: "Print compiled Containerfile or cloud-init" },
-    kit.CompletionCmd{ name: "build", desc: "Build an OCI or golden VM image" },
-    kit.CompletionCmd{ name: "bake", desc: "Build multiple recipes in parallel waves" },
-    kit.CompletionCmd{ name: "sign", desc: "Sign built image digest and SLSA provenance" },
-    kit.CompletionCmd{ name: "verify", desc: "Verify Ed25519 signature or SLSA provenance" },
-    kit.CompletionCmd{ name: "sbom", desc: "Generate CycloneDX 1.5 SBOM and policy gate" },
-    kit.CompletionCmd{ name: "prune", desc: "Clean stale .draw scratch files and history" },
-    kit.CompletionCmd{ name: "watch", desc: "Rebuild automatically on change" },
-    kit.CompletionCmd{ name: "inspect", desc: "Show hashes and cache status" },
-    kit.CompletionCmd{ name: "history", desc: "Show past builds" },
-    kit.CompletionCmd{ name: "completions", desc: "Print shell tab-completion script" },
-    kit.CompletionCmd{ name: "version", desc: "Print version" },
-    kit.CompletionCmd{ name: "self-update", desc: "Upgrade draw to the latest release" },
-    kit.CompletionCmd{ name: "help", desc: "Show help" },
-  ]
-  flags: [31]str = [
-    "--target",
-    "-o",
-    "--out",
-    "--name",
-    "--arg",
-    "--secret",
-    "--platform",
-    "--cache-from",
-    "--cache-to",
-    "--builder",
-    "--emit-dcf",
-    "--push",
-    "--sign",
-    "--key",
-    "--pub",
-    "--provenance",
-    "--skip-sbom",
-    "--no-cache",
-    "--dry-run",
-    "--allow-unenforced-policy",
-    "--no-tls-verify",
-    "--no-inspect",
-    "--deny-pkg",
-    "--max-components",
-    "--require-packages",
-    "--keep",
-    "--images",
-    "--interval",
-    "--once",
-    "--check",
-    "--force",
-  ]
+fn cmd_completions(arena: *mem.Arena, args: []const str) i32 {
   spec := kit.CompletionSpec{
     tool: "draw",
-    commands: cmds[..],
-    flags: flags[..],
+    commands: [
+      .{ name: "init", desc: "Scaffold a starter recipe" },
+      .{ name: "import", desc: "Convert Dockerfile to image.dcf" },
+      .{ name: "schemas", desc: "Install DCF schemas for dcf lsp" },
+      .{ name: "validate", desc: "Validate recipe and stage graph" },
+      .{ name: "render", desc: "Print compiled Containerfile or cloud-init" },
+      .{ name: "build", desc: "Build an OCI or golden VM image" },
+      .{ name: "bake", desc: "Build multiple recipes in parallel waves" },
+      .{ name: "sign", desc: "Sign built image digest and SLSA provenance" },
+      .{ name: "verify", desc: "Verify Ed25519 signature or SLSA provenance" },
+      .{ name: "sbom", desc: "Generate CycloneDX 1.5 SBOM and policy gate" },
+      .{ name: "prune", desc: "Clean stale .draw scratch files and history" },
+      .{ name: "watch", desc: "Rebuild automatically on change" },
+      .{ name: "inspect", desc: "Show hashes and cache status" },
+      .{ name: "history", desc: "Show past builds" },
+      .{ name: "completions", desc: "Print shell tab-completion script" },
+      .{ name: "version", desc: "Print version" },
+      .{ name: "self-update", desc: "Upgrade draw to the latest release" },
+      .{ name: "help", desc: "Show help" },
+    ],
+    flags: [
+      "--target",
+      "-o",
+      "--out",
+      "--name",
+      "--arg",
+      "--secret",
+      "--platform",
+      "--cache-from",
+      "--cache-to",
+      "--builder",
+      "--emit-dcf",
+      "--push",
+      "--sign",
+      "--key",
+      "--pub",
+      "--provenance",
+      "--skip-sbom",
+      "--no-cache",
+      "--dry-run",
+      "--allow-unenforced-policy",
+      "--no-tls-verify",
+      "--no-inspect",
+      "--deny-pkg",
+      "--max-components",
+      "--require-packages",
+      "--keep",
+      "--images",
+      "--interval",
+      "--once",
+      "--check",
+      "--force",
+    ],
   }
   return kit.run_completions_cmd(arena, &spec, args)
 }
 
-fn flag_or(args: [][]const u8, flag: str, fallback: str) str {
+fn flag_or(args: []const str, flag: str, fallback: str) str {
   v := kit.find_flag(args, flag)
-  if v.len > 0 { return v }
-  return fallback
+  return if v.len > 0 { v } else { fallback }
 }
 
-fn is_value_flag(arg: []const u8) bool {
-  return bytes.equal(arg, "--target") || bytes.equal(arg, "-o") || bytes.equal(arg, "--out") || bytes.equal(arg, "--keep") || bytes.equal(arg, "--arg") || bytes.equal(arg, "--secret") || bytes.equal(arg, "--emit-dcf") || bytes.equal(arg, "--name") || bytes.equal(arg, "--interval") || bytes.equal(arg, "--platform") || bytes.equal(arg, "--cache-from") || bytes.equal(arg, "--cache-to") || bytes.equal(arg, "--key") || bytes.equal(arg, "--pub") || bytes.equal(arg, "--builder") || bytes.equal(arg, "--deny-pkg") || bytes.equal(arg, "--max-components")
+fn is_value_flag(arg: str) bool {
+  return arg == "--target" || arg == "-o" || arg == "--out" || arg == "--keep" || arg == "--arg" || arg == "--secret" || arg == "--emit-dcf" || arg == "--name" || arg == "--interval" || arg == "--platform" || arg == "--cache-from" || arg == "--cache-to" || arg == "--key" || arg == "--pub" || arg == "--builder" || arg == "--deny-pkg" || arg == "--max-components"
 }
 
-fn collect_multi_flag(arena: *mem.Arena, args: [][]const u8, flag: str) []str {
+fn collect_multi_flag(arena: *mem.Arena, args: []const str, flag: str) []str {
   out := array.make_borrowing<str>(arena)
   defer array.release(&out)
   i: usize = 0
   for i < args.len {
-    if bytes.equal(args[i], flag) && i + 1 < args.len {
+    if args[i] == flag && i + 1 < args.len {
       raw := args[i + 1]
       // Also support comma-separated values for --platform linux/amd64,linux/arm64
-      if bytes.equal(flag, "--platform") {
+      if flag == "--platform" {
         pos: usize = 0
         for pos < raw.len {
           end := pos
@@ -179,14 +179,14 @@ fn collect_multi_flag(arena: *mem.Arena, args: [][]const u8, flag: str) []str {
   return res
 }
 
-fn first_positional(args: [][]const u8) str {
+fn first_positional(args: []const str) str {
   i: usize = 0
   for i < args.len {
     if is_value_flag(args[i]) {
       i += 2
       continue
     }
-    if bytes.starts_with(args[i], "--") || bytes.starts_with(args[i], "-") {
+    if strings.starts_with(args[i], "--") || strings.starts_with(args[i], "-") {
       i += 1
       continue
     }
@@ -195,22 +195,15 @@ fn first_positional(args: [][]const u8) str {
   return ""
 }
 
-fn collect_cli_args(arena: *mem.Arena, args: [][]const u8) []core.KvPair {
+fn collect_cli_args(arena: *mem.Arena, args: []const str) []core.KvPair {
   list := array.make_borrowing<core.KvPair>(arena)
   defer array.release(&list)
   i: usize = 0
   for i < args.len {
-    if bytes.equal(args[i], "--arg") && i + 1 < args.len {
-      raw := args[i + 1]
-      eq := raw.len
-      for j in 0..raw.len {
-        if raw[j] == '=' {
-          eq = j
-          break
-        }
-      }
-      if eq > 0 && eq < raw.len {
-        array.push(&list, core.KvPair{ key: raw[..eq], value: raw[eq + 1..] })
+    if args[i] == "--arg" && i + 1 < args.len {
+      c := strings.cut(args[i + 1], "=")
+      if c.found && c.before.len > 0 {
+        array.push(&list, .{ key: c.before, value: c.after })
       }
       i += 2
       continue
@@ -222,12 +215,12 @@ fn collect_cli_args(arena: *mem.Arena, args: [][]const u8) []core.KvPair {
   return res
 }
 
-fn collect_cli_secrets(arena: *mem.Arena, args: [][]const u8) []str {
+fn collect_cli_secrets(arena: *mem.Arena, args: []const str) []str {
   list := array.make_borrowing<str>(arena)
   defer array.release(&list)
   i: usize = 0
   for i < args.len {
-    if bytes.equal(args[i], "--secret") && i + 1 < args.len {
+    if args[i] == "--secret" && i + 1 < args.len {
       array.push(&list, args[i + 1])
       i += 2
       continue
@@ -241,8 +234,8 @@ fn collect_cli_secrets(arena: *mem.Arena, args: [][]const u8) []str {
 
 // Build options from the command line. `draw build`, `bake`, `render`, `inspect` and `watch` share
 // them so the cache key `inspect` reports matches the one `build` uses for the same flags.
-fn build_opts_from_args(arena: *mem.Arena, args: [][]const u8) core.BuildOptions {
-  return core.BuildOptions{
+fn build_opts_from_args(arena: *mem.Arena, args: []const str) core.BuildOptions {
+  return .{
     cli_args: collect_cli_args(arena, args),
     cli_secrets: collect_cli_secrets(arena, args),
     cli_platforms: collect_multi_flag(arena, args, "--platform"),
@@ -274,10 +267,10 @@ fn print_dry_run_dcf(prefix: str, res: *const core.BuildResult) {
 
 fn draw_schema_files() [4]kit.SchemaFile {
   return [
-    kit.SchemaFile{ rel_path: "stage.schema.dcf", content: schemas.StageSchemaSrc },
-    kit.SchemaFile{ rel_path: "provisioner.schema.dcf", content: schemas.ProvisionerSchemaSrc },
-    kit.SchemaFile{ rel_path: "recipe.schema.dcf", content: schemas.RecipeSchemaSrc },
-    kit.SchemaFile{ rel_path: "bake.schema.dcf", content: schemas.BakeSchemaSrc },
+    .{ rel_path: "stage.schema.dcf", content: schemas.StageSchemaSrc },
+    .{ rel_path: "provisioner.schema.dcf", content: schemas.ProvisionerSchemaSrc },
+    .{ rel_path: "recipe.schema.dcf", content: schemas.RecipeSchemaSrc },
+    .{ rel_path: "bake.schema.dcf", content: schemas.BakeSchemaSrc },
   ]
 }
 
@@ -286,7 +279,7 @@ fn ensure_draw_schemas(arena: *mem.Arena) {
   kit.ensure_schemas(arena, "draw", core.draw_version(), files[..])
 }
 
-fn cmd_schemas(arena: *mem.Arena, args: [][]const u8) i32 {
+fn cmd_schemas(arena: *mem.Arena, args: []const str) i32 {
   files := draw_schema_files()
   return kit.run_schemas_cmd(arena, "draw", core.draw_version(), "recipe", "", files[..], args)
 }
