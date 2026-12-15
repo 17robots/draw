@@ -9,6 +9,7 @@ use "core/bytes"
 use "core/crypto/hmac"
 use "core/io"
 use "core/parse"
+use "core/slice"
 use "heap/container/array"
 use "heap/encoding/base64"
 use json "heap/encoding/json"
@@ -135,16 +136,28 @@ fn extract_path_from_url(url: str) str {
   return "/"
 }
 
-// Performs a native pure-Dyn HTTP/HTTPS request (zero `curl` dependency; full DNS + TLS + HTTP/1.1).
-fn curl_request(arena: *mem.Arena, method: str, url: str, headers: []const KvPair, body: str) HttpResp {
-  hdrs := array.make_borrowing<http.Header>(arena)
-  for h in headers {
-    array.push(&hdrs, http.Header{ name: h.key, value: h.value })
+// Performs a native pure-Dyn HTTP/HTTPS request (zero `curl` dependency; full DNS + TLS + HTTP/1.1),
+// reusing `pool` keep-alive connections when provided.
+fn curl_request_pooled(arena: *mem.Arena, pool: *http.ClientPool, method: str, url: str, headers: []const KvPair, body: str) HttpResp {
+  stack_hdrs: [8]http.Header
+  hdr_slice: []http.Header
+  if headers.len <= stack_hdrs.len {
+    hdr_slice = stack_hdrs[..headers.len]
+  } else {
+    hdr_slice = mem.push_array<http.Header>(arena, headers.len)
   }
-  resp := native_http_do(arena, method, url, hdrs.items, body, true, 30) catch {
+  for i in 0..headers.len {
+    hdr_slice[i] = http.Header{ name: headers[i].key, value: headers[i].value }
+  }
+  resp := native_http_do_pooled(arena, pool, method, url, hdr_slice, body, true, 30) catch {
     return HttpResp{ status: 0, body: "native HTTP request failed", ok: false }
   }
   return HttpResp{ status: resp.status, body: resp.body, ok: resp.ok }
+}
+
+// Performs a native pure-Dyn HTTP/HTTPS request (zero `curl` dependency; full DNS + TLS + HTTP/1.1).
+fn curl_request(arena: *mem.Arena, method: str, url: str, headers: []const KvPair, body: str) HttpResp {
+  return curl_request_pooled(arena, nil, method, url, headers, body)
 }
 
 // The UTC `YYYYMMDD` and `YYYYMMDDTHHMMSSZ` stamps of a SigV4 request made now.
@@ -182,7 +195,7 @@ fn sigv4_signature(arena: *mem.Arena, t: *const AmzTime, region: str, service: s
   return hex_encode(arena, sig_raw[..])
 }
 
-fn aws_sigv4_post(arena: *mem.Arena, endpoint: str, region: str, service: str, form_body: str, access_key: str, secret_key: str) HttpResp {
+fn aws_sigv4_post_pooled(arena: *mem.Arena, pool: *http.ClientPool, endpoint: str, region: str, service: str, form_body: str, access_key: str, secret_key: str) HttpResp {
   host := extract_host_from_url(endpoint)
   path := extract_path_from_url(endpoint)
   t := amz_time_now(arena)
@@ -200,7 +213,7 @@ fn aws_sigv4_post(arena: *mem.Arena, endpoint: str, region: str, service: str, f
     KvPair{ key: "X-Amz-Date", value: t.amz_date },
     KvPair{ key: "X-Amz-Content-Sha256", value: payload_hash },
   ]
-  return curl_request(arena, "POST", endpoint, hdrs[..], form_body)
+  return curl_request_pooled(arena, pool, "POST", endpoint, hdrs[..], form_body)
 }
 
 fn extract_xml_tag(xml: str, open_tag: str, close_tag: str) str {
@@ -406,27 +419,28 @@ fn qemu_bake_disk(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const Bui
     // boot cannot overflow).
     serial_log := strings.format(arena, ".draw/{}-serial.log", recipe.name)
     _ = fs.remove(serial_log) catch {}
-    boot_args := array.make_in<[]const u8>(arena)
-    array.push(&boot_args, tools.qsys)
-    array.push(&boot_args, "-m")
-    array.push(&boot_args, "1024")
-    array.push(&boot_args, "-display")
-    array.push(&boot_args, "none")
-    array.push(&boot_args, "-monitor")
-    array.push(&boot_args, "none")
-    array.push(&boot_args, "-serial")
-    array.push(&boot_args, strings.format(arena, "file:{}", serial_log))
-    array.push(&boot_args, "-no-reboot")
-    array.push(&boot_args, "-drive")
-    array.push(&boot_args, strings.format(arena, "file={},format=qcow2", disk))
-    array.push(&boot_args, "-cdrom")
-    array.push(&boot_args, seed_iso)
+    boot_args: [14][]const u8 = [
+      tools.qsys,
+      "-m",
+      "1024",
+      "-display",
+      "none",
+      "-monitor",
+      "none",
+      "-serial",
+      strings.format(arena, "file:{}", serial_log),
+      "-no-reboot",
+      "-drive",
+      strings.format(arena, "file={},format=qcow2", disk),
+      "-cdrom",
+      seed_iso,
+    ]
     wait_s := recipe.vm.wait_secs
     if wait_s == 0 { wait_s = DefaultProvisionWaitSecs }
     bcap := process.capture(
       arena,
       tools.qsys,
-      boot_args.items,
+      boot_args[..],
       process.Options{ environment: inherit_env(arena), group: true },
       process.CaptureOptions{ timeout: wait_s * time.Second, output_limit: 1024 * 1024, error_limit: 64 * 1024 },
     ) catch {
@@ -559,15 +573,16 @@ fn describe_wait(arena: *mem.Arena, ns: i64) str {
 }
 
 // Runs `step` every `interval` until it reports done or failed, or `wait` passes (PollTimedOut, with
-// the last thing a step saw). Each step gets a scratch arena; its detail is copied into `arena`.
+// the last thing a step saw). Reuses a single scratch arena across iterations; detail is copied into `arena`.
 fn poll_until<C>(arena: *mem.Arena, wait: i64, interval: i64, step: fn(*mem.Arena, *C) PollStep, ctx: *C) PollStep {
   deadline := time.deadline_after(wait)
+  scratch := mem.arena_alloc(0)
+  defer mem.arena_release(scratch)
   last: str = ""
   for {
-    scratch := mem.arena_alloc(0)
+    mem.arena_reset(scratch)
     r := step(scratch, ctx)
     detail := strings.clone(arena, r.detail)
-    mem.arena_release(scratch)
     if r.state != PollWaiting { return PollStep{ state: r.state, detail: detail } }
     if detail.len > 0 { last = detail }
     if time.deadline_expired(&deadline) { return PollStep{ state: PollTimedOut, detail: last } }
@@ -589,10 +604,11 @@ struct AwsApi {
   region: str,
   access_key: str,
   secret_key: str,
+  pool: *http.ClientPool,
 }
 
 fn aws_ec2(arena: *mem.Arena, api: *const AwsApi, form_body: str) HttpResp {
-  return aws_sigv4_post(arena, api.endpoint, api.region, "ec2", form_body, api.access_key, api.secret_key)
+  return aws_sigv4_post_pooled(arena, api.pool, api.endpoint, api.region, "ec2", form_body, api.access_key, api.secret_key)
 }
 
 // Terminates the builder instance; "" when done, else what went wrong.
@@ -604,7 +620,8 @@ fn aws_terminate(arena: *mem.Arena, api: *const AwsApi, inst_id: str) str {
 
 // Every `<snapshotId>` in `xml` (an AMI's block device mappings).
 fn xml_snapshot_ids(arena: *mem.Arena, xml: str) []str {
-  ids := array.make_in<str>(arena)
+  ids := array.make_borrowing<str>(arena)
+  defer array.release(&ids)
   rest := xml
   for {
     id := extract_xml_tag(rest, "<snapshotId>", "</snapshotId>")
@@ -613,7 +630,9 @@ fn xml_snapshot_ids(arena: *mem.Arena, xml: str) []str {
     at := bytes.find(rest, "</snapshotId>") catch { break }
     rest = rest[at + 13..]
   }
-  return ids.items
+  out := mem.push_array<str>(arena, ids.items.len)
+  _ = slice.copy(out, ids.items)
+  return out
 }
 
 // Deletes a failed or abandoned AMI with the EBS snapshots it created: reads its block device
@@ -621,7 +640,8 @@ fn xml_snapshot_ids(arena: *mem.Arena, xml: str) []str {
 // refuses to delete a snapshot a registered AMI still uses). Returns "" when all of it was done,
 // else what was not, for the build error.
 fn aws_delete_ami(arena: *mem.Arena, api: *const AwsApi, ami_id: str, interval: i64) str {
-  problems := array.make_in<str>(arena)
+  problems := array.make_borrowing<str>(arena)
+  defer array.release(&problems)
   snaps: []str
   listed := false
   last: str = ""
@@ -654,7 +674,8 @@ fn aws_delete_ami(arena: *mem.Arena, api: *const AwsApi, ami_id: str, interval: 
 
 // `why`, then what the cleanup did, or what it could not do.
 fn aws_failure(arena: *mem.Arena, why: str, cleaned: str, problems: []const str) BuildResult {
-  left := array.make_in<str>(arena)
+  left := array.make_borrowing<str>(arena)
+  defer array.release(&left)
   for p in problems {
     if p.len > 0 { array.push(&left, p) }
   }
@@ -749,6 +770,9 @@ fn build_aws_ami(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const Buil
 
 fn bake_aws_ami(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const BuildOptions, api_in: *const AwsApi, script: str, ctx_hash: str, tag_name: str) BuildResult {
   api := api_in.*
+  aws_pool := native_http_pool_init(arena, true, 30, bytes.starts_with(api.endpoint, "https://"))
+  defer http.pool_close(&aws_pool)
+  if api.pool == nil { api.pool = &aws_pool }
   prov_wait := cloud_wait(recipe, opts, DefaultProvisionWaitSecs)
   img_wait := cloud_wait(recipe, opts, DefaultImageWaitSecs)
   interval := cloud_poll_interval(opts)
@@ -825,6 +849,7 @@ fn bake_aws_ami(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const Build
 
 struct GcpApi {
   headers: []const KvPair,
+  pool: *http.ClientPool,
 }
 
 // The top-level `status` of a GCE resource (instance or image), or "".
@@ -848,7 +873,7 @@ struct GcpInstanceWait {
 fn gcp_serial_failure(arena: *mem.Arena, w: *GcpInstanceWait) str {
   url := strings.format(arena, "{}/serialPort?port=1", w.inst_url)
   if w.serial_next.len > 0 { url = strings.format(arena, "{}&start={}", url, w.serial_next) }
-  r := curl_request(arena, "GET", url, w.api.headers, "")
+  r := curl_request_pooled(arena, w.api.pool, "GET", url, w.api.headers, "")
   if !r.ok { return "" }
   doc := json.parse(arena, r.body) catch { return "" }
   contents := json.get<str>(doc, "contents") catch ""
@@ -864,7 +889,7 @@ fn gcp_serial_failure(arena: *mem.Arena, w: *GcpInstanceWait) str {
 // Provisioning is finished when the builder has powered itself off (`TERMINATED`; the wrapper powers
 // it off only after the provisioning script succeeded).
 fn gcp_instance_step(arena: *mem.Arena, w: *GcpInstanceWait) PollStep {
-  gr := curl_request(arena, "GET", w.inst_url, w.api.headers, "")
+  gr := curl_request_pooled(arena, w.api.pool, "GET", w.inst_url, w.api.headers, "")
   fl := gcp_serial_failure(arena, w)
   if fl.len > 0 { return PollStep{ state: PollFailed, detail: strings.format(arena, "provisioning failed on builder VM {} ({})", w.vm_name, fl) } }
   if !gr.ok { return PollStep{ state: PollWaiting, detail: http_failure_detail(arena, "GCP get builder VM", &gr) } }
@@ -884,7 +909,7 @@ struct GcpImageWait {
 }
 
 fn gcp_image_step(arena: *mem.Arena, w: *GcpImageWait) PollStep {
-  r := curl_request(arena, "GET", w.image_url, w.api.headers, "")
+  r := curl_request_pooled(arena, w.api.pool, "GET", w.image_url, w.api.headers, "")
   if !r.ok { return PollStep{ state: PollWaiting, detail: http_failure_detail(arena, "GCP get image", &r) } }
   st := gcp_status(arena, r.body)
   if bytes.equal(st, "READY") { return PollStep{ state: PollDone } }
@@ -918,7 +943,9 @@ fn bake_gcp_image(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const Bui
     KvPair{ key: "Authorization", value: strings.format(arena, "Bearer {}", tok) },
     KvPair{ key: "Content-Type", value: "application/json" },
   ]
-  api := GcpApi{ headers: gcp_hdrs[..] }
+  gcp_pool := native_http_pool_init(arena, true, 30, bytes.starts_with(ep_base, "https://"))
+  defer http.pool_close(&gcp_pool)
+  api := GcpApi{ headers: gcp_hdrs[..], pool: &gcp_pool }
   vm_name := strings.format(arena, "draw-builder-{}-{}", recipe.name, recipe.recipe_hash[..6])
   img_name := strings.format(arena, "{}-{}", tag_name, recipe.recipe_hash[..8])
 
@@ -934,7 +961,7 @@ fn bake_gcp_image(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const Bui
   )
   // Without a builder VM there is nothing provisioned to image: copying the base image instead would
   // publish an unbaked image as if it were the recipe's.
-  r_vm := curl_request(arena, "POST", vm_url, api.headers, vm_body)
+  r_vm := curl_request_pooled(arena, api.pool, "POST", vm_url, api.headers, vm_body)
   if !r_vm.ok {
     return BuildResult{ ok: false, target: "gcp_image", error: strings.format(arena, "GCP create builder VM HTTP {}: {}", r_vm.status, trim_ascii(r_vm.body)) }
   }
@@ -944,7 +971,7 @@ fn bake_gcp_image(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const Bui
   iw := GcpInstanceWait{ api: &api, inst_url: inst_url, vm_name: vm_name, keep: arena }
   prov := poll_until<GcpInstanceWait>(arena, prov_wait, interval, gcp_instance_step, &iw)
   if prov.state != PollDone {
-    _ = curl_request(arena, "DELETE", inst_url, api.headers, "")
+    _ = curl_request_pooled(arena, api.pool, "DELETE", inst_url, api.headers, "")
     why := prov.detail
     if prov.state == PollTimedOut {
       why = strings.format(arena, "builder VM {} did not finish provisioning within {} (last: {})", vm_name, describe_wait(arena, prov_wait), prov.detail)
@@ -962,9 +989,9 @@ fn bake_gcp_image(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const Bui
     json.write_string(arena, src_disk),
     recipe.recipe_hash,
   )
-  resp := curl_request(arena, "POST", img_url, api.headers, img_body)
+  resp := curl_request_pooled(arena, api.pool, "POST", img_url, api.headers, img_body)
   if !resp.ok {
-    _ = curl_request(arena, "DELETE", inst_url, api.headers, "")
+    _ = curl_request_pooled(arena, api.pool, "DELETE", inst_url, api.headers, "")
     return BuildResult{ ok: false, target: "gcp_image", error: strings.format(arena, "GCP create image HTTP {}: {}", resp.status, trim_ascii(resp.body)) }
   }
 
@@ -972,9 +999,9 @@ fn bake_gcp_image(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const Bui
   image_url := strings.format(arena, "{}/{}", img_url, img_name)
   gw := GcpImageWait{ api: &api, image_url: image_url, img_name: img_name }
   img := poll_until<GcpImageWait>(arena, img_wait, interval, gcp_image_step, &gw)
-  _ = curl_request(arena, "DELETE", inst_url, api.headers, "")
+  _ = curl_request_pooled(arena, api.pool, "DELETE", inst_url, api.headers, "")
   if img.state != PollDone {
-    _ = curl_request(arena, "DELETE", image_url, api.headers, "")
+    _ = curl_request_pooled(arena, api.pool, "DELETE", image_url, api.headers, "")
     why := img.detail
     if img.state == PollTimedOut {
       why = strings.format(arena, "GCP image {} did not become READY within {} (last: {})", img_name, describe_wait(arena, img_wait), img.detail)

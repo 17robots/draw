@@ -2,6 +2,7 @@
 
 use "core/bytes"
 use "core/parse"
+use "core/slice"
 use "heap/container/array"
 use json "heap/encoding/json"
 use "heap/mem"
@@ -23,7 +24,8 @@ struct ParsedDfStage {
 }
 
 fn split_ws_tokens(arena: *mem.Arena, s: []const u8) []str {
-  list := array.make_in<str>(arena)
+  list := array.make_borrowing<str>(arena)
+  defer array.release(&list)
   i: usize = 0
   for i < s.len {
     for i < s.len && (s[i] == ' ' || s[i] == '\t') { i += 1 }
@@ -32,7 +34,9 @@ fn split_ws_tokens(arena: *mem.Arena, s: []const u8) []str {
     for i < s.len && s[i] != ' ' && s[i] != '\t' { i += 1 }
     array.push(&list, s[start..i])
   }
-  return list.items
+  out := mem.push_array<str>(arena, list.items.len)
+  _ = slice.copy(out, list.items)
+  return out
 }
 
 fn parse_exec_or_shell_cmd(arena: *mem.Arena, rest: str) []str {
@@ -40,20 +44,25 @@ fn parse_exec_or_shell_cmd(arena: *mem.Arena, rest: str) []str {
   if bytes.starts_with(t, "[") {
     parsed := json.parse(arena, t) catch &json.Nil
     if json.is_array(parsed) {
-      out := array.make_in<str>(arena)
+      out := array.make_borrowing<str>(arena)
+      defer array.release(&out)
       it := parsed.first
       for it != nil {
         if json.is_string(it) { array.push(&out, it.text) }
         it = it.next
       }
-      if out.items.len > 0 { return out.items }
+      if out.items.len > 0 {
+        res := mem.push_array<str>(arena, out.items.len)
+        _ = slice.copy(res, out.items)
+        return res
+      }
     }
   }
-  out := array.make_in<str>(arena)
-  array.push(&out, "/bin/sh")
-  array.push(&out, "-c")
-  array.push(&out, t)
-  return out.items
+  res := mem.push_array<str>(arena, 3)
+  res[0] = "/bin/sh"
+  res[1] = "-c"
+  res[2] = t
+  return res
 }
 
 fn to_upper_word(arena: *mem.Arena, s: []const u8) str {
@@ -68,7 +77,8 @@ fn to_upper_word(arena: *mem.Arena, s: []const u8) str {
 // Converts a Dockerfile / Containerfile into a clean, multi-stage `image.dcf` recipe.
 pub fn convert_dockerfile_to_dcf(arena: *mem.Arena, df_src: []const u8, recipe_name: str, schema_path: str) str {
   // 1. Join backslash-continued lines
-  lines := array.make_in<str>(arena)
+  lines := array.make_borrowing<str>(arena)
+  defer array.release(&lines)
   cur := strings.Builder{ arena: arena }
   pos: usize = 0
   for pos < df_src.len {
@@ -89,11 +99,22 @@ pub fn convert_dockerfile_to_dcf(arena: *mem.Arena, df_src: []const u8, recipe_n
     if full.len > 0 && full[0] != '#' {
       array.push(&lines, strings.clone(arena, full))
     }
-    cur = strings.Builder{ arena: arena }
+    strings.clear(&cur)
   }
 
   // Stages hold arrays, which cannot be copied, so each one stays at its arena address.
   stages := array.make_borrowing<*ParsedDfStage>(arena)
+  defer {
+    for st in stages.items {
+      array.release(&st.args)
+      array.release(&st.env)
+      array.release(&st.labels)
+      array.release(&st.expose)
+      array.release(&st.copy)
+      array.release(&st.run)
+    }
+    array.release(&stages)
+  }
   for line in lines.items {
     sp := line.len
     for i in 0..line.len {
@@ -120,9 +141,9 @@ pub fn convert_dockerfile_to_dcf(arena: *mem.Arena, df_src: []const u8, recipe_n
       stage.args = array.make_borrowing<KvPair>(arena)
       stage.env = array.make_borrowing<KvPair>(arena)
       stage.labels = array.make_borrowing<KvPair>(arena)
-      stage.expose = array.make_in<u16>(arena)
+      stage.expose = array.make_borrowing<u16>(arena)
       stage.copy = array.make_borrowing<CopyStepSpec>(arena)
-      stage.run = array.make_in<str>(arena)
+      stage.run = array.make_borrowing<str>(arena)
       array.push(&stages, stage)
       continue
     }
@@ -178,7 +199,7 @@ pub fn convert_dockerfile_to_dcf(arena: *mem.Arena, df_src: []const u8, recipe_n
       toks := split_ws_tokens(arena, rest)
       from_st: str = ""
       chown_s: str = ""
-      pos_toks := array.make_in<str>(arena)
+      pos_toks := array.make_borrowing<str>(arena)
       for t in toks {
         if bytes.starts_with(t, "--from=") {
           from_st = t[7..]
@@ -194,6 +215,7 @@ pub fn convert_dockerfile_to_dcf(arena: *mem.Arena, df_src: []const u8, recipe_n
           array.push(&st.copy, CopyStepSpec{ src: pos_toks.items[idx], dst: dst, from: from_st, chown: chown_s })
         }
       }
+      array.release(&pos_toks)
     } else if bytes.equal(instr, "ENTRYPOINT") {
       st.entrypoint = parse_exec_or_shell_cmd(arena, rest)
     } else if bytes.equal(instr, "CMD") {

@@ -204,6 +204,11 @@ fn cmd_sign(arena: *mem.Arena, args: [][]const u8) i32 {
   // point at it. Otherwise it is the local image's digest.
   digest: str = ""
   cli := core.detect_oci_builder(arena)
+  sess := core.OciRegistrySession{}
+  has_sess := false
+  defer {
+    if has_sess { core.oci_session_close(&sess) }
+  }
   if push {
     if core.local_image_id(arena, cli, tag).len == 0 {
       console.eprintln("error: no local image '{}'; build and push it first (draw build {} --push) — draw signs the image it pushed, never whatever the registry tag points at", tag, path)
@@ -214,7 +219,9 @@ fn cmd_sign(arena: *mem.Arena, args: [][]const u8) i32 {
       console.eprintln("error: the local image '{}' has no record of being pushed; push it with `draw build {} --push` first — draw signs the digest it pushed, never whatever the registry tag points at", tag, path)
       return 1
     }
-    merr := core.registry_tag_mismatch(arena, tag, digest, tls_v)
+    sess = core.oci_session_open(arena, tag, "pull,push", tls_v)
+    has_sess = true
+    merr := core.oci_session_tag_mismatch(arena, &sess, tag, digest)
     if merr.len > 0 {
       console.eprintln("error: {}", merr)
       return 1
@@ -252,14 +259,14 @@ fn cmd_sign(arena: *mem.Arena, args: [][]const u8) i32 {
   kp := core.ensure_signing_key(arena, kpath) catch empty_kp
   prov_path := strings.format(arena, ".draw/{}.slsa.intoto.json", r.name)
   if push {
-    perr := core.push_oci_attestation(arena, tag, digest, sig_path, tls_v)
+    perr := core.oci_session_push_attestation(arena, &sess, tag, digest, sig_path)
     if perr.len > 0 {
       console.eprintln("error: failed to push OCI attestation for '{}': {}", tag, perr)
       return 1
     }
     console.println("pushed OCI attestation -> {}.sig", tag)
     if fs.exists(prov_path) {
-      prerr := core.push_oci_provenance(arena, tag, digest, prov_path, tls_v)
+      prerr := core.oci_session_push_provenance(arena, &sess, tag, digest, prov_path)
       if prerr.len > 0 {
         console.eprintln("error: failed to push OCI provenance for '{}': {}", tag, prerr)
         return 1
@@ -267,7 +274,7 @@ fn cmd_sign(arena: *mem.Arena, args: [][]const u8) i32 {
       console.println("pushed OCI DSSE SLSA v1.0 provenance -> {}.att", tag)
     }
     if fs.exists(res.sbom_path) {
-      serr := core.push_oci_signed_sbom(arena, tag, digest, res.sbom_path, tls_v)
+      serr := core.oci_session_push_signed_sbom(arena, &sess, tag, digest, res.sbom_path)
       if serr.len > 0 {
         console.eprintln("error: failed to push the signed SBOM for '{}': {}", tag, serr)
         return 1
@@ -328,6 +335,19 @@ fn cmd_verify(arena: *mem.Arena, args: [][]const u8) i32 {
   return 0
 }
 
+fn meta_equal(a: *const fs.Metadata, b: *const fs.Metadata) bool {
+  return a.size == b.size && a.inode == b.inode && a.device == b.device && a.mode == b.mode && a.modified_seconds == b.modified_seconds && a.modified_nanoseconds == b.modified_nanoseconds && a.changed_seconds == b.changed_seconds && a.changed_nanoseconds == b.changed_nanoseconds
+}
+
+fn clone_str_slice(arena: *mem.Arena, items: []const str) []str {
+  if items.len == 0 { return [] }
+  out := mem.push_array<str>(arena, items.len)
+  for i in 0..items.len {
+    out[i] = strings.clone(arena, items[i])
+  }
+  return out
+}
+
 fn cmd_watch(arena: *mem.Arena, args: [][]const u8) i32 {
   path := first_positional(args)
   if path.len == 0 {
@@ -341,25 +361,60 @@ fn cmd_watch(arena: *mem.Arena, args: [][]const u8) i32 {
 
   state_arena := mem.arena_alloc(0)
   defer mem.arena_release(state_arena)
+  tick_arena := mem.arena_alloc(0)
+  defer mem.arena_release(tick_arena)
+
   last_recipe_hash: str = ""
   last_ctx_hash: str = ""
   last_err: str = ""
+  last_stat_sig: str = ""
+  cached_context: str = ""
+  cached_emit_path: str = ""
+  cached_ignore: []str
+  last_recipe_meta := fs.Metadata{}
+  has_valid_recipe := false
+  has_recipe_meta := false
 
   console.println("draw watch: watching '{}' and its context (poll {}ms, Ctrl+C to stop)...", path, interval_ms)
   for {
-    tick_arena := mem.arena_alloc(0)
+    mem.arena_reset(tick_arena)
+
+    cur_meta := fs.Metadata{}
+    cur_meta_ok := true
+    cur_meta = fs.metadata(path) catch {
+      cur_meta_ok = false
+      break fs.Metadata{}
+    }
+
+    // Fast path: when the recipe file's stat metadata and the context's stat-only signature
+    // (mtime/ctime/size/mode/inode/symlink targets/ignore rules) are unchanged, skip recipe
+    // re-parsing and full SHA-256 content hashing completely.
+    if has_valid_recipe && has_recipe_meta && cur_meta_ok && meta_equal(&cur_meta, &last_recipe_meta) {
+      cur_sig := core.context_stat_signature(tick_arena, cached_context, cached_emit_path, cached_ignore)
+      if bytes.equal(cur_sig, last_stat_sig) {
+        if once { return 0 }
+        time.sleep(interval_ms * time.Millisecond)
+        continue
+      }
+    }
+
     loaded := core.load_recipe_file(tick_arena, path)
     if !loaded.ok {
+      has_valid_recipe = false
+      has_recipe_meta = false
       if !bytes.equal(loaded.error, last_err) {
         console.eprintln("draw watch: waiting for valid recipe '{}': {}", path, loaded.error)
-        next_state := mem.arena_alloc(0)
-        last_recipe_hash = strings.clone(next_state, last_recipe_hash)
-        last_ctx_hash = strings.clone(next_state, last_ctx_hash)
-        last_err = strings.clone(next_state, loaded.error)
-        mem.arena_release(state_arena)
-        state_arena = next_state
+        prev_r := strings.clone(tick_arena, last_recipe_hash)
+        prev_c := strings.clone(tick_arena, last_ctx_hash)
+        mem.arena_reset(state_arena)
+        last_recipe_hash = strings.clone(state_arena, prev_r)
+        last_ctx_hash = strings.clone(state_arena, prev_c)
+        last_err = strings.clone(state_arena, loaded.error)
+        last_stat_sig = ""
+        cached_context = ""
+        cached_emit_path = ""
+        cached_ignore = []
       }
-      mem.arena_release(tick_arena)
       if once { return 1 }
       time.sleep(interval_ms * time.Millisecond)
       continue
@@ -367,27 +422,27 @@ fn cmd_watch(arena: *mem.Arena, args: [][]const u8) i32 {
 
     r := &loaded.recipe
     emit_path := effective_emit_path(r, &opts)
+    stat_sig := core.context_stat_signature(tick_arena, r.context, emit_path, r.ignore)
     ctx_h := core.hash_context_dir_with_ignores(tick_arena, r.context, emit_path, r.ignore)
     changed := !bytes.equal(r.recipe_hash, last_recipe_hash) || !bytes.equal(ctx_h, last_ctx_hash)
     if changed {
       if last_recipe_hash.len > 0 {
         console.println("draw watch: change detected (recipe={}, ctx={}) — rebuilding '{}'...", r.recipe_hash, ctx_h, r.name)
       }
+      tick_opts := opts
+      tick_opts.precomputed_ctx_hash = ctx_h
       res := core.BuildResult{}
       if bytes.equal(r.target, "oci") {
-        res = core.build_oci_recipe(tick_arena, r, &opts)
+        res = core.build_oci_recipe(tick_arena, r, &tick_opts)
       } else {
-        res = core.build_vm_recipe(tick_arena, r, &opts)
+        res = core.build_vm_recipe(tick_arena, r, &tick_opts)
       }
       if res.warning.len > 0 {
         console.eprintln("draw watch: warning: {}", res.warning)
       }
       if !res.ok {
         console.eprintln("draw watch: build failed: {}", res.error)
-        if once {
-          mem.arena_release(tick_arena)
-          return 1
-        }
+        if once { return 1 }
       } else {
         st: str = "built"
         if res.cached { st = "up-to-date" }
@@ -398,14 +453,20 @@ fn cmd_watch(arena: *mem.Arena, args: [][]const u8) i32 {
         }
         print_dry_run_dcf("draw watch: ", &res)
       }
-      next_state := mem.arena_alloc(0)
-      last_recipe_hash = strings.clone(next_state, r.recipe_hash)
-      last_ctx_hash = strings.clone(next_state, ctx_h)
-      last_err = ""
-      mem.arena_release(state_arena)
-      state_arena = next_state
     }
-    mem.arena_release(tick_arena)
+
+    mem.arena_reset(state_arena)
+    last_recipe_hash = strings.clone(state_arena, r.recipe_hash)
+    last_ctx_hash = strings.clone(state_arena, ctx_h)
+    last_stat_sig = strings.clone(state_arena, stat_sig)
+    cached_context = strings.clone(state_arena, r.context)
+    cached_emit_path = strings.clone(state_arena, emit_path)
+    cached_ignore = clone_str_slice(state_arena, r.ignore)
+    last_err = ""
+    last_recipe_meta = cur_meta
+    has_recipe_meta = cur_meta_ok
+    has_valid_recipe = true
+
     if once { return 0 }
     time.sleep(interval_ms * time.Millisecond)
   }
@@ -496,7 +557,8 @@ fn cmd_sbom(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   console.println("wrote CycloneDX 1.5 SBOM -> {} ({} component(s), sha256={})", sb.path, sb.components, sb.sha256)
   // The recipe's `sbom { ... }` gate always applies; CLI flags add to it.
-  deny_list := array.make_in<str>(arena)
+  deny_list := array.make_borrowing<str>(arena)
+  defer array.release(&deny_list)
   for d in r.sbom_policy.deny { array.push(&deny_list, d) }
   for d in collect_multi_flag(arena, args, "--deny-pkg") { array.push(&deny_list, d) }
   deny_pkgs := deny_list.items

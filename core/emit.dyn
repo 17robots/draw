@@ -2,6 +2,7 @@
 
 use "core/bytes"
 use "core/io"
+use "core/slice"
 use "heap/container/array"
 use json "heap/encoding/json"
 use "heap/mem"
@@ -106,6 +107,41 @@ pub fn emit_artifact_dcf(arena: *mem.Arena, path: str, res: *const BuildResult) 
   try fs.write_all(path, render_artifact_dcf(arena, res))
 }
 
+const HexLower: str = "0123456789abcdef"
+
+// Streams `s` as a quoted JSON string directly into `b` with zero intermediate allocations.
+fn push_json_str(b: *strings.Builder, s: str) {
+  strings.push_byte(b, '"')
+  run: usize = 0
+  for i in 0..s.len {
+    c := s[i]
+    if c == '"' || c == '\\' || c < 0x20 {
+      if i > run { strings.push(b, s[run..i]) }
+      if c == '"' {
+        strings.push(b, "\\\"")
+      } else if c == '\\' {
+        strings.push(b, "\\\\")
+      } else if c == 0x08 {
+        strings.push(b, "\\b")
+      } else if c == 0x0c {
+        strings.push(b, "\\f")
+      } else if c == '\n' {
+        strings.push(b, "\\n")
+      } else if c == '\r' {
+        strings.push(b, "\\r")
+      } else if c == '\t' {
+        strings.push(b, "\\t")
+      } else {
+        esc: [6]u8 = ['\\', 'u', '0', '0', HexLower[(c >> 4) & 0x0F], HexLower[c & 0x0F]]
+        strings.push(b, esc[..])
+      }
+      run = i + 1
+    }
+  }
+  if run < s.len { strings.push(b, s[run..]) }
+  strings.push_byte(b, '"')
+}
+
 // Writes a standard SPDX 2.3 JSON SBOM manifest to `.draw/<name>.sbom.json`.
 /// Writes the signed SPDX 2.3 SBOM (`.draw/<name>.sbom.json`). `scan` adds the image's
 /// OS and installed packages with purls; pass an empty scan when the image was not inspected.
@@ -115,111 +151,90 @@ pub fn write_sbom(arena: *mem.Arena, recipe: *const RecipeSpec, res: *const Buil
 
 /// Like `write_sbom`, writing `.draw/<stem>.sbom.json`.
 pub fn write_sbom_as(arena: *mem.Arena, recipe: *const RecipeSpec, stem: str, res: *const BuildResult, scan: *const PackageScan) str {
+  return write_sbom_as_with_sha(arena, recipe, stem, res, scan, nil)
+}
+
+fn write_sbom_as_with_sha(arena: *mem.Arena, recipe: *const RecipeSpec, stem: str, res: *const BuildResult, scan: *const PackageScan, sha_out: *str) str {
   _ = fs.make_directory_all(".draw") catch {}
   out_path := strings.format(arena, ".draw/{}.sbom.json", stem)
   dt := time.date_time(time.realtime_now(), 0)
-  created_iso := strings.format(arena, "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
-  doc_ns := strings.format(arena, "https://draw.17robots.com/spdx/{}-{}", recipe.name, res.recipe_hash)
   digest := res.image_digest
   if digest.len == 0 { digest = res.artifact_id }
 
-  b := strings.Builder{ arena: arena }
-  strings.push(
-    &b,
-    strings.format(
-      arena,
-      "{{\"spdxVersion\":\"SPDX-2.3\",\"dataLicense\":\"CC0-1.0\",\"SPDXID\":\"SPDXRef-DOCUMENT\",\"name\":{},\"documentNamespace\":{},\"creationInfo\":{{\"created\":{},\"creators\":[{}]}},\"packages\":[",
-      json.write_string(arena, recipe.name),
-      json.write_string(arena, doc_ns),
-      json.write_string(arena, created_iso),
-      json.write_string(arena, strings.format(arena, "Tool: draw-{}", draw_version())),
-    ),
-  )
+  b := strings.make_builder(arena, 1024 + scan.packages.len * 256)
+  strings.push(&b, "{\"spdxVersion\":\"SPDX-2.3\",\"dataLicense\":\"CC0-1.0\",\"SPDXID\":\"SPDXRef-DOCUMENT\",\"name\":")
+  push_json_str(&b, recipe.name)
+  strings.push(&b, ",\"documentNamespace\":")
+  push_json_str(&b, strings.format(arena, "https://draw.17robots.com/spdx/{}-{}", recipe.name, res.recipe_hash))
+  strings.push(&b, ",\"creationInfo\":{\"created\":\"")
+  strings.push_format(&b, "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
+  strings.push(&b, "\",\"creators\":[")
+  push_json_str(&b, strings.format(arena, "Tool: draw-{}", draw_version()))
+  strings.push(&b, "]},\"packages\":[")
+
   // Root built artifact package
-  strings.push(
-    &b,
-    strings.format(
-      arena,
-      "{{\"SPDXID\":\"SPDXRef-Artifact\",\"name\":{},\"versionInfo\":{},\"downloadLocation\":\"NOASSERTION\",\"filesAnalyzed\":false,\"primaryPackagePurpose\":\"CONTAINER\",\"checksums\":[{{\"algorithm\":\"SHA256\",\"checksumValue\":{}}}],\"comment\":{}}}",
-      json.write_string(arena, res.primary_tag),
-      json.write_string(arena, res.recipe_hash),
-      json.write_string(arena, res.context_hash),
-      json.write_string(arena, strings.format(arena, "target={} digest={}", res.target, digest)),
-    ),
-  )
+  strings.push(&b, "{\"SPDXID\":\"SPDXRef-Artifact\",\"name\":")
+  push_json_str(&b, res.primary_tag)
+  strings.push(&b, ",\"versionInfo\":")
+  push_json_str(&b, res.recipe_hash)
+  strings.push(&b, ",\"downloadLocation\":\"NOASSERTION\",\"filesAnalyzed\":false,\"primaryPackagePurpose\":\"CONTAINER\",\"checksums\":[{\"algorithm\":\"SHA256\",\"checksumValue\":")
+  push_json_str(&b, res.context_hash)
+  strings.push(&b, "}],\"comment\":")
+  push_json_str(&b, strings.format(arena, "target={} digest={}", res.target, digest))
+  strings.push(&b, "}")
+
   // Stage base image packages
   for i in 0..recipe.stages.len {
     s := &recipe.stages[i]
-    strings.push(
-      &b,
-      strings.format(
-        arena,
-        ",{{\"SPDXID\":\"SPDXRef-Stage-{}\",\"name\":{},\"versionInfo\":{},\"downloadLocation\":\"NOASSERTION\",\"filesAnalyzed\":false,\"primaryPackagePurpose\":\"CONTAINER\"}}",
-        i,
-        json.write_string(arena, s.from),
-        json.write_string(arena, s.name),
-      ),
-    )
+    strings.push_format(&b, ",{{\"SPDXID\":\"SPDXRef-Stage-{}\",\"name\":", i)
+    push_json_str(&b, s.from)
+    strings.push(&b, ",\"versionInfo\":")
+    push_json_str(&b, s.name)
+    strings.push(&b, ",\"downloadLocation\":\"NOASSERTION\",\"filesAnalyzed\":false,\"primaryPackagePurpose\":\"CONTAINER\"}")
   }
   // VM base image package when target != oci
   if recipe.vm.enabled && recipe.vm.base_image.len > 0 {
-    strings.push(
-      &b,
-      strings.format(
-        arena,
-        ",{{\"SPDXID\":\"SPDXRef-VmBase\",\"name\":{},\"versionInfo\":{},\"downloadLocation\":\"NOASSERTION\",\"filesAnalyzed\":false,\"primaryPackagePurpose\":\"OPERATING-SYSTEM\"}}",
-        json.write_string(arena, recipe.vm.base_image),
-        json.write_string(arena, recipe.target),
-      ),
-    )
+    strings.push(&b, ",{\"SPDXID\":\"SPDXRef-VmBase\",\"name\":")
+    push_json_str(&b, recipe.vm.base_image)
+    strings.push(&b, ",\"versionInfo\":")
+    push_json_str(&b, recipe.target)
+    strings.push(&b, ",\"downloadLocation\":\"NOASSERTION\",\"filesAnalyzed\":false,\"primaryPackagePurpose\":\"OPERATING-SYSTEM\"}")
   }
   if scan.os_id.len > 0 {
-    strings.push(
-      &b,
-      strings.format(
-        arena,
-        ",{{\"SPDXID\":\"SPDXRef-OS\",\"name\":{},\"versionInfo\":{},\"downloadLocation\":\"NOASSERTION\",\"filesAnalyzed\":false,\"primaryPackagePurpose\":\"OPERATING-SYSTEM\"}}",
-        json.write_string(arena, scan.os_id),
-        json.write_string(arena, scan.os_version),
-      ),
-    )
+    strings.push(&b, ",{\"SPDXID\":\"SPDXRef-OS\",\"name\":")
+    push_json_str(&b, scan.os_id)
+    strings.push(&b, ",\"versionInfo\":")
+    push_json_str(&b, scan.os_version)
+    strings.push(&b, ",\"downloadLocation\":\"NOASSERTION\",\"filesAnalyzed\":false,\"primaryPackagePurpose\":\"OPERATING-SYSTEM\"}")
   }
   for i in 0..scan.packages.len {
     pk := &scan.packages[i]
-    strings.push(
-      &b,
-      strings.format(
-        arena,
-        ",{{\"SPDXID\":\"SPDXRef-Package-{}\",\"name\":{},\"versionInfo\":{},\"downloadLocation\":\"NOASSERTION\",\"filesAnalyzed\":false,\"primaryPackagePurpose\":\"LIBRARY\",\"externalRefs\":[{{\"referenceCategory\":\"PACKAGE-MANAGER\",\"referenceType\":\"purl\",\"referenceLocator\":{}}}]}}",
-        i,
-        json.write_string(arena, pk.name),
-        json.write_string(arena, pk.version),
-        json.write_string(arena, os_package_purl(arena, scan, pk)),
-      ),
-    )
+    strings.push_format(&b, ",{{\"SPDXID\":\"SPDXRef-Package-{}\",\"name\":", i)
+    push_json_str(&b, pk.name)
+    strings.push(&b, ",\"versionInfo\":")
+    push_json_str(&b, pk.version)
+    strings.push(&b, ",\"downloadLocation\":\"NOASSERTION\",\"filesAnalyzed\":false,\"primaryPackagePurpose\":\"LIBRARY\",\"externalRefs\":[{\"referenceCategory\":\"PACKAGE-MANAGER\",\"referenceType\":\"purl\",\"referenceLocator\":\"")
+    // PURL bytes are ASCII/percent-encoded (never contain `"` or `\`), safe directly inside JSON quotes.
+    push_os_package_purl(&b, scan, pk)
+    strings.push(&b, "\"}]}")
   }
   strings.push(&b, "],\"relationships\":[{\"spdxElementId\":\"SPDXRef-DOCUMENT\",\"relationshipType\":\"DESCRIBES\",\"relatedSpdxElement\":\"SPDXRef-Artifact\"}")
   if scan.os_id.len > 0 {
     strings.push(&b, ",{\"spdxElementId\":\"SPDXRef-Artifact\",\"relationshipType\":\"CONTAINS\",\"relatedSpdxElement\":\"SPDXRef-OS\"}")
   }
   for i in 0..scan.packages.len {
-    strings.push(
-      &b,
-      strings.format(arena, ",{{\"spdxElementId\":\"SPDXRef-Artifact\",\"relationshipType\":\"CONTAINS\",\"relatedSpdxElement\":\"SPDXRef-Package-{}\"}}", i),
-    )
+    strings.push_format(&b, ",{{\"spdxElementId\":\"SPDXRef-Artifact\",\"relationshipType\":\"CONTAINS\",\"relatedSpdxElement\":\"SPDXRef-Package-{}\"}}", i)
   }
   for i in 0..recipe.stages.len {
-    strings.push(
-      &b,
-      strings.format(
-        arena,
-        ",{{\"spdxElementId\":\"SPDXRef-Artifact\",\"relationshipType\":\"BUILD_TOOL_OF\",\"relatedSpdxElement\":\"SPDXRef-Stage-{}\"}}",
-        i,
-      ),
-    )
+    strings.push_format(&b, ",{{\"spdxElementId\":\"SPDXRef-Artifact\",\"relationshipType\":\"BUILD_TOOL_OF\",\"relatedSpdxElement\":\"SPDXRef-Stage-{}\"}}", i)
   }
   strings.push(&b, "]}\n")
-  _ = fs.write_all(out_path, strings.bytes(&b)) catch {}
+  raw := strings.bytes(&b)
+  wrote := true
+  fs.write_all(out_path, raw) catch { wrote = false }
+  if wrote && sha_out != nil {
+    sha_out.* = sha256_hex(arena, raw)
+  }
   return out_path
 }
 
@@ -227,7 +242,6 @@ pub fn write_sbom_as(arena: *mem.Arena, recipe: *const RecipeSpec, stem: str, re
 pub fn record_build_history(arena: *mem.Arena, recipe: *const RecipeSpec, res: *const BuildResult) {
   _ = fs.make_directory_all(".draw") catch {}
   hist_path := ".draw/history.log"
-  existing := fs.read_all(arena, hist_path, 2 * mem.MiB) catch []
   cached_s: str = "built"
   if res.cached { cached_s = "cached" }
   line := strings.format(
@@ -242,8 +256,9 @@ pub fn record_build_history(arena: *mem.Arena, recipe: *const RecipeSpec, res: *
     res.recipe_hash,
     res.context_hash,
   )
-  combined := strings.format(arena, "{}{}", existing, line)
-  _ = fs.write_all(hist_path, combined) catch {}
+  f := fs.append(hist_path) catch { return }
+  defer fs.close(&f)
+  _ = fs.write(&f, line) catch {}
 }
 
 pub struct CdxSbomResult {
@@ -286,22 +301,27 @@ pub struct PackageScan {
 // apk is read from its database because `apk info -v` joins name and version ambiguously.
 const PackageScanScript: str = "if [ -r /etc/os-release ]; then . /etc/os-release; echo \"os|${ID:-}|${VERSION_ID:-}\"; fi; { if [ -r /lib/apk/db/installed ]; then awk -F: '/^P:/{p=$2} /^V:/{v=$2} /^A:/{a=$2} /^$/{if(p!=\"\")print \"apk|\" p \"|\" v \"|\" a \"|\"; p=\"\"} END{if(p!=\"\")print \"apk|\" p \"|\" v \"|\" a \"|\"}' /lib/apk/db/installed; elif command -v dpkg-query >/dev/null 2>&1; then dpkg-query -W -f='deb|${Package}|${Version}|${Architecture}|\\n'; elif command -v rpm >/dev/null 2>&1; then rpm -qa --qf 'rpm|%{NAME}|%{VERSION}-%{RELEASE}|%{ARCH}|%{EPOCH}\\n'; fi; } && echo 'end|ok'"
 
-fn split_bar(arena: *mem.Arena, line: str) []str {
-  parts := array.make_in<str>(arena)
+fn split_bar_into(buf: []str, line: str) []str {
+  n: usize = 0
   start: usize = 0
   for i in 0..line.len + 1 {
     if i == line.len || line[i] == '|' {
-      array.push(&parts, line[start..i])
+      if n < buf.len {
+        buf[n] = line[start..i]
+        n += 1
+      }
       start = i + 1
     }
   }
-  return parts.items
+  return buf[..n]
 }
 
 /// Parses the output of `PackageScanScript`.
 pub fn parse_package_scan(arena: *mem.Arena, output: str) PackageScan {
   scan := PackageScan{}
   pkgs := array.make_borrowing<OsPackage>(arena)
+  defer array.release(&pkgs)
+  field_buf: [8]str
   pos: usize = 0
   for pos < output.len {
     nl := pos
@@ -310,7 +330,7 @@ pub fn parse_package_scan(arena: *mem.Arena, output: str) PackageScan {
     pos = nl + 1
     if line.len > 0 && line[line.len - 1] == '\r' { line = line[..line.len - 1] }
     if line.len == 0 { continue }
-    f := split_bar(arena, line)
+    f := split_bar_into(field_buf[..], line)
     if f.len >= 3 && bytes.equal(f[0], "os") {
       scan.os_id = f[1]
       scan.os_version = f[2]
@@ -326,50 +346,71 @@ pub fn parse_package_scan(arena: *mem.Arena, output: str) PackageScan {
     if f.len >= 5 && f[4].len > 0 && !bytes.equal(f[4], "(none)") { epoch = f[4] }
     array.push(&pkgs, OsPackage{ kind: f[0], name: f[1], version: f[2], arch: f[3], epoch: epoch })
   }
-  scan.packages = pkgs.items
+  out_pkgs := mem.push_array<OsPackage>(arena, pkgs.items.len)
+  _ = slice.copy(out_pkgs, pkgs.items)
+  scan.packages = out_pkgs
   if !scan.complete { scan.error = "package scan output ended early (truncated or the package manager failed)" }
   return scan
 }
 
 const HexUpper: str = "0123456789ABCDEF"
 
-// Percent-encodes everything except purl-safe characters (`A-Z a-z 0-9 . - _ ~`).
-fn purl_escape(arena: *mem.Arena, s: str) str {
-  b := strings.Builder{ arena: arena }
-  for c in s {
+// Streams percent-encoded purl component directly into `b` (`A-Z a-z 0-9 . - _ ~` stay literal).
+fn push_purl_escaped(b: *strings.Builder, s: str) {
+  run: usize = 0
+  for i in 0..s.len {
+    c := s[i]
     safe := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' || c == '~'
-    if safe {
-      strings.push_byte(&b, c)
-    } else {
-      strings.push_byte(&b, '%')
-      strings.push_byte(&b, HexUpper[(c >> 4) & 0x0F])
-      strings.push_byte(&b, HexUpper[c & 0x0F])
+    if !safe {
+      if i > run { strings.push(b, s[run..i]) }
+      esc: [3]u8 = ['%', HexUpper[(c >> 4) & 0x0F], HexUpper[c & 0x0F]]
+      strings.push(b, esc[..])
+      run = i + 1
     }
   }
-  return strings.bytes(&b)
+  if run < s.len { strings.push(b, s[run..]) }
+}
+
+fn push_os_package_purl(b: *strings.Builder, scan: *const PackageScan, p: *const OsPackage) {
+  ns := scan.os_id
+  if ns.len == 0 {
+    if bytes.equal(p.kind, "apk") { ns = "alpine" } else if bytes.equal(p.kind, "deb") { ns = "debian" } else { ns = "redhat" }
+  }
+  strings.push(b, "pkg:")
+  strings.push(b, p.kind)
+  strings.push_byte(b, '/')
+  push_purl_escaped(b, ns)
+  strings.push_byte(b, '/')
+  push_purl_escaped(b, p.name)
+  strings.push_byte(b, '@')
+  push_purl_escaped(b, p.version)
+  sep: u8 = '?'
+  if p.arch.len > 0 {
+    strings.push_byte(b, sep)
+    strings.push(b, "arch=")
+    push_purl_escaped(b, p.arch)
+    sep = '&'
+  }
+  if scan.os_id.len > 0 && scan.os_version.len > 0 {
+    strings.push_byte(b, sep)
+    strings.push(b, "distro=")
+    push_purl_escaped(b, scan.os_id)
+    strings.push_byte(b, '-')
+    push_purl_escaped(b, scan.os_version)
+    sep = '&'
+  }
+  if p.epoch.len > 0 {
+    strings.push_byte(b, sep)
+    strings.push(b, "epoch=")
+    push_purl_escaped(b, p.epoch)
+  }
 }
 
 /// Package URL that vulnerability scanners (Grype, Trivy, Dependency-Track) match against
 /// distro advisories, e.g. `pkg:apk/alpine/musl@1.2.5-r0?arch=x86_64&distro=alpine-3.20.3`.
 pub fn os_package_purl(arena: *mem.Arena, scan: *const PackageScan, p: *const OsPackage) str {
-  ns := scan.os_id
-  if ns.len == 0 {
-    if bytes.equal(p.kind, "apk") { ns = "alpine" } else if bytes.equal(p.kind, "deb") { ns = "debian" } else { ns = "redhat" }
-  }
   b := strings.Builder{ arena: arena }
-  strings.push(&b, strings.format(arena, "pkg:{}/{}/{}@{}", p.kind, purl_escape(arena, ns), purl_escape(arena, p.name), purl_escape(arena, p.version)))
-  sep: str = "?"
-  if p.arch.len > 0 {
-    strings.push(&b, strings.format(arena, "{}arch={}", sep, purl_escape(arena, p.arch)))
-    sep = "&"
-  }
-  if scan.os_id.len > 0 && scan.os_version.len > 0 {
-    strings.push(&b, strings.format(arena, "{}distro={}-{}", sep, purl_escape(arena, scan.os_id), purl_escape(arena, scan.os_version)))
-    sep = "&"
-  }
-  if p.epoch.len > 0 {
-    strings.push(&b, strings.format(arena, "{}epoch={}", sep, purl_escape(arena, p.epoch)))
-  }
+  push_os_package_purl(&b, scan, p)
   return strings.bytes(&b)
 }
 
@@ -381,24 +422,36 @@ pub fn scan_live_oci_packages(arena: *mem.Arena, image_tag: str, platform: str) 
   if image_tag.len == 0 { return PackageScan{ error: "no image to scan" } }
   cli := detect_oci_builder(arena)
   if cli.len == 0 { return PackageScan{ error: "no OCI builder found in PATH to scan the image" } }
-  full := array.make_in<[]const u8>(arena)
-  array.push(&full, cli)
-  array.push(&full, "run")
-  array.push(&full, "--rm")
-  array.push(&full, "--pull=never")
+  full: [11][]const u8
+  n: usize = 0
+  full[n] = cli
+  n += 1
+  full[n] = "run"
+  n += 1
+  full[n] = "--rm"
+  n += 1
+  full[n] = "--pull=never"
+  n += 1
   if platform.len > 0 {
-    array.push(&full, "--platform")
-    array.push(&full, platform)
+    full[n] = "--platform"
+    n += 1
+    full[n] = platform
+    n += 1
   }
-  array.push(&full, "--entrypoint")
-  array.push(&full, "sh")
-  array.push(&full, image_tag)
-  array.push(&full, "-c")
-  array.push(&full, PackageScanScript)
+  full[n] = "--entrypoint"
+  n += 1
+  full[n] = "sh"
+  n += 1
+  full[n] = image_tag
+  n += 1
+  full[n] = "-c"
+  n += 1
+  full[n] = PackageScanScript
+  n += 1
   cap := process.capture(
     arena,
     cli,
-    full.items,
+    full[..n],
     process.Options{ environment: inherit_env(arena), group: true },
     process.CaptureOptions{ timeout: 120 * time.Second, output_limit: 64 * mem.MiB, error_limit: 16 * 1024 },
   ) catch {
@@ -412,36 +465,29 @@ pub fn scan_live_oci_packages(arena: *mem.Arena, image_tag: str, platform: str) 
 
 // Appends the OS component and one component per package; returns the new component count.
 // The OS component lets scanners pick the right distro advisory feed.
-pub fn append_os_components(arena: *mem.Arena, b: *strings.Builder, scan: *const PackageScan, count: usize) usize {
+pub fn append_os_components(_arena: *mem.Arena, b: *strings.Builder, scan: *const PackageScan, count: usize) usize {
   n := count
   if scan.os_id.len > 0 {
-    if n > 0 { strings.push(b, ",") }
-    strings.push(
-      b,
-      strings.format(
-        arena,
-        "{{\"type\":\"operating-system\",\"name\":{},\"version\":{}}}",
-        json.write_string(arena, scan.os_id),
-        json.write_string(arena, scan.os_version),
-      ),
-    )
+    if n > 0 { strings.push_byte(b, ',') }
+    strings.push(b, "{\"type\":\"operating-system\",\"name\":")
+    push_json_str(b, scan.os_id)
+    strings.push(b, ",\"version\":")
+    push_json_str(b, scan.os_version)
+    strings.push_byte(b, '}')
     n += 1
   }
   for i in 0..scan.packages.len {
     p := &scan.packages[i]
-    purl := os_package_purl(arena, scan, p)
-    if n > 0 { strings.push(b, ",") }
-    strings.push(
-      b,
-      strings.format(
-        arena,
-        "{{\"type\":\"library\",\"bom-ref\":{},\"name\":{},\"version\":{},\"purl\":{}}}",
-        json.write_string(arena, purl),
-        json.write_string(arena, p.name),
-        json.write_string(arena, p.version),
-        json.write_string(arena, purl),
-      ),
-    )
+    if n > 0 { strings.push_byte(b, ',') }
+    strings.push(b, "{\"type\":\"library\",\"bom-ref\":\"")
+    push_os_package_purl(b, scan, p)
+    strings.push(b, "\",\"name\":")
+    push_json_str(b, p.name)
+    strings.push(b, ",\"version\":")
+    push_json_str(b, p.version)
+    strings.push(b, ",\"purl\":\"")
+    push_os_package_purl(b, scan, p)
+    strings.push(b, "\"}")
     n += 1
   }
   return n
@@ -466,62 +512,51 @@ pub fn write_cyclonedx_sbom(
     }
   }
   dt := time.date_time(time.realtime_now(), 0)
-  ts := strings.format(arena, "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
   comp_count: usize = 0
 
-  b := strings.Builder{ arena: arena }
-  strings.push(
-    &b,
-    strings.format(
-      arena,
-      "{{\"bomFormat\":\"CycloneDX\",\"specVersion\":\"1.5\",\"version\":1,\"metadata\":{{\"timestamp\":{},\"tools\":[{{\"vendor\":\"17robots\",\"name\":\"draw\",\"version\":{}}}],\"component\":{{\"type\":\"container\",\"name\":{},\"version\":{},\"properties\":[{{\"name\":\"draw:target\",\"value\":{}}},{{\"name\":\"draw:recipe_hash\",\"value\":{}}},{{\"name\":\"draw:context_hash\",\"value\":{}}}]}}}},\"components\":[",
-      json.write_string(arena, ts),
-      json.write_string(arena, draw_version()),
-      json.write_string(arena, res.primary_tag),
-      json.write_string(arena, res.recipe_hash),
-      json.write_string(arena, res.target),
-      json.write_string(arena, res.recipe_hash),
-      json.write_string(arena, res.context_hash),
-    ),
-  )
+  b := strings.make_builder(arena, 1024)
+  strings.push(&b, "{\"bomFormat\":\"CycloneDX\",\"specVersion\":\"1.5\",\"version\":1,\"metadata\":{\"timestamp\":\"")
+  strings.push_format(&b, "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
+  strings.push(&b, "\",\"tools\":[{\"vendor\":\"17robots\",\"name\":\"draw\",\"version\":")
+  push_json_str(&b, draw_version())
+  strings.push(&b, "}],\"component\":{\"type\":\"container\",\"name\":")
+  push_json_str(&b, res.primary_tag)
+  strings.push(&b, ",\"version\":")
+  push_json_str(&b, res.recipe_hash)
+  strings.push(&b, ",\"properties\":[{\"name\":\"draw:target\",\"value\":")
+  push_json_str(&b, res.target)
+  strings.push(&b, "},{\"name\":\"draw:recipe_hash\",\"value\":")
+  push_json_str(&b, res.recipe_hash)
+  strings.push(&b, "},{\"name\":\"draw:context_hash\",\"value\":")
+  push_json_str(&b, res.context_hash)
+  strings.push(&b, "}]}},\"components\":[")
   for s in recipe.stages {
-    if comp_count > 0 { strings.push(&b, ",") }
-    strings.push(
-      &b,
-      strings.format(
-        arena,
-        "{{\"type\":\"container\",\"name\":{},\"version\":{},\"purl\":{}}}",
-        json.write_string(arena, s.from),
-        json.write_string(arena, s.name),
-        json.write_string(arena, strings.format(arena, "pkg:oci/{}", s.from)),
-      ),
-    )
+    if comp_count > 0 { strings.push_byte(&b, ',') }
+    strings.push(&b, "{\"type\":\"container\",\"name\":")
+    push_json_str(&b, s.from)
+    strings.push(&b, ",\"version\":")
+    push_json_str(&b, s.name)
+    strings.push(&b, ",\"purl\":")
+    push_json_str(&b, strings.format(arena, "pkg:oci/{}", s.from))
+    strings.push_byte(&b, '}')
     comp_count += 1
   }
   if recipe.vm.enabled && recipe.vm.base_image.len > 0 {
-    if comp_count > 0 { strings.push(&b, ",") }
-    strings.push(
-      &b,
-      strings.format(
-        arena,
-        "{{\"type\":\"operating-system\",\"name\":{},\"version\":{}}}",
-        json.write_string(arena, recipe.vm.base_image),
-        json.write_string(arena, recipe.target),
-      ),
-    )
+    if comp_count > 0 { strings.push_byte(&b, ',') }
+    strings.push(&b, "{\"type\":\"operating-system\",\"name\":")
+    push_json_str(&b, recipe.vm.base_image)
+    strings.push(&b, ",\"version\":")
+    push_json_str(&b, recipe.target)
+    strings.push_byte(&b, '}')
     comp_count += 1
   }
   if recipe.vm.enabled && recipe.vm.from_oci.len > 0 {
-    if comp_count > 0 { strings.push(&b, ",") }
-    strings.push(
-      &b,
-      strings.format(
-        arena,
-        "{{\"type\":\"container\",\"name\":{},\"purl\":{}}}",
-        json.write_string(arena, recipe.vm.from_oci),
-        json.write_string(arena, strings.format(arena, "pkg:oci/{}", recipe.vm.from_oci)),
-      ),
-    )
+    if comp_count > 0 { strings.push_byte(&b, ',') }
+    strings.push(&b, "{\"type\":\"container\",\"name\":")
+    push_json_str(&b, recipe.vm.from_oci)
+    strings.push(&b, ",\"purl\":")
+    push_json_str(&b, strings.format(arena, "pkg:oci/{}", recipe.vm.from_oci))
+    strings.push_byte(&b, '}')
     comp_count += 1
   }
   scan_err: str = ""
@@ -550,6 +585,13 @@ pub struct SbomPolicyResult {
   violations: []str,
 }
 
+fn copy_str_list(arena: *mem.Arena, src: []const str) []str {
+  if src.len == 0 { return [] }
+  out := mem.push_array<str>(arena, src.len)
+  _ = slice.copy(out, src)
+  return out
+}
+
 // Evaluates supply-chain gates against a generated CycloneDX 1.5 SBOM JSON file:
 // - `deny_pkgs`: list of forbidden package name/version substrings (e.g., "openssl=1.0", "curl", "busybox")
 // - `max_components`: fail if total SBOM components exceed this cap (0 = unlimited)
@@ -559,14 +601,15 @@ pub fn check_sbom_policy(arena: *mem.Arena, sbom_path: str, deny_pkgs: []str, ma
 
 // Like check_sbom_policy; `require_packages` also fails when the SBOM lists no apk/deb/rpm packages.
 pub fn check_sbom_policy_ext(arena: *mem.Arena, sbom_path: str, deny_pkgs: []str, max_components: usize, require_packages: bool) SbomPolicyResult {
-  vlist := array.make_in<str>(arena)
+  vlist := array.make_borrowing<str>(arena)
+  defer array.release(&vlist)
   raw := fs.read_all(arena, sbom_path, 16 * mem.MiB) catch {
     array.push(&vlist, strings.format(arena, "cannot read SBOM '{}'", sbom_path))
-    return SbomPolicyResult{ ok: false, violations: vlist.items }
+    return SbomPolicyResult{ ok: false, violations: copy_str_list(arena, vlist.items) }
   }
   doc := json.parse(arena, raw) catch {
     array.push(&vlist, strings.format(arena, "invalid JSON in SBOM '{}'", sbom_path))
-    return SbomPolicyResult{ ok: false, violations: vlist.items }
+    return SbomPolicyResult{ ok: false, violations: copy_str_list(arena, vlist.items) }
   }
   comps := json.object_get(doc, "components")
   total: usize = 0
@@ -578,14 +621,16 @@ pub fn check_sbom_policy_ext(arena: *mem.Arena, sbom_path: str, deny_pkgs: []str
     }
     item := comps.first
     for item != nil {
-      cname := json.get<str>(item, "name") catch ""
-      cver := json.get<str>(item, "version") catch ""
       cpurl := json.get<str>(item, "purl") catch ""
       if bytes.starts_with(cpurl, "pkg:apk/") || bytes.starts_with(cpurl, "pkg:deb/") || bytes.starts_with(cpurl, "pkg:rpm/") { os_pkgs += 1 }
-      full_id := strings.format(arena, "{}={} {}", cname, cver, cpurl)
-      for pat in deny_pkgs {
-        if pat.len > 0 && contains_ascii_fold(full_id, pat) {
-          array.push(&vlist, strings.format(arena, "denied component '{}' (version '{}') matches policy pattern '{}'", cname, cver, pat))
+      if deny_pkgs.len > 0 {
+        cname := json.get<str>(item, "name") catch ""
+        cver := json.get<str>(item, "version") catch ""
+        full_id := strings.format(arena, "{}={} {}", cname, cver, cpurl)
+        for pat in deny_pkgs {
+          if pat.len > 0 && contains_ascii_fold(full_id, pat) {
+            array.push(&vlist, strings.format(arena, "denied component '{}' (version '{}') matches policy pattern '{}'", cname, cver, pat))
+          }
         }
       }
       item = item.next
@@ -597,13 +642,14 @@ pub fn check_sbom_policy_ext(arena: *mem.Arena, sbom_path: str, deny_pkgs: []str
   return SbomPolicyResult{
     ok: vlist.items.len == 0,
     components: total,
-    violations: vlist.items,
+    violations: copy_str_list(arena, vlist.items),
   }
 }
 
 /// Applies a recipe's `sbom { ... }` gate to a live package scan of the built image.
 pub fn check_package_policy(arena: *mem.Arena, scan: *const PackageScan, policy: *const SbomPolicySpec) SbomPolicyResult {
-  vlist := array.make_in<str>(arena)
+  vlist := array.make_borrowing<str>(arena)
+  defer array.release(&vlist)
   total := scan.packages.len
   if policy.require_packages && total == 0 {
     array.push(&vlist, "no OS package database found in the image (policy require_packages = true)")
@@ -611,16 +657,18 @@ pub fn check_package_policy(arena: *mem.Arena, scan: *const PackageScan, policy:
   if policy.max_components > 0 && total > policy.max_components {
     array.push(&vlist, strings.format(arena, "image has {} packages, more than policy max_components {}", total, policy.max_components))
   }
-  for i in 0..scan.packages.len {
-    p := &scan.packages[i]
-    full_id := strings.format(arena, "{}={} {}", p.name, p.version, os_package_purl(arena, scan, p))
-    for pat in policy.deny {
-      if pat.len > 0 && contains_ascii_fold(full_id, pat) {
-        array.push(&vlist, strings.format(arena, "denied package '{}' (version '{}') matches policy pattern '{}'", p.name, p.version, pat))
+  if policy.deny.len > 0 {
+    for i in 0..scan.packages.len {
+      p := &scan.packages[i]
+      full_id := strings.format(arena, "{}={} {}", p.name, p.version, os_package_purl(arena, scan, p))
+      for pat in policy.deny {
+        if pat.len > 0 && contains_ascii_fold(full_id, pat) {
+          array.push(&vlist, strings.format(arena, "denied package '{}' (version '{}') matches policy pattern '{}'", p.name, p.version, pat))
+        }
       }
     }
   }
-  return SbomPolicyResult{ ok: vlist.items.len == 0, components: total, violations: vlist.items }
+  return SbomPolicyResult{ ok: vlist.items.len == 0, components: total, violations: copy_str_list(arena, vlist.items) }
 }
 
 /// Whether `hay` contains `needle`, ignoring ASCII case (package names and purls are compared this way).
@@ -638,8 +686,23 @@ pub fn contains_ascii_fold(hay: []const u8, needle: []const u8) bool {
 /// joined violations. A scan that fails or is cut short fails the gate, unless `allow_unenforced`
 /// is set, in which case it is reported through `warn` instead.
 pub fn enforce_recipe_sbom_policy(arena: *mem.Arena, recipe: *const RecipeSpec, image_tag: str, platform: str, allow_unenforced: bool, warn: *str) str {
+  return enforce_recipe_sbom_policy_with_scan(arena, recipe, image_tag, platform, allow_unenforced, warn, nil, nil)
+}
+
+fn enforce_recipe_sbom_policy_with_scan(
+  arena: *mem.Arena,
+  recipe: *const RecipeSpec,
+  image_tag: str,
+  platform: str,
+  allow_unenforced: bool,
+  warn: *str,
+  scan_out: *PackageScan,
+  scanned_out: *bool,
+) str {
   if !sbom_policy_active(&recipe.sbom_policy) { return "" }
   scan := scan_live_oci_packages(arena, image_tag, platform)
+  if scan_out != nil { scan_out.* = scan }
+  if scanned_out != nil { scanned_out.* = true }
   if !scan.complete {
     msg := strings.format(arena, "SBOM policy cannot be enforced: {}", scan.error)
     if !allow_unenforced { return strings.format(arena, "{} (pass --allow-unenforced-policy to build anyway)", msg) }
@@ -675,7 +738,8 @@ pub fn prune_draw_dir(arena: *mem.Arena, draw_dir: str, keep_history: usize, pru
     if fs.exists(hist_path) {
       empty_b: []u8
       raw := fs.read_all(arena, hist_path, 4 * mem.MiB) catch empty_b
-      lines := array.make_in<str>(arena)
+      lines := array.make_borrowing<str>(arena)
+      defer array.release(&lines)
       pos: usize = 0
       for pos < raw.len {
         nl := pos
@@ -688,7 +752,7 @@ pub fn prune_draw_dir(arena: *mem.Arena, draw_dir: str, keep_history: usize, pru
         b := strings.Builder{ arena: arena }
         for i in drop_n..lines.items.len {
           strings.push(&b, lines.items[i])
-          strings.push(&b, "\n")
+          strings.push_byte(&b, '\n')
         }
         _ = fs.write_all(hist_path, strings.bytes(&b)) catch {}
         res.history_trimmed = drop_n

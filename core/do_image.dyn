@@ -40,12 +40,22 @@ pub struct DoCredentials {
 
 // The environment variables `c` is missing, as a build error, or "" (names only, never values).
 fn do_credentials_problem(arena: *mem.Arena, c: *const DoCredentials) str {
-  missing := array.make_in<str>(arena)
-  if c.token.len == 0 { array.push(&missing, "DIGITALOCEAN_TOKEN") }
-  if c.spaces_key.len == 0 { array.push(&missing, "SPACES_ACCESS_KEY_ID") }
-  if c.spaces_secret.len == 0 { array.push(&missing, "SPACES_SECRET_ACCESS_KEY") }
-  if missing.items.len == 0 { return "" }
-  return strings.format(arena, "target = do_image requires {} in the environment", strings.join(arena, missing.items, ", "))
+  missing: [3]str
+  n: usize = 0
+  if c.token.len == 0 {
+    missing[n] = "DIGITALOCEAN_TOKEN"
+    n += 1
+  }
+  if c.spaces_key.len == 0 {
+    missing[n] = "SPACES_ACCESS_KEY_ID"
+    n += 1
+  }
+  if c.spaces_secret.len == 0 {
+    missing[n] = "SPACES_SECRET_ACCESS_KEY"
+    n += 1
+  }
+  if n == 0 { return "" }
+  return strings.format(arena, "target = do_image requires {} in the environment", strings.join(arena, missing[..n], ", "))
 }
 
 fn build_do_image(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const BuildOptions, script: str, ctx_hash: str, tag_name: str) BuildResult {
@@ -68,17 +78,24 @@ struct SpacesApi {
   bucket: str,
   access_key: str,
   secret_key: str,
+  pool: *http.ClientPool,
 }
 
 // S3 URI encoding: every byte but the unreserved ones (and `/` when `keep_slash`) as `%XX`.
 fn s3_uri_encode(arena: *mem.Arena, s: str, keep_slash: bool) str {
   if !keep_slash { return url_encode_form(arena, s) }
-  parts := strings.split(arena, s, "/")
-  enc := array.make_in<str>(arena)
-  for p in parts {
-    array.push(&enc, url_encode_form(arena, p))
+  hex_chars := "0123456789ABCDEF"
+  b := strings.Builder{ arena: arena }
+  for ch in s {
+    is_unreserved := (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.' || ch == '~' || ch == '/'
+    if is_unreserved {
+      strings.push_byte(&b, ch)
+    } else {
+      esc: [3]u8 = ['%', hex_chars[(ch >> 4) & 0x0f], hex_chars[ch & 0x0f]]
+      strings.push(&b, esc[..])
+    }
   }
-  return strings.join(arena, enc.items, "/")
+  return strings.bytes(&b)
 }
 
 fn spaces_object_path(arena: *mem.Arena, api: *const SpacesApi, key: str) str {
@@ -89,12 +106,14 @@ fn spaces_object_path(arena: *mem.Arena, api: *const SpacesApi, key: str) str {
 // sorted by name, `host` included.
 fn sigv4_authorization(arena: *mem.Arena, t: *const AmzTime, region: str, service: str, access_key: str, secret_key: str, method: str, path: str, canon_query: str, headers: []const KvPair, payload_hash: str) str {
   canon_headers := strings.Builder{ arena: arena }
-  names := array.make_in<str>(arena)
-  for h in headers {
-    strings.push(&canon_headers, strings.format(arena, "{}:{}\n", h.key, trim_ascii(h.value)))
-    array.push(&names, h.key)
+  signed_b := strings.Builder{ arena: arena }
+  for i in 0..headers.len {
+    h := &headers[i]
+    strings.push_format(&canon_headers, "{}:{}\n", h.key, trim_ascii(h.value))
+    if i > 0 { strings.push_byte(&signed_b, ';') }
+    strings.push(&signed_b, h.key)
   }
-  signed := strings.join(arena, names.items, ";")
+  signed := strings.bytes(&signed_b)
   canon_req := strings.format(arena, "{}\n{}\n{}\n{}\n{}\n{}", method, path, canon_query, strings.bytes(&canon_headers), signed, payload_hash)
   sig := sigv4_signature(arena, t, region, service, secret_key, canon_req)
   return strings.format(arena, "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}", access_key, sigv4_scope(arena, t, region, service), signed, sig)
@@ -139,7 +158,7 @@ fn spaces_request(arena: *mem.Arena, api: *const SpacesApi, method: str, key: st
   ]
   url := strings.format(arena, "{}{}", api.endpoint, path)
   if query.len > 0 { url = strings.format(arena, "{}?{}", url, query) }
-  resp := native_http_do(arena, method, url, hdrs[..], body, true, 300) catch {
+  resp := native_http_do_pooled(arena, api.pool, method, url, hdrs[..], body, true, 300) catch {
     return SpacesResp{ status: 0, body: "native HTTP request failed", ok: false }
   }
   return SpacesResp{ status: resp.status, body: resp.body, etag: native_header(&resp, "ETag"), ok: resp.ok }
@@ -210,16 +229,21 @@ fn spaces_delete_object(arena: *mem.Arena, api: *const SpacesApi, key: str, inte
   return spaces_cleanup(arena, api, key, "", strings.format(arena, "Spaces DELETE {}", key), interval)
 }
 
-// Reads up to `n` bytes of `f` into `arena`; fewer only at the end of the file or on a read error.
-fn read_up_to(arena: *mem.Arena, f: *fs.File, n: u64) []u8 {
-  buf := mem.push_bytes(arena, #cast(usize, n))
+// Reads up to `dst.len` bytes of `f` into `dst`; fewer only at EOF or on a read error.
+fn read_into(f: *fs.File, dst: []u8) []u8 {
   got: usize = 0
-  for got < buf.len {
-    k := fs.read(f, buf[got..]) catch 0
+  for got < dst.len {
+    k := fs.read(f, dst[got..]) catch 0
     if k == 0 { break }
     got += k
   }
-  return buf[..got]
+  return dst[..got]
+}
+
+// Reads up to `n` bytes of `f` into `arena`; fewer only at the end of the file or on a read error.
+fn read_up_to(arena: *mem.Arena, f: *fs.File, n: u64) []u8 {
+  buf := mem.push_bytes(arena, #cast(usize, n))
+  return read_into(f, buf)
 }
 
 struct UploadOutcome {
@@ -264,13 +288,19 @@ fn spaces_upload(arena: *mem.Arena, api: *const SpacesApi, key: str, path: str, 
 
   done := strings.Builder{ arena: arena }
   strings.push(&done, "<CompleteMultipartUpload>")
+  buf_arena := mem.arena_alloc(0)
+  defer mem.arena_release(buf_arena)
+  part_buf := mem.push_bytes(buf_arena, #cast(usize, part_size))
+  part_scratch := mem.arena_alloc(0)
+  defer mem.arena_release(part_scratch)
+
   part: u32 = 1
   off: u64 = 0
   for off < size {
+    mem.arena_reset(part_scratch)
     n := size - off
     if n > part_size { n = part_size }
-    scratch := mem.arena_alloc(0)
-    data := read_up_to(scratch, &f, n)
+    data := read_into(&f, part_buf[..#cast(usize, n)])
     perr: str = ""
     etag: str = ""
     if data.len != n {
@@ -280,20 +310,20 @@ fn spaces_upload(arena: *mem.Arena, api: *const SpacesApi, key: str, path: str, 
         api: api,
         method: "PUT",
         key: key,
-        query: strings.format(arena, "partNumber={}&uploadId={}", part, id_q),
+        query: strings.format(part_scratch, "partNumber={}&uploadId={}", part, id_q),
         body: data,
-        what: strings.format(arena, "Spaces UploadPart {}", part),
-        keep: arena,
+        what: strings.format(part_scratch, "Spaces UploadPart {}", part),
+        keep: part_scratch,
       }
-      perr = spaces_call(arena, &c, &deadline, wait, interval)
+      perr = spaces_call(part_scratch, &c, &deadline, wait, interval)
       etag = c.etag
-      if perr.len == 0 && etag.len == 0 { perr = strings.format(arena, "Spaces UploadPart {} returned no ETag", part) }
+      if perr.len == 0 && etag.len == 0 { perr = strings.format(part_scratch, "Spaces UploadPart {} returned no ETag", part) }
+      if perr.len > 0 { perr = strings.clone(arena, perr) }
     }
-    mem.arena_release(scratch)
     if perr.len > 0 {
       return UploadOutcome{ error: perr, cleanup: spaces_cleanup(arena, api, key, abort_q, "Spaces AbortMultipartUpload", interval) }
     }
-    strings.push(&done, strings.format(arena, "<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>", part, etag))
+    strings.push_format(&done, "<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>", part, etag)
     off += n
     part += 1
   }
@@ -312,6 +342,7 @@ struct DoApi {
   // `scheme://host[:port]`, no trailing slash.
   endpoint: str,
   headers: []const KvPair,
+  pool: *http.ClientPool,
 }
 
 // The numeric id of the image in a `POST /v2/images` answer, or "".
@@ -331,7 +362,7 @@ struct DoImageWait {
 
 // Only `available` is done; `deleted` / `retired`, or an `error_message`, fails the import.
 fn do_image_step(arena: *mem.Arena, w: *DoImageWait) PollStep {
-  r := curl_request(arena, "GET", w.image_url, w.api.headers, "")
+  r := curl_request_pooled(arena, w.api.pool, "GET", w.image_url, w.api.headers, "")
   if !r.ok { return PollStep{ state: PollWaiting, detail: http_failure_detail(arena, "DigitalOcean GET image", &r) } }
   doc := json.parse(arena, r.body) catch { return PollStep{ state: PollWaiting, detail: "DigitalOcean GET image returned no image" } }
   img := json.get<*const json.Value>(doc, "image") catch { return PollStep{ state: PollWaiting, detail: "DigitalOcean GET image returned no image" } }
@@ -353,7 +384,7 @@ fn do_delete_image(arena: *mem.Arena, api: *const DoApi, image_id: str, interval
   last: str = ""
   for attempt in 0..3 {
     if attempt > 0 { time.sleep(interval) }
-    r := curl_request(arena, "DELETE", url, api.headers, "")
+    r := curl_request_pooled(arena, api.pool, "DELETE", url, api.headers, "")
     if r.ok || r.status == 404 { return "" }
     last = http_failure_detail(arena, strings.format(arena, "DigitalOcean DELETE image {}", image_id), &r)
     if !transient_status(r.status) { break }
@@ -372,7 +403,8 @@ fn scrub_secrets(arena: *mem.Arena, text: str, secrets: []const str) str {
 
 // `why`, then what the cleanup did, or what it could not do; scrubbed of `secrets`.
 fn do_failure(arena: *mem.Arena, secrets: []const str, why: str, cleaned: str, problems: []const str) BuildResult {
-  left := array.make_in<str>(arena)
+  left := array.make_borrowing<str>(arena)
+  defer array.release(&left)
   for p in problems {
     if p.len > 0 { array.push(&left, p) }
   }
@@ -487,7 +519,9 @@ fn bake_do_image(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const Buil
   if sp_region.len == 0 { sp_region = recipe.vm.region }
   sp_ep := trim_trailing_slash(recipe.vm.spaces_endpoint)
   if sp_ep.len == 0 { sp_ep = strings.format(arena, "https://{}.digitaloceanspaces.com", sp_region) }
-  spaces := SpacesApi{ endpoint: sp_ep, region: sp_region, bucket: recipe.vm.spaces_bucket, access_key: creds.spaces_key, secret_key: creds.spaces_secret }
+  spaces_pool := native_http_pool_init(arena, true, 300, bytes.starts_with(sp_ep, "https://"))
+  defer http.pool_close(&spaces_pool)
+  spaces := SpacesApi{ endpoint: sp_ep, region: sp_region, bucket: recipe.vm.spaces_bucket, access_key: creds.spaces_key, secret_key: creds.spaces_secret, pool: &spaces_pool }
   // Unique per build, so concurrent builds of one recipe never share (or clean up) an object or an
   // image name; every cleanup below names only this build's own object and image id.
   img_name := strings.format(arena, "{}-{}-{}", tag_name, recipe.recipe_hash[..8], do_build_id(arena))
@@ -510,8 +544,10 @@ fn bake_do_image(arena: *mem.Arena, recipe: *const RecipeSpec, opts: *const Buil
     KvPair{ key: "Authorization", value: strings.format(arena, "Bearer {}", creds.token) },
     KvPair{ key: "Content-Type", value: "application/json" },
   ]
-  api := DoApi{ endpoint: ep, headers: do_hdrs[..] }
-  r := curl_request(arena, "POST", strings.format(arena, "{}/v2/images", ep), api.headers, do_import_body(arena, recipe, img_name, url))
+  do_pool := native_http_pool_init(arena, true, 30, bytes.starts_with(ep, "https://"))
+  defer http.pool_close(&do_pool)
+  api := DoApi{ endpoint: ep, headers: do_hdrs[..], pool: &do_pool }
+  r := curl_request_pooled(arena, api.pool, "POST", strings.format(arena, "{}/v2/images", ep), api.headers, do_import_body(arena, recipe, img_name, url))
   if !r.ok {
     _ = fs.remove(out_disk) catch {}
     cleanup: [1]str = [spaces_delete_object(arena, &spaces, key, interval)]

@@ -642,3 +642,53 @@ fn test_bake_targets_have_own_files() {
   meta := fs.metadata(p1) catch fs.Metadata{}
   testing.expect((meta.mode & 0o077) == 0, "the digest file is private")
 }
+
+// Verifies linear-time glob/`**` matching, selective `!` directory pruning, stat-only watch
+// signatures, and append-mode history logging.
+fn test_perf_glob_pruning_stat_sig_and_history_append() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  // Pathological glob and `**` patterns complete instantaneously without exponential blowup.
+  testing.expect(!context_path_ignored(arena, ["*a*a*a*a*a*a*a*a*a*a*a*a*b"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), "linear glob_segment mismatch")
+  testing.expect(context_path_ignored(arena, ["*a*a*a*a*a*a*a*a*a*a*a*a*b"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"), "linear glob_segment match")
+  testing.expect(!context_path_ignored(arena, ["**/a/**/a/**/a/**/a/**/a/**/b"], "a/a/a/a/a/a/a/a/a/a/a/a/c"), "linear match_segments mismatch")
+  testing.expect(context_path_ignored(arena, ["**/a/**/a/**/a/**/a/**/a/**/b"], "x/a/y/a/z/a/w/a/v/a/u/b"), "linear match_segments match")
+  testing.expect(!context_path_ignored(arena, ["docs/**"], "docs"), "trailing ** requires descendant")
+  testing.expect(context_path_ignored(arena, ["docs/**"], "docs/index.md"), "trailing ** matches child")
+
+  // Selective `!` pruning: `!README.md` still prunes `.git` and `node_modules`, while
+  // `!target/keep.txt` only descends into `target/`.
+  rules := compile_ignore_rules(arena, [".git", "node_modules", "target", "!README.md", "!target/keep.txt", ".draw"])
+  seg_git: [1]str = [".git"]
+  seg_nm: [1]str = ["node_modules"]
+  seg_tgt: [1]str = ["target"]
+  seg_draw: [1]str = [".draw"]
+  testing.expect(!excluded_dir_may_reinclude(rules, seg_git[..]), ".git stays pruned with !README.md")
+  testing.expect(!excluded_dir_may_reinclude(rules, seg_nm[..]), "node_modules stays pruned with !README.md")
+  testing.expect(excluded_dir_may_reinclude(rules, seg_tgt[..]), "target descends for !target/keep.txt")
+  testing.expect(!excluded_dir_may_reinclude(rules, seg_draw[..]), ".draw at end overrides all negations")
+
+  // Stat-only signature tracks changes without reading file contents and ignores excluded files.
+  sc := scratch_enter(arena, "draw-stat-sig-test")
+  defer scratch_leave(arena, &sc)
+  dir := sc.dir
+  write_file_in(arena, dir, "app.txt", "hello")
+  ig_a := ["*.log"]
+  ig: []const str = ig_a[..]
+  s1 := context_stat_signature(arena, dir, "", ig)
+  write_file_in(arena, dir, "ignored.log", "noise")
+  testing.expect(bytes.equal(s1, context_stat_signature(arena, dir, "", ig)), "ignored files do not alter stat signature")
+  write_file_in(arena, dir, "app.txt", "hello world!")
+  s2 := context_stat_signature(arena, dir, "", ig)
+  testing.expect(!bytes.equal(s1, s2), "size/mtime change updates stat signature")
+
+  // Append-mode build history preserves all entries across multiple builds.
+  rec := RecipeSpec{ name: "hist-app", target: "oci", recipe_hash: "r1" }
+  res1 := BuildResult{ primary_tag: "localhost/hist:1", artifact_id: "id1", recipe_hash: "r1", context_hash: "c1" }
+  res2 := BuildResult{ primary_tag: "localhost/hist:2", artifact_id: "id2", recipe_hash: "r2", context_hash: "c2", cached: true }
+  record_build_history(arena, &rec, &res1)
+  record_build_history(arena, &rec, &res2)
+  raw := fs.read_all(arena, ".draw/history.log", 65536) catch []
+  testing.expect(contains(raw, "id=id1") && contains(raw, "id=id2") && contains(raw, "status=cached"), "history append keeps every build line")
+}

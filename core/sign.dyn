@@ -4,7 +4,6 @@
 use "core/bytes"
 use "core/crypto/ed25519"
 use "core/io"
-use "heap/container/array"
 use "heap/encoding/base64"
 use json "heap/encoding/json"
 use "heap/mem"
@@ -169,13 +168,29 @@ pub fn sign_build_result(arena: *mem.Arena, recipe_name: str, res: *const BuildR
 /// Like `sign_build_result`, writing `.draw/<stem>.sig.json` and `.draw/<stem>.slsa.intoto.json`
 /// (a bake target building a shared recipe uses its own stem, so parallel targets never collide).
 pub fn sign_build_result_as(arena: *mem.Arena, recipe_name: str, stem: str, res: *const BuildResult, key_path: str) str!io.IoErr {
+  return try sign_build_result_with_digest(arena, recipe_name, stem, res, key_path, "", "")
+}
+
+// Like `sign_build_result_as`, reusing a precomputed subject `digest` and `sbom_sha` when provided
+// so multi-GB `.qcow2` disks and SBOM files are each read and SHA-256 hashed only once.
+fn sign_build_result_with_digest(
+  arena: *mem.Arena,
+  recipe_name: str,
+  stem: str,
+  res: *const BuildResult,
+  key_path: str,
+  pre_digest: str,
+  pre_sbom_sha: str,
+) str!io.IoErr {
   kp := try ensure_signing_key(arena, key_path)
   seed := base64.decode(arena, kp.private_b64) catch { fail .InvalidInput }
   if seed.len != 32 { fail .InvalidInput }
 
-  sbom_sha := sha256_file_hex(arena, res.sbom_path)
+  sbom_sha := pre_sbom_sha
+  if sbom_sha.len == 0 { sbom_sha = sha256_file_hex(arena, res.sbom_path) }
   // Sign the image's content digest only; without one there is nothing to attest to.
-  digest := signed_subject_digest(arena, res)
+  digest := pre_digest
+  if digest.len == 0 { digest = signed_subject_digest(arena, res) }
   if digest.len == 0 { fail .InvalidInput }
 
   ts := now_unix_secs()
@@ -215,31 +230,41 @@ pub fn sign_build_result_as(arena: *mem.Arena, recipe_name: str, stem: str, res:
     payload,
   )
   try fs.write_all(out_path, envelope)
-  _ = try write_slsa_provenance_as(arena, recipe_name, stem, res, &kp)
+  _ = try write_slsa_provenance_with(arena, recipe_name, stem, res, &kp, digest, sbom_sha)
   return out_path
 }
 
 // Writes a standards-compliant DSSE (`application/vnd.in-toto+json`) SLSA v1.0 Provenance attestation
 // to `.draw/<recipe_name>.slsa.intoto.json`, signed with Ed25519 over the DSSE PAE message.
 pub fn write_slsa_provenance(arena: *mem.Arena, recipe_name: str, res: *const BuildResult, kp: *const SigningKeypair) str!io.IoErr {
-  return try write_slsa_provenance_as(arena, recipe_name, recipe_name, res, kp)
+  return try write_slsa_provenance_with(arena, recipe_name, recipe_name, res, kp, "", "")
 }
 
-fn write_slsa_provenance_as(arena: *mem.Arena, recipe_name: str, stem: str, res: *const BuildResult, kp: *const SigningKeypair) str!io.IoErr {
+fn write_slsa_provenance_with(
+  arena: *mem.Arena,
+  recipe_name: str,
+  stem: str,
+  res: *const BuildResult,
+  kp: *const SigningKeypair,
+  pre_subject: str,
+  pre_sbom_sha: str,
+) str!io.IoErr {
   seed := base64.decode(arena, kp.private_b64) catch { fail .InvalidInput }
   if seed.len != 32 { fail .InvalidInput }
   pub_raw := base64.decode(arena, kp.public_b64) catch { fail .InvalidInput }
   key_id := strings.format(arena, "sha256:{}", sha256_hex(arena, pub_raw))
 
   // An in-toto subject needs a sha256: a VM image identified by its id gets the SHA-256 of that id.
-  subject := signed_subject_digest(arena, res)
+  subject := pre_subject
+  if subject.len == 0 { subject = signed_subject_digest(arena, res) }
   subj_sha := normalize_subject_sha256(arena, subject)
   if subj_sha.len == 0 && !bytes.equal(res.target, "oci") && subject.len > 0 { subj_sha = sha256_hex(arena, subject) }
   if subj_sha.len == 0 { fail .InvalidInput }
   subj_name := res.primary_tag
   if subj_name.len == 0 { subj_name = recipe_name }
 
-  sbom_sha := sha256_file_hex(arena, res.sbom_path)
+  sbom_sha := pre_sbom_sha
+  if sbom_sha.len == 0 { sbom_sha = sha256_file_hex(arena, res.sbom_path) }
   dt := time.date_time(time.realtime_now(), 0)
   ts_iso := strings.format(arena, "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
   inv_id := strings.format(arena, "draw-{}-{}", recipe_name, now_unix_secs())
@@ -342,6 +367,7 @@ struct RemoteSbom {
   image_ref: str,
   digest: str,
   tls_verify: bool,
+  session: *OciRegistrySession,
 }
 
 // Checks a signed SBOM reference: the file must exist and match `expect_sha`, unless the caller opted
@@ -665,15 +691,21 @@ fn load_docker_basic_auth(arena: *mem.Arena, registry: str) str {
   p := kit.env_or(arena, "REGISTRY_PASSWORD", "")
   if u.len > 0 && p.len > 0 { return base64.encode(arena, strings.format(arena, "{}:{}", u, p)) }
   // 2. Standard Podman/Docker auth files
-  paths := array.make_in<str>(arena)
+  paths: [3]str
+  n_paths: usize = 0
   xdg_rt := kit.env_or(arena, "XDG_RUNTIME_DIR", "")
-  if xdg_rt.len > 0 { array.push(&paths, strings.format(arena, "{}/containers/auth.json", xdg_rt)) }
+  if xdg_rt.len > 0 {
+    paths[n_paths] = strings.format(arena, "{}/containers/auth.json", xdg_rt)
+    n_paths += 1
+  }
   home := kit.env_or(arena, "HOME", "")
   if home.len > 0 {
-    array.push(&paths, strings.format(arena, "{}/.docker/config.json", home))
-    array.push(&paths, strings.format(arena, "{}/.config/containers/auth.json", home))
+    paths[n_paths] = strings.format(arena, "{}/.docker/config.json", home)
+    n_paths += 1
+    paths[n_paths] = strings.format(arena, "{}/.config/containers/auth.json", home)
+    n_paths += 1
   }
-  for fp in paths.items {
+  for fp in paths[..n_paths] {
     if !fs.exists(fp) { continue }
     raw := fs.read_all(arena, fp, 1 * mem.MiB) catch { continue }
     parsed := json.parse(arena, raw) catch { continue }
@@ -691,9 +723,7 @@ fn load_docker_basic_auth(arena: *mem.Arena, registry: str) str {
   return ""
 }
 
-// Resolves OCI Registry authorization header (`Bearer <token>` via WWW-Authenticate exchange, or `Basic <b64>`)
-// using native pure-Dyn HTTP/HTTPS (zero `curl` dependency).
-pub fn oci_resolve_registry_auth(arena: *mem.Arena, parts: *const OciRefParts, actions: str, tls_verify: bool) str {
+fn oci_resolve_registry_auth_pooled(arena: *mem.Arena, pool: *http.ClientPool, parts: *const OciRefParts, actions: str, tls_verify: bool) str {
   env_tok := kit.env_or(arena, "REGISTRY_TOKEN", "")
   if env_tok.len > 0 { return strings.format(arena, "Bearer {}", env_tok) }
 
@@ -701,7 +731,7 @@ pub fn oci_resolve_registry_auth(arena: *mem.Arena, parts: *const OciRefParts, a
   // Probe `/v2/` headers to detect `WWW-Authenticate: Bearer realm="...",service="..."`
   ping_url := strings.format(arena, "{}://{}/v2/", parts.scheme, parts.registry)
   no_hdrs: []const http.Header
-  presp := native_http_do(arena, "GET", ping_url, no_hdrs, "", tls_verify, 15) catch {
+  presp := native_http_do_pooled(arena, pool, "GET", ping_url, no_hdrs, "", tls_verify, 15) catch {
     if basic_b64.len > 0 { return strings.format(arena, "Basic {}", basic_b64) }
     return ""
   }
@@ -716,11 +746,13 @@ pub fn oci_resolve_registry_auth(arena: *mem.Arena, parts: *const OciRefParts, a
   if svc.len > 0 {
     tok_url = strings.format(arena, "{}?service={}&scope={}", realm, svc, scope)
   }
-  thdrs := array.make_borrowing<http.Header>(arena)
+  thdr_buf: [1]http.Header
+  n_thdrs: usize = 0
   if basic_b64.len > 0 {
-    array.push(&thdrs, http.Header{ name: "Authorization", value: strings.format(arena, "Basic {}", basic_b64) })
+    thdr_buf[0] = http.Header{ name: "Authorization", value: strings.format(arena, "Basic {}", basic_b64) }
+    n_thdrs = 1
   }
-  tresp := native_http_do(arena, "GET", tok_url, thdrs.items, "", tls_verify, 15) catch {
+  tresp := native_http_do_pooled(arena, pool, "GET", tok_url, thdr_buf[..n_thdrs], "", tls_verify, 15) catch {
     if basic_b64.len > 0 { return strings.format(arena, "Basic {}", basic_b64) }
     return ""
   }
@@ -736,18 +768,58 @@ pub fn oci_resolve_registry_auth(arena: *mem.Arena, parts: *const OciRefParts, a
   return ""
 }
 
-fn oci_http(arena: *mem.Arena, method: str, url: str, content_type: str, body: []const u8, tls_verify: bool, accept: str, auth_hdr: str) NativeHttpResp!io.IoErr {
-  hdrs := array.make_borrowing<http.Header>(arena)
+// Resolves OCI Registry authorization header (`Bearer <token>` via WWW-Authenticate exchange, or `Basic <b64>`)
+// using native pure-Dyn HTTP/HTTPS (zero `curl` dependency).
+pub fn oci_resolve_registry_auth(arena: *mem.Arena, parts: *const OciRefParts, actions: str, tls_verify: bool) str {
+  pool := native_http_pool_init(arena, tls_verify, 15, bytes.equal(parts.scheme, "https"))
+  defer http.pool_close(&pool)
+  return oci_resolve_registry_auth_pooled(arena, &pool, parts, actions, tls_verify)
+}
+
+/// Reusable OCI registry session that caches the resolved auth token, keeps HTTP/TLS connections
+/// pooled, and avoids re-uploading the `{}` empty config blob across multi-attachment push sequences.
+pub nocopy struct OciRegistrySession {
+  parts: OciRefParts,
+  tls_verify: bool,
+  auth_hdr: str,
+  empty_cfg_pushed: bool,
+  pool: http.ClientPool,
+}
+
+pub fn oci_session_open(arena: *mem.Arena, image_ref: str, actions: str, tls_verify: bool) OciRegistrySession {
+  parts := parse_oci_ref(arena, image_ref, tls_verify)
+  preload := tls_verify && parts.ok && bytes.equal(parts.scheme, "https")
+  sess := OciRegistrySession{
+    parts: parts,
+    tls_verify: tls_verify,
+    pool: native_http_pool_init(arena, tls_verify, 60, preload),
+  }
+  if sess.parts.ok {
+    sess.auth_hdr = oci_resolve_registry_auth_pooled(arena, &sess.pool, &sess.parts, actions, tls_verify)
+  }
+  return #take(&sess)
+}
+
+pub fn oci_session_close(sess: *OciRegistrySession) {
+  http.pool_close(&sess.pool)
+}
+
+fn oci_http_pooled(arena: *mem.Arena, pool: *http.ClientPool, method: str, url: str, content_type: str, body: []const u8, tls_verify: bool, accept: str, auth_hdr: str) NativeHttpResp!io.IoErr {
+  hdrs: [3]http.Header
+  n: usize = 0
   if auth_hdr.len > 0 {
-    array.push(&hdrs, http.Header{ name: "Authorization", value: auth_hdr })
+    hdrs[n] = http.Header{ name: "Authorization", value: auth_hdr }
+    n += 1
   }
   if content_type.len > 0 {
-    array.push(&hdrs, http.Header{ name: "Content-Type", value: content_type })
+    hdrs[n] = http.Header{ name: "Content-Type", value: content_type }
+    n += 1
   }
   if accept.len > 0 {
-    array.push(&hdrs, http.Header{ name: "Accept", value: accept })
+    hdrs[n] = http.Header{ name: "Accept", value: accept }
+    n += 1
   }
-  return try native_http_do(arena, method, url, hdrs.items, body, tls_verify, 60)
+  return try native_http_do_pooled(arena, pool, method, url, hdrs[..n], body, tls_verify, 60)
 }
 
 fn http_fail(arena: *mem.Arena, what: str, resp: *const NativeHttpResp) str {
@@ -769,9 +841,9 @@ struct OciFetched {
 // GETs the manifest `reference` (a tag or `sha256:` digest) and returns it with its digest, computed
 // from the bytes received. A digest reference must match those bytes, and so must the registry's
 // `Docker-Content-Digest` header when it sends one.
-fn oci_fetch_manifest(arena: *mem.Arena, parts: *const OciRefParts, reference: str, accept: str, auth_hdr: str, tls_verify: bool) OciFetched {
+fn oci_fetch_manifest_pooled(arena: *mem.Arena, pool: *http.ClientPool, parts: *const OciRefParts, reference: str, accept: str, auth_hdr: str, tls_verify: bool) OciFetched {
   url := strings.format(arena, "{}://{}/v2/{}/manifests/{}", parts.scheme, parts.registry, parts.repo, reference)
-  resp := oci_http(arena, "GET", url, "", "", tls_verify, accept, auth_hdr) catch {
+  resp := oci_http_pooled(arena, pool, "GET", url, "", "", tls_verify, accept, auth_hdr) catch {
     return OciFetched{ ok: false, error: strings.format(arena, "cannot reach registry for {}", url) }
   }
   if resp.status != 200 {
@@ -788,13 +860,25 @@ fn oci_fetch_manifest(arena: *mem.Arena, parts: *const OciRefParts, reference: s
   return OciFetched{ ok: true, body: resp.body, digest: digest }
 }
 
+/// Checks whether the registry tag in `sess` still points at `local_digest`, reusing `sess`'s
+/// auth token and connection pool. Returns "" on match, otherwise why it must not be signed.
+pub fn oci_session_tag_mismatch(arena: *mem.Arena, sess: *OciRegistrySession, tag: str, local_digest: str) str {
+  if !sess.parts.ok { return strings.format(arena, "cannot resolve the registry digest of '{}'; refusing to sign", tag) }
+  m := oci_fetch_manifest_pooled(arena, &sess.pool, &sess.parts, sess.parts.tag, ManifestAccept, sess.auth_hdr, sess.tls_verify)
+  if !m.ok || m.digest.len == 0 { return strings.format(arena, "cannot resolve the registry digest of '{}'; refusing to sign", tag) }
+  if !bytes.equal(m.digest, local_digest) {
+    return strings.format(arena, "registry tag {} now points at {}, but the local image is {}; refusing to sign", tag, m.digest, local_digest)
+  }
+  return ""
+}
+
 /// Resolves `image_ref` (`registry/repo:tag` or `registry/repo@sha256:...`) to the digest of its
 /// manifest (or manifest list) in the registry, `sha256:<hex>`; "" when it cannot be resolved.
 pub fn oci_resolve_manifest_digest(arena: *mem.Arena, image_ref: str, tls_verify: bool) str {
-  parts := parse_oci_ref(arena, image_ref, tls_verify)
-  if !parts.ok { return "" }
-  auth_hdr := oci_resolve_registry_auth(arena, &parts, "pull", tls_verify)
-  m := oci_fetch_manifest(arena, &parts, parts.tag, ManifestAccept, auth_hdr, tls_verify)
+  sess := oci_session_open(arena, image_ref, "pull", tls_verify)
+  defer oci_session_close(&sess)
+  if !sess.parts.ok { return "" }
+  m := oci_fetch_manifest_pooled(arena, &sess.pool, &sess.parts, sess.parts.tag, ManifestAccept, sess.auth_hdr, tls_verify)
   if !m.ok { return "" }
   return m.digest
 }
@@ -836,10 +920,10 @@ pub fn upload_target(arena: *mem.Arena, parts: *const OciRefParts, loc: str) Upl
 
 // Uploads one blob with the OCI distribution protocol: `POST /blobs/uploads/` opens a session, then
 // a `PUT` to its `Location` with `?digest=` sends the bytes and commits them. Returns "" on success.
-fn oci_upload_blob(arena: *mem.Arena, parts: *const OciRefParts, data: []const u8, auth_hdr: str, tls_verify: bool) str {
-  digest := strings.format(arena, "sha256:{}", sha256_hex(arena, data))
+fn oci_upload_blob_pooled(arena: *mem.Arena, pool: *http.ClientPool, parts: *const OciRefParts, data: []const u8, data_hex: str, auth_hdr: str, tls_verify: bool) str {
+  digest := strings.format(arena, "sha256:{}", data_hex)
   start_url := strings.format(arena, "{}://{}/v2/{}/blobs/uploads/", parts.scheme, parts.registry, parts.repo)
-  r1 := oci_http(arena, "POST", start_url, "", "", tls_verify, "", auth_hdr) catch {
+  r1 := oci_http_pooled(arena, pool, "POST", start_url, "", "", tls_verify, "", auth_hdr) catch {
     return strings.format(arena, "cannot reach registry to upload blob {}", digest)
   }
   if r1.status != 202 {
@@ -854,7 +938,7 @@ fn oci_upload_blob(arena: *mem.Arena, parts: *const OciRefParts, data: []const u
   put_url := target.url
   sep: str = "?"
   if bytes.contains(put_url, "?") { sep = "&" }
-  r2 := oci_http(arena, "PUT", strings.format(arena, "{}{}digest={}", put_url, sep, digest), "application/octet-stream", data, tls_verify, "", put_auth) catch {
+  r2 := oci_http_pooled(arena, pool, "PUT", strings.format(arena, "{}{}digest={}", put_url, sep, digest), "application/octet-stream", data, tls_verify, "", put_auth) catch {
     return strings.format(arena, "cannot reach registry to finish uploading blob {}", digest)
   }
   if r2.status != 201 {
@@ -866,43 +950,57 @@ fn oci_upload_blob(arena: *mem.Arena, parts: *const OciRefParts, data: []const u
 // Tags an attachment is stored under: `sha256-<hex>.<suffix>` for the image digest (the cosign
 // convention, so it follows the image content), then `<tag>.<suffix>` for the reference itself.
 fn attachment_tags(arena: *mem.Arena, parts: *const OciRefParts, image_digest: str, suffix: str) []str {
-  out := array.make_in<str>(arena)
+  buf: [2]str
+  n: usize = 0
   d := normalize_image_digest(arena, image_digest)
-  if d.len > 0 { array.push(&out, strings.format(arena, "sha256-{}.{}", d[7..], suffix)) }
+  if d.len > 0 {
+    buf[n] = strings.format(arena, "sha256-{}.{}", d[7..], suffix)
+    n += 1
+  }
   by_ref := strings.format(arena, "{}.{}", parts.sig_tag[..parts.sig_tag.len - 4], suffix)
-  if out.items.len == 0 || !bytes.equal(out.items[0], by_ref) { array.push(&out, by_ref) }
-  return out.items
+  if n == 0 || !bytes.equal(buf[0], by_ref) {
+    buf[n] = by_ref
+    n += 1
+  }
+  out := mem.push_array<str>(arena, n)
+  for i in 0..n { out[i] = buf[i] }
+  return out
 }
 
-// Pushes `data` as a single-layer OCI 1.1 artifact manifest under each of `tags`. Returns "" on success.
-fn push_oci_artifact(arena: *mem.Arena, image_ref: str, image_digest: str, data_path: str, max_size: usize, suffix: str, artifact_type: str, layer_type: str, tls_verify: bool) str {
-  parts := parse_oci_ref(arena, image_ref, tls_verify)
-  if !parts.ok { return strings.format(arena, "invalid OCI image reference '{}'", image_ref) }
+const EmptyConfigJson: str = "{}"
+const EmptyConfigSha256: str = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+
+// Pushes `data_path` as a single-layer OCI 1.1 artifact manifest using `sess` (reusing its auth
+// token, HTTP connection pool, and skipping re-uploading `{}` empty config when already pushed).
+fn push_oci_artifact_session(arena: *mem.Arena, sess: *OciRegistrySession, image_ref: str, image_digest: str, data_path: str, max_size: usize, suffix: str, artifact_type: str, layer_type: str) str {
+  if !sess.parts.ok { return strings.format(arena, "invalid OCI image reference '{}'", image_ref) }
   data := fs.read_all(arena, data_path, max_size) catch {
     return strings.format(arena, "cannot read '{}'", data_path)
   }
   if data.len == 0 { return strings.format(arena, "'{}' is empty", data_path) }
 
-  auth_hdr := oci_resolve_registry_auth(arena, &parts, "pull,push", tls_verify)
-  empty_cfg := "{}"
-  cerr := oci_upload_blob(arena, &parts, empty_cfg, auth_hdr, tls_verify)
-  if cerr.len > 0 { return strings.format(arena, "push {} attachment for '{}': {}", suffix, image_ref, cerr) }
-  berr := oci_upload_blob(arena, &parts, data, auth_hdr, tls_verify)
+  if !sess.empty_cfg_pushed {
+    cerr := oci_upload_blob_pooled(arena, &sess.pool, &sess.parts, EmptyConfigJson, EmptyConfigSha256, sess.auth_hdr, sess.tls_verify)
+    if cerr.len > 0 { return strings.format(arena, "push {} attachment for '{}': {}", suffix, image_ref, cerr) }
+    sess.empty_cfg_pushed = true
+  }
+  data_hex := sha256_hex(arena, data)
+  berr := oci_upload_blob_pooled(arena, &sess.pool, &sess.parts, data, data_hex, sess.auth_hdr, sess.tls_verify)
   if berr.len > 0 { return strings.format(arena, "push {} attachment for '{}': {}", suffix, image_ref, berr) }
 
   manifest := strings.format(
     arena,
     "{{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"artifactType\":{},\"config\":{{\"mediaType\":\"application/vnd.oci.empty.v1+json\",\"digest\":\"sha256:{}\",\"size\":{}}},\"layers\":[{{\"mediaType\":{},\"digest\":\"sha256:{}\",\"size\":{}}}]}}",
     json.write_string(arena, artifact_type),
-    sha256_hex(arena, empty_cfg),
-    empty_cfg.len,
+    EmptyConfigSha256,
+    EmptyConfigJson.len,
     json.write_string(arena, layer_type),
-    sha256_hex(arena, data),
+    data_hex,
     data.len,
   )
-  for t in attachment_tags(arena, &parts, image_digest, suffix) {
-    man_url := strings.format(arena, "{}://{}/v2/{}/manifests/{}", parts.scheme, parts.registry, parts.repo, t)
-    r := oci_http(arena, "PUT", man_url, "application/vnd.oci.image.manifest.v1+json", manifest, tls_verify, "", auth_hdr) catch {
+  for t in attachment_tags(arena, &sess.parts, image_digest, suffix) {
+    man_url := strings.format(arena, "{}://{}/v2/{}/manifests/{}", sess.parts.scheme, sess.parts.registry, sess.parts.repo, t)
+    r := oci_http_pooled(arena, &sess.pool, "PUT", man_url, "application/vnd.oci.image.manifest.v1+json", manifest, sess.tls_verify, "", sess.auth_hdr) catch {
       return strings.format(arena, "cannot reach registry to push manifest {}", man_url)
     }
     if r.status != 201 && r.status != 200 {
@@ -910,6 +1008,24 @@ fn push_oci_artifact(arena: *mem.Arena, image_ref: str, image_digest: str, data_
     }
   }
   return ""
+}
+
+fn push_oci_artifact(arena: *mem.Arena, image_ref: str, image_digest: str, data_path: str, max_size: usize, suffix: str, artifact_type: str, layer_type: str, tls_verify: bool) str {
+  sess := oci_session_open(arena, image_ref, "pull,push", tls_verify)
+  defer oci_session_close(&sess)
+  return push_oci_artifact_session(arena, &sess, image_ref, image_digest, data_path, max_size, suffix, artifact_type, layer_type)
+}
+
+pub fn oci_session_push_attestation(arena: *mem.Arena, sess: *OciRegistrySession, image_ref: str, image_digest: str, sig_path: str) str {
+  return push_oci_artifact_session(arena, sess, image_ref, image_digest, sig_path, 4 * mem.MiB, "sig", "application/vnd.draw.attestation+json", "application/vnd.draw.attestation+json")
+}
+
+pub fn oci_session_push_provenance(arena: *mem.Arena, sess: *OciRegistrySession, image_ref: str, image_digest: str, prov_path: str) str {
+  return push_oci_artifact_session(arena, sess, image_ref, image_digest, prov_path, 4 * mem.MiB, "att", "application/vnd.in-toto+json", "application/vnd.dsse.envelope.v1+json")
+}
+
+pub fn oci_session_push_signed_sbom(arena: *mem.Arena, sess: *OciRegistrySession, image_ref: str, image_digest: str, sbom_path: str) str {
+  return push_oci_artifact_session(arena, sess, image_ref, image_digest, sbom_path, 16 * mem.MiB, "spdx", "application/spdx+json", "application/spdx+json")
 }
 
 /// Attaches a draw Ed25519 `.sig.json` attestation envelope to an OCI registry as an OCI 1.1 artifact
@@ -942,8 +1058,8 @@ pub fn push_oci_provenance(arena: *mem.Arena, image_ref: str, image_digest: str,
 
 // Fetches the single-layer artifact stored under `tag` and returns its blob, after checking the blob
 // against the layer descriptor's digest and size.
-fn oci_fetch_attachment(arena: *mem.Arena, parts: *const OciRefParts, tag: str, auth_hdr: str, tls_verify: bool) OciFetched {
-  m := oci_fetch_manifest(arena, parts, tag, "application/vnd.oci.image.manifest.v1+json", auth_hdr, tls_verify)
+fn oci_fetch_attachment_pooled(arena: *mem.Arena, pool: *http.ClientPool, parts: *const OciRefParts, tag: str, auth_hdr: str, tls_verify: bool) OciFetched {
+  m := oci_fetch_manifest_pooled(arena, pool, parts, tag, "application/vnd.oci.image.manifest.v1+json", auth_hdr, tls_verify)
   if !m.ok { return m }
   mparsed := json.parse(arena, m.body) catch {
     return OciFetched{ ok: false, error: strings.format(arena, "invalid JSON in attachment manifest '{}'", tag) }
@@ -959,7 +1075,7 @@ fn oci_fetch_attachment(arena: *mem.Arena, parts: *const OciRefParts, tag: str, 
   }
   layer_size := json.get<i64>(layer0, "size") catch -1
   blob_url := strings.format(arena, "{}://{}/v2/{}/blobs/{}", parts.scheme, parts.registry, parts.repo, layer_digest)
-  resp := oci_http(arena, "GET", blob_url, "", "", tls_verify, "", auth_hdr) catch {
+  resp := oci_http_pooled(arena, pool, "GET", blob_url, "", "", tls_verify, "", auth_hdr) catch {
     return OciFetched{ ok: false, error: strings.format(arena, "cannot fetch attachment blob {}", layer_digest) }
   }
   if resp.status != 200 {
@@ -977,23 +1093,21 @@ fn oci_fetch_attachment(arena: *mem.Arena, parts: *const OciRefParts, tag: str, 
 
 // Resolves `image_ref` to its manifest digest, fetches the `suffix` attachment for it, and returns the
 // attachment bytes. `image_digest_out` receives the resolved digest.
-fn fetch_bound_attachment(arena: *mem.Arena, image_ref: str, suffix: str, tls_verify: bool, image_digest_out: *str, err_out: *str) []u8 {
+fn fetch_bound_attachment(arena: *mem.Arena, sess: *OciRegistrySession, image_ref: str, suffix: str, image_digest_out: *str, err_out: *str) []u8 {
   empty: []u8
-  parts := parse_oci_ref(arena, image_ref, tls_verify)
-  if !parts.ok {
+  if !sess.parts.ok {
     err_out.* = strings.format(arena, "invalid OCI image reference '{}'", image_ref)
     return empty
   }
-  auth_hdr := oci_resolve_registry_auth(arena, &parts, "pull", tls_verify)
-  img := oci_fetch_manifest(arena, &parts, parts.tag, ManifestAccept, auth_hdr, tls_verify)
+  img := oci_fetch_manifest_pooled(arena, &sess.pool, &sess.parts, sess.parts.tag, ManifestAccept, sess.auth_hdr, sess.tls_verify)
   if !img.ok {
     err_out.* = strings.format(arena, "cannot resolve the image digest of '{}': {}", image_ref, img.error)
     return empty
   }
   image_digest_out.* = img.digest
   last_err: str = ""
-  for t in attachment_tags(arena, &parts, img.digest, suffix) {
-    a := oci_fetch_attachment(arena, &parts, t, auth_hdr, tls_verify)
+  for t in attachment_tags(arena, &sess.parts, img.digest, suffix) {
+    a := oci_fetch_attachment_pooled(arena, &sess.pool, &sess.parts, t, sess.auth_hdr, sess.tls_verify)
     if a.ok { return a.body }
     if last_err.len == 0 { last_err = a.error }
   }
@@ -1004,15 +1118,22 @@ fn fetch_bound_attachment(arena: *mem.Arena, image_ref: str, suffix: str, tls_ve
 // Looks for an SBOM attached to `remote` (its `.spdx`, then its `.sbom` attachments, digest-addressed
 // first) whose SHA-256 is `expect_sha`. Returns "" when one matches, otherwise why none did.
 fn check_remote_sbom(arena: *mem.Arena, remote: *const RemoteSbom, expect_sha: str) str {
-  parts := parse_oci_ref(arena, remote.image_ref, remote.tls_verify)
-  if !parts.ok { return strings.format(arena, "invalid OCI image reference '{}'", remote.image_ref) }
-  auth_hdr := oci_resolve_registry_auth(arena, &parts, "pull", remote.tls_verify)
+  if remote.session != nil {
+    return check_remote_sbom_session(arena, remote.session, remote.digest, expect_sha)
+  }
+  sess := oci_session_open(arena, remote.image_ref, "pull", remote.tls_verify)
+  defer oci_session_close(&sess)
+  if !sess.parts.ok { return strings.format(arena, "invalid OCI image reference '{}'", remote.image_ref) }
+  return check_remote_sbom_session(arena, &sess, remote.digest, expect_sha)
+}
+
+fn check_remote_sbom_session(arena: *mem.Arena, sess: *OciRegistrySession, digest: str, expect_sha: str) str {
   found_other := ""
   last_err: str = ""
   suffixes: [2]str = ["spdx", "sbom"]
   for suffix in suffixes {
-    for t in attachment_tags(arena, &parts, remote.digest, suffix) {
-      a := oci_fetch_attachment(arena, &parts, t, auth_hdr, remote.tls_verify)
+    for t in attachment_tags(arena, &sess.parts, digest, suffix) {
+      a := oci_fetch_attachment_pooled(arena, &sess.pool, &sess.parts, t, sess.auth_hdr, sess.tls_verify)
       if !a.ok {
         if last_err.len == 0 { last_err = a.error }
         continue
@@ -1030,11 +1151,13 @@ fn check_remote_sbom(arena: *mem.Arena, remote: *const RemoteSbom, expect_sha: s
 /// `pub_key_arg`. The attestation must sign the digest `image_ref` resolves to in the registry, so a
 /// signature copied from another image does not verify.
 pub fn verify_oci_attestation(arena: *mem.Arena, image_ref: str, pub_key_arg: str, tls_verify: bool, require_sbom: bool) VerifyResult {
+  sess := oci_session_open(arena, image_ref, "pull", tls_verify)
+  defer oci_session_close(&sess)
   img_digest: str = ""
   ferr: str = ""
-  blob := fetch_bound_attachment(arena, image_ref, "sig", tls_verify, &img_digest, &ferr)
+  blob := fetch_bound_attachment(arena, &sess, image_ref, "sig", &img_digest, &ferr)
   if ferr.len > 0 { return VerifyResult{ ok: false, error: ferr } }
-  remote := RemoteSbom{ image_ref: image_ref, digest: img_digest, tls_verify: tls_verify }
+  remote := RemoteSbom{ image_ref: image_ref, digest: img_digest, tls_verify: tls_verify, session: &sess }
   vr := verify_signature_bytes(arena, blob, strings.format(arena, "{}.sig", image_ref), pub_key_arg, require_sbom, &remote)
   if !vr.ok { return vr }
   return bind_to_image(arena, vr, image_ref, img_digest)
@@ -1043,11 +1166,13 @@ pub fn verify_oci_attestation(arena: *mem.Arena, image_ref: str, pub_key_arg: st
 /// Fetches the DSSE SLSA v1.0 provenance attached to `image_ref` and verifies its Ed25519 DSSE signature
 /// against `pub_key_arg`; its subject digest must be the digest `image_ref` resolves to.
 pub fn verify_oci_provenance(arena: *mem.Arena, image_ref: str, pub_key_arg: str, tls_verify: bool, require_sbom: bool) VerifyResult {
+  sess := oci_session_open(arena, image_ref, "pull", tls_verify)
+  defer oci_session_close(&sess)
   img_digest: str = ""
   ferr: str = ""
-  blob := fetch_bound_attachment(arena, image_ref, "att", tls_verify, &img_digest, &ferr)
+  blob := fetch_bound_attachment(arena, &sess, image_ref, "att", &img_digest, &ferr)
   if ferr.len > 0 { return VerifyResult{ ok: false, error: ferr } }
-  remote := RemoteSbom{ image_ref: image_ref, digest: img_digest, tls_verify: tls_verify }
+  remote := RemoteSbom{ image_ref: image_ref, digest: img_digest, tls_verify: tls_verify, session: &sess }
   vr := verify_slsa_provenance_bytes(arena, blob, strings.format(arena, "{}.att", image_ref), pub_key_arg, require_sbom, &remote)
   if !vr.ok { return vr }
   return bind_to_image(arena, vr, image_ref, img_digest)

@@ -2,6 +2,7 @@
 // Entry point, command dispatch, usage/completions, schema installation, and CLI flag helpers.
 
 use "core/bytes"
+use "core/slice"
 use "heap/container/array"
 use "heap/mem"
 use "std/console"
@@ -150,7 +151,8 @@ fn is_value_flag(arg: []const u8) bool {
 }
 
 fn collect_multi_flag(arena: *mem.Arena, args: [][]const u8, flag: str) []str {
-  out := array.make_in<str>(arena)
+  out := array.make_borrowing<str>(arena)
+  defer array.release(&out)
   i: usize = 0
   for i < args.len {
     if bytes.equal(args[i], flag) && i + 1 < args.len {
@@ -172,7 +174,9 @@ fn collect_multi_flag(arena: *mem.Arena, args: [][]const u8, flag: str) []str {
     }
     i += 1
   }
-  return out.items
+  res := mem.push_array<str>(arena, out.items.len)
+  _ = slice.copy(res, out.items)
+  return res
 }
 
 fn first_positional(args: [][]const u8) str {
@@ -193,6 +197,7 @@ fn first_positional(args: [][]const u8) str {
 
 fn collect_cli_args(arena: *mem.Arena, args: [][]const u8) []core.KvPair {
   list := array.make_borrowing<core.KvPair>(arena)
+  defer array.release(&list)
   i: usize = 0
   for i < args.len {
     if bytes.equal(args[i], "--arg") && i + 1 < args.len {
@@ -212,11 +217,14 @@ fn collect_cli_args(arena: *mem.Arena, args: [][]const u8) []core.KvPair {
     }
     i += 1
   }
-  return list.items
+  res := mem.push_array<core.KvPair>(arena, list.items.len)
+  _ = slice.copy(res, list.items)
+  return res
 }
 
 fn collect_cli_secrets(arena: *mem.Arena, args: [][]const u8) []str {
-  list := array.make_in<str>(arena)
+  list := array.make_borrowing<str>(arena)
+  defer array.release(&list)
   i: usize = 0
   for i < args.len {
     if bytes.equal(args[i], "--secret") && i + 1 < args.len {
@@ -226,7 +234,9 @@ fn collect_cli_secrets(arena: *mem.Arena, args: [][]const u8) []str {
     }
     i += 1
   }
-  return list.items
+  res := mem.push_array<str>(arena, list.items.len)
+  _ = slice.copy(res, list.items)
+  return res
 }
 
 // Build options from the command line. `draw build`, `bake`, `render`, `inspect` and `watch` share
