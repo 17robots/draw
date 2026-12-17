@@ -1,18 +1,17 @@
 // Mutation fuzz targets for `draw` OCI & DSSE supply-chain parsers and the DigitalOcean / Spaces
 // answer parsers (`dyn fuzz core`).
 
-use "heap/mem"
 use "heap/strings"
 
 fn fuzz_oci_ref_and_dsse_pae(data: []const u8) {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  s := strings.from_bytes(data)
-  _ = parse_oci_ref(arena, s, true)
-  _ = dsse_pae(arena, DsseInTotoType, data)
-  _ = normalize_subject_sha256(arena, s)
-  _ = normalize_image_digest(arena, s)
-  _ = do_image_id(arena, s)
-  _ = extract_xml_tag(s, "<UploadId>", "</UploadId>")
-  _ = s3_uri_encode(arena, s, true)
+  region {
+    s := strings.from_bytes(data)
+    _ = parse_oci_ref(s, true)
+    _ = dsse_pae(DsseInTotoType, data)
+    _ = normalize_subject_sha256(s)
+    _ = normalize_image_digest(s)
+    _ = do_image_id(s)
+    _ = extract_xml_tag(s, "<UploadId>", "</UploadId>")
+    _ = s3_uri_encode(s, true)
+  }
 }

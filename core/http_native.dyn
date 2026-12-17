@@ -4,9 +4,6 @@
 // protection (max 5 hops, drops `Authorization` across origins, refuses `https` -> `http`).
 
 use "core/io"
-use "core/slice"
-use "heap/mem"
-use "heap/strings"
 use "std/net/http"
 use "std/time"
 use kit "../deps/kit"
@@ -18,46 +15,26 @@ pub struct NativeHttpResp {
   ok: bool,
 }
 
-fn to_native_resp(resp: *const http.ClientResponse) NativeHttpResp {
+fn from_kit_resp(resp: kit.HttpResp) NativeHttpResp {
   return .{
     status: resp.status,
     raw: resp.raw,
     body: resp.body,
-    ok: resp.status >= 200 && resp.status < 300,
+    ok: resp.ok,
   }
-}
-
-fn without_auth_header(arena: *mem.Arena, headers: []const http.Header) []const http.Header {
-  n: usize = 0
-  for h in headers {
-    if !strings.equal_ascii_fold(h.name, "Authorization") { n += 1 }
-  }
-  if n == 0 {
-    empty: []const http.Header
-    return empty
-  }
-  out := mem.push_array<http.Header>(arena, n)
-  k: usize = 0
-  for h in headers {
-    if !strings.equal_ascii_fold(h.name, "Authorization") {
-      out[k] = h
-      k += 1
-    }
-  }
-  return out
 }
 
 /// Initializes a reusable `http.ClientPool`. When `tls_verify` is true and `preload_roots` is true,
-/// OS system root CAs are loaded once into `owner_arena` (which must outlive the pool) so repeated
+/// OS system root CAs are loaded once into the active region (which must outlive the pool) so repeated
 /// HTTPS handshakes never re-read the OS CA bundle.
-pub fn native_http_pool_init(owner_arena: *mem.Arena, tls_verify: bool, timeout_secs: i64, preload_roots: bool) http.ClientPool {
+pub fn native_http_pool_init(tls_verify: bool, timeout_secs: i64, preload_roots: bool) http.ClientPool in region {
   t_ns := if timeout_secs > 0 { timeout_secs * time.Second } else { 30 * time.Second }
   pool := http.ClientPool{
     tls_insecure_skip_verify: !tls_verify,
     timeout_ns: t_ns,
   }
-  if tls_verify && preload_roots && owner_arena != nil {
-    _ = http.pool_load_system_roots(owner_arena, &pool) catch {}
+  if tls_verify && preload_roots {
+    _ = http.pool_load_system_roots(&pool) catch {}
   }
   return #take(&pool)
 }
@@ -66,7 +43,6 @@ pub fn native_http_pool_init(owner_arena: *mem.Arena, tls_verify: bool, timeout_
 /// TCP/TLS connections across requests) with redirect protection (max 5 hops, drops
 /// `Authorization` across origins, refuses `https` -> `http` TLS downgrade).
 pub fn native_http_do_pooled(
-  arena: *mem.Arena,
   pool: *http.ClientPool,
   method: str,
   url: str,
@@ -74,73 +50,23 @@ pub fn native_http_do_pooled(
   body: []const u8,
   tls_verify: bool,
   timeout_secs: i64,
-) NativeHttpResp!io.IoErr {
-  if pool == nil {
-    return try native_http_do(arena, method, url, headers, body, tls_verify, timeout_secs)
-  }
-
-  req_arena := mem.arena_alloc(0)
-  defer mem.arena_release(req_arena)
-
-  url_copy := strings.clone(req_arena, url)
-  method_copy := strings.clone(req_arena, method)
-  body_copy := body
-  if body.len > 0 && mem.arena_overlaps_unallocated(arena, body) {
-    b := mem.push_bytes(req_arena, body.len)
-    _ = slice.copy(b, body)
-    body_copy = b
-  }
-
-  hdr_buf: []http.Header
-  if headers.len > 0 {
-    hdr_buf = mem.push_array<http.Header>(req_arena, headers.len)
-    for i in 0..headers.len {
-      hdr_buf[i] = .{
-        name: strings.clone(req_arena, headers[i].name),
-        value: strings.clone(req_arena, headers[i].value),
-      }
-    }
-  }
-
+) NativeHttpResp!io.IoErr in region {
+  if pool == nil { return try native_http_do(method, url, headers, body, tls_verify, timeout_secs) }
   t_ns := if timeout_secs > 0 { timeout_secs * time.Second } else { 30 * time.Second }
   pool.tls_insecure_skip_verify = !tls_verify
   pool.timeout_ns = t_ns
-
-  cur_url: str = url_copy
-  cur_method: str = method_copy
-  cur_body: []const u8 = body_copy
-  cur_hdrs: []const http.Header = hdr_buf
-  hop: u32 = 0
-  for {
-    resp := try http.client_fetch(arena, pool, cur_url, cur_method, cur_hdrs, cur_body, 0)
-    is_redir := resp.status == 301 || resp.status == 302 || resp.status == 303 || resp.status == 307 || resp.status == 308
-    loc := http.client_header(&resp, "Location") catch ""
-    if !is_redir || loc.len == 0 || hop >= 5 { return to_native_resp(&resp) }
-    next := strings.clone(req_arena, resolve_location(req_arena, cur_url, loc))
-    if is_tls_downgrade(cur_url, next) { return to_native_resp(&resp) }
-    if !same_origin(cur_url, next) { cur_hdrs = without_auth_header(req_arena, cur_hdrs) }
-    if resp.status == 303 || ((resp.status == 301 || resp.status == 302) && cur_method == "POST") {
-      cur_method = "GET"
-      cur_body = []
-    }
-    cur_url = next
-    hop += 1
-  }
-  fail .InvalidInput
+  return from_kit_resp(try kit.http_do_with_pool(pool, method, url, headers, body))
 }
 
 pub fn native_http_do(
-  arena: *mem.Arena,
   method: str,
   url: str,
   headers: []const http.Header,
   body: []const u8,
   tls_verify: bool,
   timeout_secs: i64,
-) NativeHttpResp!io.IoErr {
-  pool := native_http_pool_init(nil, tls_verify, timeout_secs, false)
-  defer http.pool_close(&pool)
-  return try native_http_do_pooled(arena, &pool, method, url, headers, body, tls_verify, timeout_secs)
+) NativeHttpResp!io.IoErr in region {
+  return from_kit_resp(try kit.http_do(method, url, headers, body, tls_verify, timeout_secs))
 }
 
 /// Whether the absolute http(s) URLs `a` and `b` have the same scheme, host and port (a missing
@@ -155,8 +81,8 @@ pub fn is_tls_downgrade(from: str, to: str) bool {
 }
 
 /// Resolves a `Location` header value against the URL that returned it.
-pub fn resolve_location(arena: *mem.Arena, base: str, loc: str) str {
-  return kit.resolve_location(arena, base, loc)
+pub fn resolve_location(base: str, loc: str) str in region {
+  return kit.resolve_location(base, loc)
 }
 
 /// The value of response header `name` (case-insensitive), or "" when absent.

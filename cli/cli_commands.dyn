@@ -2,8 +2,6 @@
 // `build`, `bake`, `sign`, `verify`, `watch`, `inspect`, `history`, `sbom`, `prune`).
 
 use "core/parse"
-use "heap/container/array"
-use "heap/mem"
 use "heap/strings"
 use "std/console"
 use "std/fs"
@@ -11,7 +9,7 @@ use "std/time"
 use core "../core"
 use kit "../deps/kit"
 
-fn cmd_init(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_init(args: []const str) i32 in region {
   out_path := first_positional(args)
   if out_path.len == 0 { out_path = "image.dcf" }
   if fs.exists(out_path) {
@@ -27,7 +25,7 @@ fn cmd_init(arena: *mem.Arena, args: []const str) i32 {
     "qemu" => "// Local QEMU qcow2 golden VM recipe (needs `qemu-img` on PATH and an existing base_image)\nname = local-vm\ntarget = qemu\ntags = [\"local-vm\"]\noutput_dcf = \"./generated/vm.dcf\"\n\nvm {\n  base_image = \"./base-ubuntu.qcow2\"\n  disk_size = 10GB\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent }\n]\n"
     _ => "// OCI container image recipe (add `stages { builder { ... } runtime { ... } }` for multi-stage builds)\nname = my-app\ntags = [\"localhost/my-app:v1\"]\nfrom = \"docker.io/library/alpine:3.20\"\nworkdir = /app\nenv { APP_ENV = prod }\nrun = [\"echo 'hello from draw' > /app/banner.txt\"]\nexpose = 8080\ncmd = \"cat /app/banner.txt\"\noutput_dcf = \"./generated/image.dcf\"\n"
   }
-  content := strings.format(arena, "//@schema {}\n{}", schema_path, body)
+  content := strings.format("//@schema {}\n{}", schema_path, body)
   fs.write_text(out_path, content) catch {
     console.eprintln("error: failed to write '{}'", out_path)
     return 1
@@ -36,7 +34,7 @@ fn cmd_init(arena: *mem.Arena, args: []const str) i32 {
   return 0
 }
 
-fn cmd_import(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_import(args: []const str) i32 in region {
   in_path := first_positional(args)
   if in_path.len == 0 {
     console.eprintln("usage: draw import <Dockerfile> [-o image.dcf] [--name NAME]")
@@ -44,12 +42,12 @@ fn cmd_import(arena: *mem.Arena, args: []const str) i32 {
   }
   out_path := kit.find_flag(args, "-o")
   rname := flag_or(args, "--name", "imported-app")
-  raw := fs.read_text(arena, in_path) catch {
+  raw := fs.read_text(in_path) catch {
     console.eprintln("error: cannot read '{}'", in_path)
     return 1
   }
   schema_path := "$draw/recipe"
-  dcf_text := core.convert_dockerfile_to_dcf(arena, raw, rname, schema_path)
+  dcf_text := core.convert_dockerfile_to_dcf(raw, rname, schema_path)
   if out_path.len > 0 {
     fs.write_text(out_path, dcf_text) catch {
       console.eprintln("error: failed to write '{}'", out_path)
@@ -62,13 +60,13 @@ fn cmd_import(arena: *mem.Arena, args: []const str) i32 {
   return 0
 }
 
-fn cmd_validate(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_validate(args: []const str) i32 in region {
   path := first_positional(args)
   if path.len == 0 {
     console.eprintln("usage: draw validate <image.dcf>")
     return 2
   }
-  loaded := core.load_recipe_file(arena, path)
+  loaded := core.load_recipe_file(path)
   if !loaded.ok {
     console.eprintln("invalid recipe '{}':\n{}", path, loaded.error)
     return 1
@@ -78,44 +76,44 @@ fn cmd_validate(arena: *mem.Arena, args: []const str) i32 {
   return 0
 }
 
-fn cmd_render(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_render(args: []const str) i32 in region {
   path := first_positional(args)
   if path.len == 0 {
     console.eprintln("usage: draw render <image.dcf>")
     return 2
   }
-  loaded := core.load_recipe_file(arena, path)
+  loaded := core.load_recipe_file(path)
   if !loaded.ok {
     console.eprintln("error: {}", loaded.error)
     return 1
   }
   if loaded.recipe.target == "oci" {
-    opts := build_opts_from_args(arena, args)
-    ctx_h := core.hash_context_dir_with_ignores(arena, loaded.recipe.context, effective_emit_path(&loaded.recipe, &opts), loaded.recipe.ignore)
-    console.print("{}", core.render_containerfile(arena, &loaded.recipe, ctx_h, &opts))
+    opts := build_opts_from_args(args)
+    ctx_h := core.hash_context_dir_with_ignores(loaded.recipe.context, effective_emit_path(&loaded.recipe, &opts), loaded.recipe.ignore)
+    console.print("{}", core.render_containerfile(&loaded.recipe, ctx_h, &opts))
   } else {
-    console.print("{}", core.render_vm_provision_script(arena, &loaded.recipe))
+    console.print("{}", core.render_vm_provision_script(&loaded.recipe))
   }
   return 0
 }
 
-fn cmd_build(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_build(args: []const str) i32 in region {
   path := first_positional(args)
   if path.len == 0 {
     console.eprintln("usage: draw build <image.dcf> [--arg k=v] [--push] [--no-cache] [--emit-dcf PATH] [--dry-run]")
     return 2
   }
-  loaded := core.load_recipe_file(arena, path)
+  loaded := core.load_recipe_file(path)
   if !loaded.ok {
     console.eprintln("error: {}", loaded.error)
     return 1
   }
-  opts := build_opts_from_args(arena, args)
+  opts := build_opts_from_args(args)
   res := core.BuildResult{}
   if loaded.recipe.target == "oci" {
-    res = core.build_oci_recipe(arena, &loaded.recipe, &opts)
+    res = core.build_oci_recipe(&loaded.recipe, &opts)
   } else {
-    res = core.build_vm_recipe(arena, &loaded.recipe, &opts)
+    res = core.build_vm_recipe(&loaded.recipe, &opts)
   }
   if res.warning.len > 0 {
     console.eprintln("warning: {}", res.warning)
@@ -145,17 +143,17 @@ fn cmd_build(arena: *mem.Arena, args: []const str) i32 {
   return 0
 }
 
-fn cmd_bake(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_bake(args: []const str) i32 in region {
   path := first_positional(args)
   if path.len == 0 { path = "bake.dcf" }
-  loaded := core.load_bake_file(arena, path)
+  loaded := core.load_bake_file(path)
   if !loaded.ok {
     console.eprintln("error: {}", loaded.error)
     return 1
   }
-  selected := collect_multi_flag(arena, args, "--target")
-  opts := build_opts_from_args(arena, args)
-  run_res := core.run_bake(arena, &loaded.bake, selected, &opts)
+  selected := collect_multi_flag(args, "--target")
+  opts := build_opts_from_args(args)
+  run_res := core.run_bake(&loaded.bake, selected, &opts)
   for tr in run_res.results {
     if tr.result.warning.len > 0 {
       console.eprintln("  [warn] {}: {}", tr.target_name, tr.result.warning)
@@ -175,13 +173,13 @@ fn cmd_bake(arena: *mem.Arena, args: []const str) i32 {
   return 0
 }
 
-fn cmd_sign(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_sign(args: []const str) i32 in region {
   path := first_positional(args)
   if path.len == 0 {
     console.eprintln("usage: draw sign <image.dcf> [--key PATH] [--push] [--no-tls-verify]")
     return 2
   }
-  loaded := core.load_recipe_file(arena, path)
+  loaded := core.load_recipe_file(path)
   if !loaded.ok {
     console.eprintln("error: {}", loaded.error)
     return 1
@@ -191,8 +189,8 @@ fn cmd_sign(arena: *mem.Arena, args: []const str) i32 {
     console.eprintln("error: draw sign signs OCI images; sign '{}' ({}) with `draw build --sign`", r.name, r.target)
     return 1
   }
-  ctx_h := core.hash_context_dir_with_ignores(arena, r.context, r.output_dcf, r.ignore)
-  tag := if r.tags.len > 0 { r.tags[0] } else { strings.format(arena, "localhost/{}:latest", r.name) }
+  ctx_h := core.hash_context_dir_with_ignores(r.context, r.output_dcf, r.ignore)
+  tag := if r.tags.len > 0 { r.tags[0] } else { strings.format("localhost/{}:latest", r.name) }
   push := kit.has_flag(args, "--push")
   tls_v := r.tls_verify && !kit.has_flag(args, "--no-tls-verify")
 
@@ -200,38 +198,38 @@ fn cmd_sign(arena: *mem.Arena, args: []const str) i32 {
   // pushed the local image as (never whatever the tag resolves to now), and the tag must still
   // point at it. Otherwise it is the local image's digest.
   digest: str = ""
-  cli := core.detect_oci_builder(arena)
+  cli := core.detect_oci_builder()
   sess := core.OciRegistrySession{}
   has_sess := false
   defer {
     if has_sess { core.oci_session_close(&sess) }
   }
   if push {
-    if core.local_image_id(arena, cli, tag).len == 0 {
+    if core.local_image_id(cli, tag).len == 0 {
       console.eprintln("error: no local image '{}'; build and push it first (draw build {} --push) — draw signs the image it pushed, never whatever the registry tag points at", tag, path)
       return 1
     }
-    digest = core.local_pushed_digest(arena, cli, tag)
+    digest = core.local_pushed_digest(cli, tag)
     if digest.len == 0 {
       console.eprintln("error: the local image '{}' has no record of being pushed; push it with `draw build {} --push` first — draw signs the digest it pushed, never whatever the registry tag points at", tag, path)
       return 1
     }
-    sess = core.oci_session_open(arena, tag, "pull,push", tls_v)
+    sess = core.oci_session_open(tag, "pull,push", tls_v)
     has_sess = true
-    merr := core.oci_session_tag_mismatch(arena, &sess, tag, digest)
+    merr := core.oci_session_tag_mismatch(&sess, tag, digest)
     if merr.len > 0 {
       console.eprintln("error: {}", merr)
       return 1
     }
   } else {
-    digest = core.resolve_local_image_digest(arena, cli, tag)
+    digest = core.resolve_local_image_digest(cli, tag)
     if digest.len == 0 {
       console.eprintln("error: cannot resolve the digest of image '{}'; build it first (draw build {}) — draw signs the image digest, never a tag or recipe hash", tag, path)
       return 1
     }
   }
 
-  sbom_path := strings.format(arena, ".draw/{}.sbom.json", r.name)
+  sbom_path := strings.format(".draw/{}.sbom.json", r.name)
   res := core.BuildResult{
     ok: true,
     target: r.target,
@@ -244,26 +242,26 @@ fn cmd_sign(arena: *mem.Arena, args: []const str) i32 {
     pushed: push,
   }
   if !fs.exists(sbom_path) {
-    scan := core.scan_live_oci_packages(arena, tag, "")
-    res.sbom_path = core.write_sbom(arena, r, &res, &scan)
+    scan := core.scan_live_oci_packages(tag, "")
+    res.sbom_path = core.write_sbom(r, &res, &scan)
   }
   kpath := flag_or(args, "--key", r.signing_key)
-  sig_path := core.sign_build_result(arena, r.name, &res, kpath) catch {
+  sig_path := core.sign_build_result(r.name, &res, kpath) catch {
     console.eprintln("error: failed to sign artifact '{}'", r.name)
     return 1
   }
   empty_kp := core.SigningKeypair{}
-  kp := core.ensure_signing_key(arena, kpath) catch empty_kp
-  prov_path := strings.format(arena, ".draw/{}.slsa.intoto.json", r.name)
+  kp := core.ensure_signing_key(kpath) catch empty_kp
+  prov_path := strings.format(".draw/{}.slsa.intoto.json", r.name)
   if push {
-    perr := core.oci_session_push_attestation(arena, &sess, tag, digest, sig_path)
+    perr := core.oci_session_push_attestation(&sess, tag, digest, sig_path)
     if perr.len > 0 {
       console.eprintln("error: failed to push OCI attestation for '{}': {}", tag, perr)
       return 1
     }
     console.println("pushed OCI attestation -> {}.sig", tag)
     if fs.exists(prov_path) {
-      prerr := core.oci_session_push_provenance(arena, &sess, tag, digest, prov_path)
+      prerr := core.oci_session_push_provenance(&sess, tag, digest, prov_path)
       if prerr.len > 0 {
         console.eprintln("error: failed to push OCI provenance for '{}': {}", tag, prerr)
         return 1
@@ -271,7 +269,7 @@ fn cmd_sign(arena: *mem.Arena, args: []const str) i32 {
       console.println("pushed OCI DSSE SLSA v1.0 provenance -> {}.att", tag)
     }
     if fs.exists(res.sbom_path) {
-      serr := core.oci_session_push_signed_sbom(arena, &sess, tag, digest, res.sbom_path)
+      serr := core.oci_session_push_signed_sbom(&sess, tag, digest, res.sbom_path)
       if serr.len > 0 {
         console.eprintln("error: failed to push the signed SBOM for '{}': {}", tag, serr)
         return 1
@@ -287,7 +285,7 @@ fn cmd_sign(arena: *mem.Arena, args: []const str) i32 {
   return 0
 }
 
-fn cmd_verify(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_verify(args: []const str) i32 in region {
   sig_path := first_positional(args)
   if sig_path.len == 0 {
     console.eprintln("usage: draw verify <sig.json|slsa.intoto.json|registry/repo:tag> --pub KEY_PATH_OR_B64 [--provenance] [--skip-sbom] [--no-tls-verify]")
@@ -296,7 +294,7 @@ fn cmd_verify(arena: *mem.Arena, args: []const str) i32 {
   // The trust root comes from the caller: --pub, else $DRAW_PUB_KEY. Never from the signature itself.
   pub_arg := kit.find_flag(args, "--pub")
   if pub_arg.len == 0 {
-    pub_arg = kit.env_or(arena, core.TrustedKeyEnv, "")
+    pub_arg = kit.env_or(core.TrustedKeyEnv, "")
   }
   if pub_arg.len == 0 {
     console.eprintln("VERIFY FAILED: no trusted public key given: pass --pub <key.pub|base64> (or set {}); draw never trusts the key embedded in a signature", core.TrustedKeyEnv)
@@ -307,14 +305,14 @@ fn cmd_verify(arena: *mem.Arena, args: []const str) i32 {
   vr := if !fs.exists(sig_path) && (strings.contains(sig_path, "/") || strings.contains(sig_path, ":")) {
     tls_v := !kit.has_flag(args, "--no-tls-verify")
     break if want_prov {
-      core.verify_oci_provenance(arena, sig_path, pub_arg, tls_v, require_sbom)
+      core.verify_oci_provenance(sig_path, pub_arg, tls_v, require_sbom)
     } else {
-      core.verify_oci_attestation(arena, sig_path, pub_arg, tls_v, require_sbom)
+      core.verify_oci_attestation(sig_path, pub_arg, tls_v, require_sbom)
     }
   } else if want_prov {
-    core.verify_slsa_provenance_file(arena, sig_path, pub_arg, require_sbom)
+    core.verify_slsa_provenance_file(sig_path, pub_arg, require_sbom)
   } else {
-    core.verify_signature_file(arena, sig_path, pub_arg, require_sbom)
+    core.verify_signature_file(sig_path, pub_arg, require_sbom)
   }
   if !vr.ok {
     console.eprintln("VERIFY FAILED: {}", vr.error)
@@ -339,16 +337,16 @@ fn meta_equal(a: *const fs.Metadata, b: *const fs.Metadata) bool {
   return a.size == b.size && a.inode == b.inode && a.device == b.device && a.mode == b.mode && a.modified_seconds == b.modified_seconds && a.modified_nanoseconds == b.modified_nanoseconds && a.changed_seconds == b.changed_seconds && a.changed_nanoseconds == b.changed_nanoseconds
 }
 
-fn clone_str_slice(arena: *mem.Arena, items: []const str) []str {
+fn clone_str_slice(items: []const str) []str in region {
   if items.len == 0 { return [] }
-  out := mem.push_array<str>(arena, items.len)
+  out := #alloc([]str, items.len)
   for i in 0..items.len {
-    out[i] = strings.clone(arena, items[i])
+    out[i] = #clone(items[i])
   }
   return out
 }
 
-fn cmd_watch(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_watch(args: []const str) i32 in region {
   path := first_positional(args)
   if path.len == 0 {
     console.eprintln("usage: draw watch <image.dcf> [--interval MS] [--push] [--emit-dcf PATH] [--once]")
@@ -357,13 +355,9 @@ fn cmd_watch(arena: *mem.Arena, args: []const str) i32 {
   interval_ms := parse.value<i64>(flag_or(args, "--interval", "500")) catch 500
   if interval_ms < 100 { interval_ms = 100 }
   once := kit.has_flag(args, "--once")
-  opts := build_opts_from_args(arena, args)
+  opts := build_opts_from_args(args)
 
-  state_arena := mem.arena_alloc(0)
-  defer mem.arena_release(state_arena)
-  tick_arena := mem.arena_alloc(0)
-  defer mem.arena_release(tick_arena)
-
+  state_mem: region
   last_recipe_hash: str = ""
   last_ctx_hash: str = ""
   last_err: str = ""
@@ -377,113 +371,117 @@ fn cmd_watch(arena: *mem.Arena, args: []const str) i32 {
 
   console.println("draw watch: watching '{}' and its context (poll {}ms, Ctrl+C to stop)...", path, interval_ms)
   for {
-    mem.arena_reset(tick_arena)
+    region tick_mem {
+      cur_meta := fs.Metadata{}
+      cur_meta_ok := true
+      cur_meta = fs.metadata(path) catch {
+        cur_meta_ok = false
+        break fs.Metadata{}
+      }
 
-    cur_meta := fs.Metadata{}
-    cur_meta_ok := true
-    cur_meta = fs.metadata(path) catch {
-      cur_meta_ok = false
-      break fs.Metadata{}
-    }
+      // Fast path: when the recipe file's stat metadata and the context's stat-only signature
+      // (mtime/ctime/size/mode/inode/symlink targets/ignore rules) are unchanged, skip recipe
+      // re-parsing and full SHA-256 content hashing completely.
+      if has_valid_recipe && has_recipe_meta && cur_meta_ok && meta_equal(&cur_meta, &last_recipe_meta) {
+        cur_sig := core.context_stat_signature(cached_context, cached_emit_path, cached_ignore)
+        if cur_sig == last_stat_sig {
+          if once { return 0 }
+          time.sleep(interval_ms * time.Millisecond)
+          continue
+        }
+      }
 
-    // Fast path: when the recipe file's stat metadata and the context's stat-only signature
-    // (mtime/ctime/size/mode/inode/symlink targets/ignore rules) are unchanged, skip recipe
-    // re-parsing and full SHA-256 content hashing completely.
-    if has_valid_recipe && has_recipe_meta && cur_meta_ok && meta_equal(&cur_meta, &last_recipe_meta) {
-      cur_sig := core.context_stat_signature(tick_arena, cached_context, cached_emit_path, cached_ignore)
-      if cur_sig == last_stat_sig {
-        if once { return 0 }
+      loaded := core.load_recipe_file(path)
+      if !loaded.ok {
+        has_valid_recipe = false
+        has_recipe_meta = false
+        if loaded.error != last_err {
+          console.eprintln("draw watch: waiting for valid recipe '{}': {}", path, loaded.error)
+          prev_r := #clone(last_recipe_hash)
+          prev_c := #clone(last_ctx_hash)
+          #clear(&state_mem)
+          in state_mem {
+            last_recipe_hash = #clone(prev_r)
+            last_ctx_hash = #clone(prev_c)
+            last_err = #clone(loaded.error)
+          }
+          last_stat_sig = ""
+          cached_context = ""
+          cached_emit_path = ""
+          cached_ignore = []
+        }
+        if once { return 1 }
         time.sleep(interval_ms * time.Millisecond)
         continue
       }
-    }
 
-    loaded := core.load_recipe_file(tick_arena, path)
-    if !loaded.ok {
-      has_valid_recipe = false
-      has_recipe_meta = false
-      if loaded.error != last_err {
-        console.eprintln("draw watch: waiting for valid recipe '{}': {}", path, loaded.error)
-        prev_r := strings.clone(tick_arena, last_recipe_hash)
-        prev_c := strings.clone(tick_arena, last_ctx_hash)
-        mem.arena_reset(state_arena)
-        last_recipe_hash = strings.clone(state_arena, prev_r)
-        last_ctx_hash = strings.clone(state_arena, prev_c)
-        last_err = strings.clone(state_arena, loaded.error)
-        last_stat_sig = ""
-        cached_context = ""
-        cached_emit_path = ""
-        cached_ignore = []
-      }
-      if once { return 1 }
-      time.sleep(interval_ms * time.Millisecond)
-      continue
-    }
-
-    r := &loaded.recipe
-    emit_path := effective_emit_path(r, &opts)
-    stat_sig := core.context_stat_signature(tick_arena, r.context, emit_path, r.ignore)
-    ctx_h := core.hash_context_dir_with_ignores(tick_arena, r.context, emit_path, r.ignore)
-    changed := r.recipe_hash != last_recipe_hash || ctx_h != last_ctx_hash
-    if changed {
-      if last_recipe_hash.len > 0 {
-        console.println("draw watch: change detected (recipe={}, ctx={}) — rebuilding '{}'...", r.recipe_hash, ctx_h, r.name)
-      }
-      tick_opts := opts
-      tick_opts.precomputed_ctx_hash = ctx_h
-      res := core.BuildResult{}
-      if r.target == "oci" {
-        res = core.build_oci_recipe(tick_arena, r, &tick_opts)
-      } else {
-        res = core.build_vm_recipe(tick_arena, r, &tick_opts)
-      }
-      if res.warning.len > 0 {
-        console.eprintln("draw watch: warning: {}", res.warning)
-      }
-      if !res.ok {
-        console.eprintln("draw watch: build failed: {}", res.error)
-        if once { return 1 }
-      } else {
-        st := if opts.dry_run {
-          "dry-run"
-        } else if res.cached {
-          "up-to-date"
+      r := &loaded.recipe
+      emit_path := effective_emit_path(r, &opts)
+      stat_sig := core.context_stat_signature(r.context, emit_path, r.ignore)
+      ctx_h := core.hash_context_dir_with_ignores(r.context, emit_path, r.ignore)
+      changed := r.recipe_hash != last_recipe_hash || ctx_h != last_ctx_hash
+      if changed {
+        if last_recipe_hash.len > 0 {
+          console.println("draw watch: change detected (recipe={}, ctx={}) — rebuilding '{}'...", r.recipe_hash, ctx_h, r.name)
+        }
+        tick_opts := opts
+        tick_opts.precomputed_ctx_hash = ctx_h
+        res := core.BuildResult{}
+        if r.target == "oci" {
+          res = core.build_oci_recipe(r, &tick_opts)
         } else {
-          "built"
+          res = core.build_vm_recipe(r, &tick_opts)
         }
-        console.println("draw watch: {} {} -> {} (recipe={}, ctx={})", st, res.primary_tag, res.artifact_id, res.recipe_hash, res.context_hash)
-        if res.emitted_dcf_path.len > 0 {
-          console.println("draw watch: emitted -> {}", res.emitted_dcf_path)
+        if res.warning.len > 0 {
+          console.eprintln("draw watch: warning: {}", res.warning)
         }
-        print_dry_run_dcf("draw watch: ", &res)
+        if !res.ok {
+          console.eprintln("draw watch: build failed: {}", res.error)
+          if once { return 1 }
+        } else {
+          st := if opts.dry_run {
+            "dry-run"
+          } else if res.cached {
+            "up-to-date"
+          } else {
+            "built"
+          }
+          console.println("draw watch: {} {} -> {} (recipe={}, ctx={})", st, res.primary_tag, res.artifact_id, res.recipe_hash, res.context_hash)
+          if res.emitted_dcf_path.len > 0 {
+            console.println("draw watch: emitted -> {}", res.emitted_dcf_path)
+          }
+          print_dry_run_dcf("draw watch: ", &res)
+        }
       }
+
+      #clear(&state_mem)
+      in state_mem {
+        last_recipe_hash = #clone(r.recipe_hash)
+        last_ctx_hash = #clone(ctx_h)
+        last_stat_sig = #clone(stat_sig)
+        cached_context = #clone(r.context)
+        cached_emit_path = #clone(emit_path)
+        cached_ignore = clone_str_slice(r.ignore)
+      }
+      last_err = ""
+      last_recipe_meta = cur_meta
+      has_recipe_meta = cur_meta_ok
+      has_valid_recipe = true
+
+      if once { return 0 }
     }
-
-    mem.arena_reset(state_arena)
-    last_recipe_hash = strings.clone(state_arena, r.recipe_hash)
-    last_ctx_hash = strings.clone(state_arena, ctx_h)
-    last_stat_sig = strings.clone(state_arena, stat_sig)
-    cached_context = strings.clone(state_arena, r.context)
-    cached_emit_path = strings.clone(state_arena, emit_path)
-    cached_ignore = clone_str_slice(state_arena, r.ignore)
-    last_err = ""
-    last_recipe_meta = cur_meta
-    has_recipe_meta = cur_meta_ok
-    has_valid_recipe = true
-
-    if once { return 0 }
     time.sleep(interval_ms * time.Millisecond)
   }
   return 0
 }
 
-fn cmd_inspect(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_inspect(args: []const str) i32 in region {
   path := first_positional(args)
   if path.len == 0 {
     console.eprintln("usage: draw inspect <image.dcf>")
     return 2
   }
-  loaded := core.load_recipe_file(arena, path)
+  loaded := core.load_recipe_file(path)
   if !loaded.ok {
     console.eprintln("error: {}", loaded.error)
     return 1
@@ -491,9 +489,9 @@ fn cmd_inspect(arena: *mem.Arena, args: []const str) i32 {
   r := &loaded.recipe
   // The same build flags as `draw build` (--arg, --platform, --cache-from, --cache-to, --emit-dcf, ...)
   // give the same cache key, so pass the flags the image was built with.
-  opts := build_opts_from_args(arena, args)
-  ctx_h := core.hash_context_dir_with_ignores(arena, r.context, effective_emit_path(r, &opts), r.ignore)
-  primary_tag := core.effective_tags(arena, r, &opts)[0]
+  opts := build_opts_from_args(args)
+  ctx_h := core.hash_context_dir_with_ignores(r.context, effective_emit_path(r, &opts), r.ignore)
+  primary_tag := core.effective_tags(r, &opts)[0]
   console.println("Recipe:       {}", r.name)
   console.println("Target:       {}", r.target)
   console.println("Primary Tag:  {}", primary_tag)
@@ -503,9 +501,9 @@ fn cmd_inspect(arena: *mem.Arena, args: []const str) i32 {
     console.println("Output DCF:   {}", r.output_dcf)
   }
   if r.target == "oci" {
-    cli := core.detect_oci_builder(arena)
+    cli := core.detect_oci_builder()
     if cli.len > 0 {
-      cid := core.check_oci_cache(arena, cli, primary_tag, r.recipe_hash, ctx_h, core.containerfile_render_hash(arena, r, ctx_h, &opts))
+      cid := core.check_oci_cache(cli, primary_tag, r.recipe_hash, ctx_h, core.containerfile_render_hash(r, ctx_h, &opts))
       if cid.len > 0 {
         console.println("Cache Status: HIT ({})", cid)
       } else {
@@ -516,8 +514,8 @@ fn cmd_inspect(arena: *mem.Arena, args: []const str) i32 {
   return 0
 }
 
-fn cmd_history(arena: *mem.Arena, _args: []const str) i32 {
-  raw := fs.read_text(arena, ".draw/history.log") catch {
+fn cmd_history(_args: []const str) i32 in region {
+  raw := fs.read_text(".draw/history.log") catch {
     console.println("No builds recorded.")
     return 0
   }
@@ -529,20 +527,20 @@ fn cmd_history(arena: *mem.Arena, _args: []const str) i32 {
   return 0
 }
 
-fn cmd_sbom(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_sbom(args: []const str) i32 in region {
   path := first_positional(args)
   if path.len == 0 {
     console.eprintln("usage: draw sbom <image.dcf> [--out FILE] [--push] [--no-inspect] [--no-tls-verify] [--deny-pkg PAT]... [--max-components N] [--require-packages]")
     return 2
   }
-  loaded := core.load_recipe_file(arena, path)
+  loaded := core.load_recipe_file(path)
   if !loaded.ok {
     console.eprintln("error: {}", loaded.error)
     return 1
   }
   r := &loaded.recipe
-  ctx_h := core.hash_context_dir_with_ignores(arena, r.context, r.output_dcf, r.ignore)
-  tag := if r.tags.len > 0 { r.tags[0] } else { strings.format(arena, "localhost/{}:latest", r.name) }
+  ctx_h := core.hash_context_dir_with_ignores(r.context, r.output_dcf, r.ignore)
+  tag := if r.tags.len > 0 { r.tags[0] } else { strings.format("localhost/{}:latest", r.name) }
   res := core.BuildResult{
     ok: true,
     target: r.target,
@@ -553,18 +551,19 @@ fn cmd_sbom(arena: *mem.Arena, args: []const str) i32 {
   }
   out_arg := kit.find_flag(args, "--out")
   inspect_live := !kit.has_flag(args, "--no-inspect")
-  sb := core.write_cyclonedx_sbom(arena, r, &res, out_arg, inspect_live)
+  sb := core.write_cyclonedx_sbom(r, &res, out_arg, inspect_live)
   if !sb.ok {
     console.eprintln("error: {}", sb.error)
     return 1
   }
   console.println("wrote CycloneDX 1.5 SBOM -> {} ({} component(s), sha256={})", sb.path, sb.components, sb.sha256)
   // The recipe's `sbom { ... }` gate always applies; CLI flags add to it.
-  deny_list := array.make_borrowing<str>(arena)
-  defer array.release(&deny_list)
-  for d in r.sbom_policy.deny { array.push(&deny_list, d) }
-  for d in collect_multi_flag(arena, args, "--deny-pkg") { array.push(&deny_list, d) }
-  deny_pkgs := deny_list.items
+  cli_deny := collect_multi_flag(args, "--deny-pkg")
+  deny_list: [..]str
+  #reserve(&deny_list, r.sbom_policy.deny.len + cli_deny.len)
+  for d in r.sbom_policy.deny { #push(&deny_list, d) }
+  for d in cli_deny { #push(&deny_list, d) }
+  deny_pkgs := deny_list[..]
   max_c_str := flag_or(args, "--max-components", "0")
   max_c := parse.value<usize>(max_c_str) catch 0
   if max_c == 0 { max_c = r.sbom_policy.max_components }
@@ -575,7 +574,7 @@ fn cmd_sbom(arena: *mem.Arena, args: []const str) i32 {
       console.eprintln("SBOM POLICY VIOLATION: package scan of '{}' did not complete, so the policy cannot be enforced: {}", tag, sb.scan_error)
       return 1
     }
-    pol := core.check_sbom_policy_ext(arena, sb.path, deny_pkgs, max_c, require_pkgs)
+    pol := core.check_sbom_policy_ext(sb.path, deny_pkgs, max_c, require_pkgs)
     if !pol.ok {
       for v in pol.violations {
         console.eprintln("SBOM POLICY VIOLATION: {}", v)
@@ -586,7 +585,7 @@ fn cmd_sbom(arena: *mem.Arena, args: []const str) i32 {
   }
   if kit.has_flag(args, "--push") {
     tls_v := r.tls_verify && !kit.has_flag(args, "--no-tls-verify")
-    perr := core.push_oci_sbom(arena, tag, core.oci_resolve_manifest_digest(arena, tag, tls_v), sb.path, tls_v)
+    perr := core.push_oci_sbom(tag, core.oci_resolve_manifest_digest(tag, tls_v), sb.path, tls_v)
     if perr.len > 0 {
       console.eprintln("error: failed to push CycloneDX SBOM for '{}': {}", tag, perr)
       return 1
@@ -596,11 +595,11 @@ fn cmd_sbom(arena: *mem.Arena, args: []const str) i32 {
   return 0
 }
 
-fn cmd_prune(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_prune(args: []const str) i32 in region {
   keep_s := flag_or(args, "--keep", "20")
   keep := parse.value<usize>(keep_s) catch 20
   prune_imgs := kit.has_flag(args, "--images")
-  pr := core.prune_draw_dir(arena, ".draw", keep, prune_imgs)
+  pr := core.prune_draw_dir(".draw", keep, prune_imgs)
   img_s := if !prune_imgs {
     "skipped"
   } else if pr.images_pruned {

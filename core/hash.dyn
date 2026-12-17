@@ -4,36 +4,34 @@ use "core/crypto/sha256"
 use "core/fmt"
 use "core/slice"
 use "core/sort"
-use "heap/container/array"
-use "heap/mem"
 use "heap/strings"
 use "std/fs"
 use "std/time"
 use kit "../deps/kit"
 
-pub fn hex_encode(arena: *mem.Arena, raw: []const u8) str {
-  return kit.hex_encode(arena, raw)
+pub fn hex_encode(raw: []const u8) str in region {
+  return kit.hex_encode(raw)
 }
 
-pub fn sha256_hex(arena: *mem.Arena, data: []const u8) str {
-  return kit.sha256_hex(arena, data)
+pub fn sha256_hex(data: []const u8) str in region {
+  return kit.sha256_hex(data)
 }
 
 /// `n` random bytes as hex, for names of temporary files that must not collide or be guessed.
-pub fn random_hex(arena: *mem.Arena, n: usize) str {
-  return kit.random_hex(arena, n) catch {
+pub fn random_hex(n: usize) str in region {
+  return kit.random_hex(n) catch {
     // No OS randomness: the clock still keeps concurrent builds apart.
     t := time.monotonic_now()
-    return kit.sha256_hex(arena, strings.format(arena, "{}-{}", t.seconds, t.nanoseconds))[..n * 2]
+    return kit.sha256_hex(strings.format("{}-{}", t.seconds, t.nanoseconds))[..n * 2]
   }
 }
 
 /// Creates a new, empty file readable only by its owner at `.draw/<stem>.<random><suffix>` and
 /// returns its path, or "" when it cannot be created.
-pub fn private_temp_file(arena: *mem.Arena, stem: str, suffix: str) str {
+pub fn private_temp_file(stem: str, suffix: str) str in region {
   _ = fs.make_directory_all(".draw") catch {}
   for _ in 0..4 {
-    path := strings.format(arena, ".draw/{}.{}{}", stem, random_hex(arena, 8), suffix)
+    path := strings.format(".draw/{}.{}{}", stem, random_hex(8), suffix)
     f := fs.create_private(path) catch { continue }
     fs.close(&f)
     return path
@@ -41,8 +39,8 @@ pub fn private_temp_file(arena: *mem.Arena, stem: str, suffix: str) str {
   return ""
 }
 
-pub fn sha256_short_hex(arena: *mem.Arena, data: str) str {
-  full := sha256_hex(arena, data)
+pub fn sha256_short_hex(data: str) str in region {
+  full := sha256_hex(data)
   return if full.len > 16 { full[..16] } else { full }
 }
 
@@ -91,19 +89,19 @@ fn split_segments_into(buf: []str, path: str) usize {
   return n
 }
 
-fn split_segments_buf(arena: *mem.Arena, path: str, stack: []str) []str {
+fn split_segments_buf(path: str, stack: []str) []str in region {
   n := split_segments_into(stack, path)
   if n <= stack.len { return stack[..n] }
-  out := mem.push_array<str>(arena, n)
+  out := #alloc([]str, n)
   _ = split_segments_into(out, path)
   return out
 }
 
-fn split_segments_alloc(arena: *mem.Arena, path: str) []str {
+fn split_segments_alloc(path: str) []str in region {
   stack: [16]str
   n := split_segments_into(stack[..], path)
   if n == 0 { return [] }
-  out := mem.push_array<str>(arena, n)
+  out := #alloc([]str, n)
   if n <= stack.len {
     _ = slice.copy(out, stack[..n])
   } else {
@@ -112,9 +110,9 @@ fn split_segments_alloc(arena: *mem.Arena, path: str) []str {
   return out
 }
 
-fn compile_ignore_rules(arena: *mem.Arena, lines: []const str) []IgnoreRule {
-  rules := array.make_borrowing<IgnoreRule>(arena)
-  defer array.release(&rules)
+fn compile_ignore_rules(lines: []const str) []IgnoreRule in region {
+  rules: [..]IgnoreRule
+  #reserve(&rules, lines.len)
   for raw in lines {
     pat := strings.trim(raw)
     if pat.len == 0 || pat[0] == '#' { continue }
@@ -123,13 +121,11 @@ fn compile_ignore_rules(arena: *mem.Arena, lines: []const str) []IgnoreRule {
       negate = true
       pat = strings.trim(pat[1..])
     }
-    segs := split_segments_alloc(arena, pat)
+    segs := split_segments_alloc(pat)
     if segs.len == 0 { continue }
-    array.push(&rules, .{ negate: negate, segs: segs })
+    #push(&rules, .{ negate: negate, segs: segs })
   }
-  out := mem.push_array<IgnoreRule>(arena, rules.items.len)
-  _ = slice.copy(out, rules.items)
-  return out
+  return rules[..]
 }
 
 // Evaluates a bracket class starting at `pat[start] == '['` against byte `ch`.
@@ -304,8 +300,8 @@ fn normalize_rel_path(p: str) str {
 }
 
 // Escapes glob metacharacters so a literal path can be used as an ignore pattern.
-fn escape_glob(arena: *mem.Arena, s: str) str {
-  b := strings.Builder{ arena: arena }
+fn escape_glob(s: str) str in region {
+  b := strings.Builder{}
   for i in 0..s.len {
     c := s[i]
     if c == '*' || c == '?' || c == '[' || c == ']' || c == '\\' || (c == '!' && i == 0) {
@@ -316,16 +312,16 @@ fn escape_glob(arena: *mem.Arena, s: str) str {
   return strings.text(&b)
 }
 
-fn read_pattern_file(arena: *mem.Arena, path: str, list: *array.Array<str>) bool {
+fn read_pattern_file(path: str, list: *[..]str) bool in region {
   if !fs.exists(path) { return false }
-  raw := fs.read_text(arena, path) catch ""
+  raw := fs.read_text(path) catch ""
   pos: usize = 0
   for pos < raw.len {
     nl := pos
     for nl < raw.len && raw[nl] != '\n' { nl += 1 }
     line := strings.trim(raw[pos..nl])
     if line.len > 0 && line[0] != '#' {
-      array.push(list, line)
+      #push(list, line)
     }
     pos = nl + 1
   }
@@ -334,31 +330,28 @@ fn read_pattern_file(arena: *mem.Arena, path: str, list: *array.Array<str>) bool
 
 /// The user's ignore patterns for `context_dir`, in order: `.containerignore` (or `.dockerignore`),
 /// then `.drawignore`, then the recipe's `ignore` list.
-pub fn load_ignore_patterns(arena: *mem.Arena, context_dir: str, extra: []const str) []str {
-  list := array.make_borrowing<str>(arena)
-  defer array.release(&list)
-  if !read_pattern_file(arena, strings.format(arena, "{}/.containerignore", context_dir), &list) {
-    _ = read_pattern_file(arena, strings.format(arena, "{}/.dockerignore", context_dir), &list)
+pub fn load_ignore_patterns(context_dir: str, extra: []const str) []str in region {
+  list: [..]str
+  if !read_pattern_file(strings.format("{}/.containerignore", context_dir), &list) {
+    _ = read_pattern_file(strings.format("{}/.dockerignore", context_dir), &list)
   }
-  _ = read_pattern_file(arena, strings.format(arena, "{}/.drawignore", context_dir), &list)
+  _ = read_pattern_file(strings.format("{}/.drawignore", context_dir), &list)
   for p in extra {
     trimmed := strings.trim(p)
     if trimmed.len > 0 && trimmed[0] != '#' {
-      array.push(&list, strings.clone(arena, trimmed))
+      #push(&list, #clone(trimmed))
     }
   }
-  out := mem.push_array<str>(arena, list.items.len)
-  _ = slice.copy(out, list.items)
-  return out
+  return list[..]
 }
 
 /// `exclude_path` (e.g. the emitted output DCF) relative to `context_dir`, or "" when it is not inside it.
-pub fn context_relative_exclude(arena: *mem.Arena, context_dir: str, exclude_path: str) str {
+pub fn context_relative_exclude(context_dir: str, exclude_path: str) str in region {
   ex := normalize_rel_path(exclude_path)
   if ex.len == 0 { return "" }
   ctx_norm := normalize_rel_path(context_dir)
   if ctx_norm.len > 0 && ctx_norm != "." {
-    pref := strings.format(arena, "{}/", ctx_norm)
+    pref := strings.format("{}/", ctx_norm)
     if strings.starts_with(ex, pref) { return ex[pref.len..] }
   }
   if ex[0] == '/' || strings.starts_with(ex, "../") { return "" }
@@ -369,22 +362,22 @@ pub fn context_relative_exclude(arena: *mem.Arena, context_dir: str, exclude_pat
 /// then the user's patterns, then `.draw` once more so no `!` pattern can re-include draw's state
 /// directory (it holds the signing key). draw hashes the context with this list and hands the same
 /// list to the builder, so the context hash covers exactly the files the builder receives.
-pub fn context_ignore_lines(arena: *mem.Arena, context_dir: str, exclude_path: str, extra: []const str) []str {
-  list := array.make_borrowing<str>(arena)
-  defer array.release(&list)
-  for b in builtin_context_excludes() { array.push(&list, b) }
-  ex := context_relative_exclude(arena, context_dir, exclude_path)
-  if ex.len > 0 { array.push(&list, escape_glob(arena, ex)) }
-  for p in load_ignore_patterns(arena, context_dir, extra) { array.push(&list, p) }
-  array.push(&list, ".draw")
-  out := mem.push_array<str>(arena, list.items.len)
-  _ = slice.copy(out, list.items)
-  return out
+pub fn context_ignore_lines(context_dir: str, exclude_path: str, extra: []const str) []str in region {
+  builtins := builtin_context_excludes()
+  pats := load_ignore_patterns(context_dir, extra)
+  list: [..]str
+  #reserve(&list, builtins.len + pats.len + 2)
+  for b in builtins { #push(&list, b) }
+  ex := context_relative_exclude(context_dir, exclude_path)
+  if ex.len > 0 { #push(&list, escape_glob(ex)) }
+  for p in pats { #push(&list, p) }
+  #push(&list, ".draw")
+  return list[..]
 }
 
 /// The full SHA-256 hex digest of the file at `path`, read in 64 KiB chunks (so a multi-GB disk
 /// image is fine); "" when it cannot be read.
-pub fn sha256_file_stream_hex(arena: *mem.Arena, path: str) str {
+pub fn sha256_file_stream_hex(path: str) str in region {
   f := fs.open(path) catch { return "" }
   defer fs.close(&f)
   st := sha256.make()
@@ -397,11 +390,11 @@ pub fn sha256_file_stream_hex(arena: *mem.Arena, path: str) str {
   digest: [32]u8
   _ = sha256.finish(&st, digest[..])
   _ = st
-  return hex_encode(arena, digest[..])
+  return hex_encode(digest[..])
 }
 
 // Writes the 16-char lowercase hex prefix of `path`'s SHA-256 into `out` (must be >= 16 bytes),
-// returning 16 on success or 0 when the file cannot be read. Zero arena allocations.
+// returning 16 on success or 0 when the file cannot be read. Zero heap allocations.
 fn sha256_file_short_hex_buf(out: []u8, path: str) usize {
   f := fs.open(path) catch { return 0 }
   defer fs.close(&f)
@@ -424,11 +417,11 @@ fn sha256_file_short_hex_buf(out: []u8, path: str) usize {
   return 16
 }
 
-fn sha256_file_short_hex(arena: *mem.Arena, path: str) str {
+fn sha256_file_short_hex(path: str) str in region {
   buf: [16]u8
   n := sha256_file_short_hex_buf(buf[..], path)
   if n == 0 { return "" }
-  return strings.clone(arena, strings.from_bytes(buf[..n]))
+  return #clone(strings.from_bytes(buf[..n]))
 }
 
 fn sha256_update_str(st: *sha256.State, s: str) {
@@ -449,9 +442,8 @@ const WalkModeStatSig: u8 = 3
 
 struct WalkSink {
   mode: u8,
-  out_arena: *mem.Arena,
-  entries: *array.Array<ContextEntry>,
-  paths: *array.Array<str>,
+  entries: *[..]ContextEntry,
+  paths: *[..]str,
   hasher: *sha256.State,
 }
 
@@ -478,135 +470,148 @@ fn hash_file_meta(st: *sha256.State, meta: *const fs.Metadata) {
 }
 
 // Walks a context directory in deterministic sorted order, pruning excluded subtrees when no
-// later `!` rule can match underneath. `scratch` is rewound per entry and per directory so peak
-// memory stays O(depth) when streaming hashes or stat signatures.
+// later `!` rule can match underneath. Temporary scratch regions per directory and per entry
+// keep peak memory O(depth) when streaming hashes or stat signatures.
 fn walk_context_dir(
-  scratch: *mem.Arena,
   dir_path: str,
   prefix: str,
   rules: []const IgnoreRule,
   has_negations: bool,
   sink: *WalkSink,
-) {
-  dir_mark := mem.arena_mark(scratch)
-  defer mem.arena_rewind(scratch, dir_mark)
-
-  entries := fs.list(scratch, dir_path) catch {
-    if sink.mode == WalkModeEntries {
-      array.push(sink.entries, .{ rel: "", line: strings.format(sink.out_arena, "{}/ unreadable\n", prefix) })
-    } else if sink.mode == WalkModeHash || sink.mode == WalkModeStatSig {
-      sha256_update_str(sink.hasher, prefix)
-      sha256_update_str(sink.hasher, "/ unreadable\n")
-    }
-    return
-  }
-  names := mem.push_array<str>(scratch, entries.len)
-  n_names: usize = 0
-  for e in entries {
-    if e.name == "." || e.name == ".." { continue }
-    names[n_names] = e.name
-    n_names += 1
-  }
-  sort_names(names[..n_names])
-
-  seg_buf: [64]str
-  for name in names[..n_names] {
-    entry_mark := mem.arena_mark(scratch)
-    full := strings.format(scratch, "{}/{}", dir_path, name)
-    rel := name
-    if prefix.len > 0 { rel = strings.format(scratch, "{}/{}", prefix, name) }
-    segs := split_segments_buf(scratch, rel, seg_buf[..])
-    excluded := is_excluded(rules, segs)
-    meta := fs.link_metadata(full) catch {
-      if !excluded {
-        if sink.mode == WalkModeEntries {
-          rel_out := strings.clone(sink.out_arena, rel)
-          array.push(sink.entries, .{ rel: rel_out, line: strings.format(sink.out_arena, "{} unreadable\n", rel_out) })
-        } else if sink.mode == WalkModePaths {
-          array.push(sink.paths, strings.clone(sink.out_arena, rel))
-        } else if sink.mode == WalkModeHash || sink.mode == WalkModeStatSig {
-          sha256_update_str(sink.hasher, rel)
-          sha256_update_str(sink.hasher, " unreadable\n")
-        }
-      }
-      mem.arena_rewind(scratch, entry_mark)
-      continue
-    }
-    if fs.is_directory(meta) {
-      // An excluded directory can still hold files a later `!` pattern re-includes,
-      // but only when a `!` rule after the matching exclude can actually match beneath it.
-      if excluded && (!has_negations || !excluded_dir_may_reinclude(rules, segs)) {
-        mem.arena_rewind(scratch, entry_mark)
-        continue
-      }
-      if !excluded {
-        if sink.mode == WalkModeEntries {
-          rel_out := strings.clone(sink.out_arena, rel)
-          array.push(sink.entries, .{ rel: rel_out, line: strings.format(sink.out_arena, "{}/\n", rel_out) })
-        } else if sink.mode == WalkModePaths {
-          array.push(sink.paths, strings.clone(sink.out_arena, rel))
-        } else if sink.mode == WalkModeHash || sink.mode == WalkModeStatSig {
-          sha256_update_str(sink.hasher, rel)
-          sha256_update_str(sink.hasher, "/\n")
-        }
-      }
-      walk_context_dir(scratch, full, rel, rules, has_negations, sink)
-    } else if excluded {
-      mem.arena_rewind(scratch, entry_mark)
-      continue
-    } else if sink.mode == WalkModePaths {
-      // Path-only walk for `ssh://` tar file lists: never open files or compute SHA-256.
-      array.push(sink.paths, strings.clone(sink.out_arena, rel))
-    } else if fs.is_symbolic_link(meta) {
-      target := fs.read_link(scratch, full) catch ""
+) in region out {
+  region dir_mem {
+    entries := fs.list(dir_path) catch {
       if sink.mode == WalkModeEntries {
-        rel_out := strings.clone(sink.out_arena, rel)
-        array.push(sink.entries, .{ rel: rel_out, line: strings.format(sink.out_arena, "{} -> {}\n", rel_out, target) })
-      } else {
-        sha256_update_str(sink.hasher, rel)
-        sha256_update_str(sink.hasher, " -> ")
-        sha256_update_str(sink.hasher, target)
-        sha256_update_str(sink.hasher, "\n")
+        in out {
+          #push(sink.entries, .{ rel: "", line: strings.format("{}/ unreadable\n", prefix) })
+        }
+      } else if sink.mode == WalkModeHash || sink.mode == WalkModeStatSig {
+        sha256_update_str(sink.hasher, prefix)
+        sha256_update_str(sink.hasher, "/ unreadable\n")
       }
-    } else if fs.is_file(meta) {
-      if sink.mode == WalkModeStatSig {
-        sha256_update_str(sink.hasher, rel)
-        sha256_update_str(sink.hasher, ":")
-        hash_file_meta(sink.hasher, &meta)
-        sha256_update_str(sink.hasher, "\n")
-      } else {
-        h_buf: [16]u8
-        hn := sha256_file_short_hex_buf(h_buf[..], full)
-        h: str = "unreadable"
-        if hn > 0 { h = strings.from_bytes(h_buf[..hn]) }
-        x: str = "-"
-        if (meta.mode & 0o111) != 0 { x = "x" }
-        if sink.mode == WalkModeEntries {
-          rel_out := strings.clone(sink.out_arena, rel)
-          array.push(sink.entries, .{ rel: rel_out, line: strings.format(sink.out_arena, "{}:{}:{}\n", rel_out, h, x) })
+      return
+    }
+    names := #alloc([]str, entries.len)
+    n_names: usize = 0
+    for e in entries {
+      if e.name == "." || e.name == ".." { continue }
+      names[n_names] = e.name
+      n_names += 1
+    }
+    sort_names(names[..n_names])
+
+    seg_buf: [64]str
+    for name in names[..n_names] {
+      region entry_mem {
+        full := strings.format("{}/{}", dir_path, name)
+        rel := name
+        if prefix.len > 0 { rel = strings.format("{}/{}", prefix, name) }
+        segs := split_segments_buf(rel, seg_buf[..])
+        excluded := is_excluded(rules, segs)
+        meta := fs.link_metadata(full) catch {
+          if !excluded {
+            if sink.mode == WalkModeEntries {
+              in out {
+                rel_out := #clone(rel)
+                #push(sink.entries, .{ rel: rel_out, line: strings.format("{} unreadable\n", rel_out) })
+              }
+            } else if sink.mode == WalkModePaths {
+              in out {
+                #push(sink.paths, #clone(rel))
+              }
+            } else if sink.mode == WalkModeHash || sink.mode == WalkModeStatSig {
+              sha256_update_str(sink.hasher, rel)
+              sha256_update_str(sink.hasher, " unreadable\n")
+            }
+          }
+          continue
+        }
+        if fs.is_directory(meta) {
+          // An excluded directory can still hold files a later `!` pattern re-includes,
+          // but only when a `!` rule after the matching exclude can actually match beneath it.
+          if excluded && (!has_negations || !excluded_dir_may_reinclude(rules, segs)) { continue }
+          if !excluded {
+            if sink.mode == WalkModeEntries {
+              in out {
+                rel_out := #clone(rel)
+                #push(sink.entries, .{ rel: rel_out, line: strings.format("{}/\n", rel_out) })
+              }
+            } else if sink.mode == WalkModePaths {
+              in out {
+                #push(sink.paths, #clone(rel))
+              }
+            } else if sink.mode == WalkModeHash || sink.mode == WalkModeStatSig {
+              sha256_update_str(sink.hasher, rel)
+              sha256_update_str(sink.hasher, "/\n")
+            }
+          }
+          in out {
+            walk_context_dir(full, rel, rules, has_negations, sink)
+          }
+        } else if excluded {
+          continue
+        } else if sink.mode == WalkModePaths {
+          // Path-only walk for `ssh://` tar file lists: never open files or compute SHA-256.
+          in out {
+            #push(sink.paths, #clone(rel))
+          }
+        } else if fs.is_symbolic_link(meta) {
+          target := fs.read_link(full) catch ""
+          if sink.mode == WalkModeEntries {
+            in out {
+              rel_out := #clone(rel)
+              #push(sink.entries, .{ rel: rel_out, line: strings.format("{} -> {}\n", rel_out, target) })
+            }
+          } else {
+            sha256_update_str(sink.hasher, rel)
+            sha256_update_str(sink.hasher, " -> ")
+            sha256_update_str(sink.hasher, target)
+            sha256_update_str(sink.hasher, "\n")
+          }
+        } else if fs.is_file(meta) {
+          if sink.mode == WalkModeStatSig {
+            sha256_update_str(sink.hasher, rel)
+            sha256_update_str(sink.hasher, ":")
+            hash_file_meta(sink.hasher, &meta)
+            sha256_update_str(sink.hasher, "\n")
+          } else {
+            h_buf: [16]u8
+            hn := sha256_file_short_hex_buf(h_buf[..], full)
+            h: str = "unreadable"
+            if hn > 0 { h = strings.from_bytes(h_buf[..hn]) }
+            x: str = "-"
+            if (meta.mode & 0o111) != 0 { x = "x" }
+            if sink.mode == WalkModeEntries {
+              in out {
+                rel_out := #clone(rel)
+                #push(sink.entries, .{ rel: rel_out, line: strings.format("{}:{}:{}\n", rel_out, h, x) })
+              }
+            } else {
+              sha256_update_str(sink.hasher, rel)
+              sha256_update_str(sink.hasher, ":")
+              sha256_update_str(sink.hasher, h)
+              sha256_update_str(sink.hasher, ":")
+              sha256_update_str(sink.hasher, x)
+              sha256_update_str(sink.hasher, "\n")
+            }
+          }
         } else {
-          sha256_update_str(sink.hasher, rel)
-          sha256_update_str(sink.hasher, ":")
-          sha256_update_str(sink.hasher, h)
-          sha256_update_str(sink.hasher, ":")
-          sha256_update_str(sink.hasher, x)
-          sha256_update_str(sink.hasher, "\n")
+          mode_buf: [20]u8
+          mode_s := fmt.u64_decimal_to(mode_buf[..], meta.mode)
+          if sink.mode == WalkModeEntries {
+            in out {
+              rel_out := #clone(rel)
+              #push(sink.entries, .{ rel: rel_out, line: strings.format("{} special {}\n", rel_out, strings.from_bytes(mode_s)) })
+            }
+          } else {
+            sha256_update_str(sink.hasher, rel)
+            sha256_update_str(sink.hasher, " special ")
+            sha256.update(sink.hasher, mode_s)
+            sha256_update_str(sink.hasher, "\n")
+          }
         }
       }
-    } else {
-      mode_buf: [20]u8
-      mode_s := fmt.u64_decimal_to(mode_buf[..], meta.mode)
-      if sink.mode == WalkModeEntries {
-        rel_out := strings.clone(sink.out_arena, rel)
-        array.push(sink.entries, .{ rel: rel_out, line: strings.format(sink.out_arena, "{} special {}\n", rel_out, strings.from_bytes(mode_s)) })
-      } else {
-        sha256_update_str(sink.hasher, rel)
-        sha256_update_str(sink.hasher, " special ")
-        sha256.update(sink.hasher, mode_s)
-        sha256_update_str(sink.hasher, "\n")
-      }
     }
-    mem.arena_rewind(scratch, entry_mark)
   }
 }
 
@@ -620,84 +625,88 @@ fn rules_have_negations(rules: []const IgnoreRule) bool {
 /// Every entry of `context_dir` the builder receives, in a fixed order: all entries except those
 /// matched by `context_ignore_lines` (which also excludes `exclude_path`). The context hash is
 /// computed from this list, and the ssh:// builder sends exactly these paths.
-pub fn context_entries(arena: *mem.Arena, context_dir: str, exclude_path: str, extra_ignores: []const str) []ContextEntry {
+pub fn context_entries(context_dir: str, exclude_path: str, extra_ignores: []const str) []ContextEntry in region out {
   if context_dir.len == 0 || !fs.exists(context_dir) { return [] }
-  scratch := mem.arena_alloc(0)
-  defer mem.arena_release(scratch)
-  tmp := array.make_borrowing<ContextEntry>(arena)
-  defer array.release(&tmp)
-  rules := compile_ignore_rules(scratch, context_ignore_lines(scratch, context_dir, exclude_path, extra_ignores))
-  sink := WalkSink{ mode: WalkModeEntries, out_arena: arena, entries: &tmp }
-  walk_context_dir(scratch, context_dir, "", rules, rules_have_negations(rules), &sink)
-  out := mem.push_array<ContextEntry>(arena, tmp.items.len)
-  _ = slice.copy(out, tmp.items)
-  return out
+  tmp: [..]ContextEntry
+  region scratch {
+    rules := compile_ignore_rules(context_ignore_lines(context_dir, exclude_path, extra_ignores))
+    sink := WalkSink{ mode: WalkModeEntries, entries: &tmp }
+    in out {
+      walk_context_dir(context_dir, "", rules, rules_have_negations(rules), &sink)
+    }
+  }
+  return tmp[..]
 }
 
 /// The paths (relative to the context root) of the entries `context_entries` lists: exactly what
 /// the context hash covers, for handing to `tar` so a remote build receives the same files.
-pub fn context_send_paths(arena: *mem.Arena, context_dir: str, exclude_path: str, extra_ignores: []const str) []str {
+pub fn context_send_paths(context_dir: str, exclude_path: str, extra_ignores: []const str) []str in region out {
   if context_dir.len == 0 || !fs.exists(context_dir) { return [] }
-  scratch := mem.arena_alloc(0)
-  defer mem.arena_release(scratch)
-  tmp := array.make_borrowing<str>(arena)
-  defer array.release(&tmp)
-  rules := compile_ignore_rules(scratch, context_ignore_lines(scratch, context_dir, exclude_path, extra_ignores))
-  sink := WalkSink{ mode: WalkModePaths, out_arena: arena, paths: &tmp }
-  walk_context_dir(scratch, context_dir, "", rules, rules_have_negations(rules), &sink)
-  out := mem.push_array<str>(arena, tmp.items.len)
-  _ = slice.copy(out, tmp.items)
-  return out
+  tmp: [..]str
+  region scratch {
+    rules := compile_ignore_rules(context_ignore_lines(context_dir, exclude_path, extra_ignores))
+    sink := WalkSink{ mode: WalkModePaths, paths: &tmp }
+    in out {
+      walk_context_dir(context_dir, "", rules, rules_have_negations(rules), &sink)
+    }
+  }
+  return tmp[..]
 }
 
 /// Computes a deterministic 16-hex SHA-256 digest of everything in `context_dir` the builder receives:
 /// all entries except those matched by `context_ignore_lines` (which also excludes `exclude_path`).
-pub fn hash_context_dir_with_ignores(arena: *mem.Arena, context_dir: str, exclude_path: str, extra_ignores: []const str) str {
+pub fn hash_context_dir_with_ignores(context_dir: str, exclude_path: str, extra_ignores: []const str) str in region out {
   if context_dir.len == 0 || !fs.exists(context_dir) { return "0000000000000000" }
-  scratch := mem.arena_alloc(0)
-  defer mem.arena_release(scratch)
-  rules := compile_ignore_rules(scratch, context_ignore_lines(scratch, context_dir, exclude_path, extra_ignores))
   st := sha256.make()
-  sink := WalkSink{ mode: WalkModeHash, out_arena: arena, hasher: &st }
-  walk_context_dir(scratch, context_dir, "", rules, rules_have_negations(rules), &sink)
+  region scratch {
+    rules := compile_ignore_rules(context_ignore_lines(context_dir, exclude_path, extra_ignores))
+    sink := WalkSink{ mode: WalkModeHash, hasher: &st }
+    in out {
+      walk_context_dir(context_dir, "", rules, rules_have_negations(rules), &sink)
+    }
+  }
   digest: [32]u8
   _ = sha256.finish(&st, digest[..])
   _ = st
-  full := hex_encode(arena, digest[..])
+  full := hex_encode(digest[..])
   return if full.len > 16 { full[..16] } else { full }
 }
 
 /// Fast stat-only signature (mtime, ctime, size, mode, inode, symlink target, entry count) of the
 /// build context, without opening or reading file contents. Used by `draw watch` to skip full
 /// SHA-256 content walks on idle ticks.
-pub fn context_stat_signature(arena: *mem.Arena, context_dir: str, exclude_path: str, extra_ignores: []const str) str {
+pub fn context_stat_signature(context_dir: str, exclude_path: str, extra_ignores: []const str) str in region out {
   if context_dir.len == 0 || !fs.exists(context_dir) { return "0000000000000000" }
-  scratch := mem.arena_alloc(0)
-  defer mem.arena_release(scratch)
-  lines := context_ignore_lines(scratch, context_dir, exclude_path, extra_ignores)
   st := sha256.make()
-  for line in lines {
-    sha256_update_str(&st, line)
-    sha256_update_str(&st, "\x00")
+  region scratch {
+    lines := context_ignore_lines(context_dir, exclude_path, extra_ignores)
+    for line in lines {
+      sha256_update_str(&st, line)
+      sha256_update_str(&st, "\x00")
+    }
+    sha256_update_str(&st, "\x01")
+    rules := compile_ignore_rules(lines)
+    sink := WalkSink{ mode: WalkModeStatSig, hasher: &st }
+    in out {
+      walk_context_dir(context_dir, "", rules, rules_have_negations(rules), &sink)
+    }
   }
-  sha256_update_str(&st, "\x01")
-  rules := compile_ignore_rules(scratch, lines)
-  sink := WalkSink{ mode: WalkModeStatSig, out_arena: arena, hasher: &st }
-  walk_context_dir(scratch, context_dir, "", rules, rules_have_negations(rules), &sink)
   digest: [32]u8
   _ = sha256.finish(&st, digest[..])
   _ = st
-  return hex_encode(arena, digest[..])
+  return hex_encode(digest[..])
 }
 
 /// Whether `rel` (a path relative to the context root) is excluded by the dockerignore-style `patterns`.
-pub fn context_path_ignored(arena: *mem.Arena, patterns: []const str, rel: str) bool {
-  seg_buf: [64]str
-  return is_excluded(compile_ignore_rules(arena, patterns), split_segments_buf(arena, normalize_rel_path(rel), seg_buf[..]))
+pub fn context_path_ignored(patterns: []const str, rel: str) bool {
+  region scratch {
+    seg_buf: [64]str
+    return is_excluded(compile_ignore_rules(patterns), split_segments_buf(normalize_rel_path(rel), seg_buf[..]))
+  }
 }
 
 // Computes a deterministic 16-hex SHA-256 digest of all files in `context_dir`,
 // excluding `exclude_path` (e.g. `output_dcf` so writing it never invalidates the context hash).
-pub fn hash_context_dir_excluding(arena: *mem.Arena, context_dir: str, exclude_path: str) str {
-  return hash_context_dir_with_ignores(arena, context_dir, exclude_path, [])
+pub fn hash_context_dir_excluding(context_dir: str, exclude_path: str) str in region {
+  return hash_context_dir_with_ignores(context_dir, exclude_path, [])
 }

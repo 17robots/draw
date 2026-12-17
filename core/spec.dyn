@@ -1,13 +1,13 @@
 // DCF schema loader, validator, and typed recipe decoder for draw.
 
 use "core/io"
-use "core/slice"
-use "heap/container/array"
-use "heap/mem"
 use "heap/strings"
 use "std/fs"
 use dcf "../deps/dcf"
 use schemas "../schemas"
+
+const KiB: usize = 1024
+const MiB: usize = 1024 * 1024
 
 pub struct KvPair {
   key: str,
@@ -157,10 +157,9 @@ fn dir_of(path: str) str {
   return "."
 }
 
-fn normalize_path_dots(arena: *mem.Arena, raw: str) str {
+fn normalize_path_dots(raw: str) str in region {
   is_abs := raw.len > 0 && raw[0] == '/'
-  segs := array.make_borrowing<str>(arena)
-  defer array.release(&segs)
+  segs: [..]str
   pos: usize = 0
   for pos < raw.len {
     for pos < raw.len && raw[pos] == '/' { pos += 1 }
@@ -170,17 +169,17 @@ fn normalize_path_dots(arena: *mem.Arena, raw: str) str {
     part := raw[pos..end]
     pos = end
     if part == "." { continue }
-    if part == ".." && segs.items.len > 0 && segs.items[segs.items.len - 1] != ".." {
-      segs.items = segs.items[..segs.items.len - 1]
+    if part == ".." && segs.len > 0 && segs[segs.len - 1] != ".." {
+      _ = #pop(&segs) catch ""
       continue
     }
-    array.push(&segs, part)
+    #push(&segs, part)
   }
-  b := strings.Builder{ arena: arena }
+  b := strings.Builder{}
   if is_abs { strings.push(&b, "/") }
-  for i in 0..segs.items.len {
+  for i in 0..segs.len {
     if i > 0 { strings.push(&b, "/") }
-    strings.push(&b, segs.items[i])
+    strings.push(&b, segs[i])
   }
   out := strings.text(&b)
   if out.len == 0 {
@@ -190,28 +189,28 @@ fn normalize_path_dots(arena: *mem.Arena, raw: str) str {
   return out
 }
 
-fn join_path(arena: *mem.Arena, base_dir: str, rel: str) str {
-  if rel.len > 0 && rel[0] == '/' { return normalize_path_dots(arena, rel) }
+fn join_path(base_dir: str, rel: str) str in region {
+  if rel.len > 0 && rel[0] == '/' { return normalize_path_dots(rel) }
   clean := rel
   for strings.starts_with(clean, "./") { clean = clean[2..] }
-  if base_dir.len == 0 || base_dir == "." { return normalize_path_dots(arena, clean) }
-  if base_dir == "/" { return normalize_path_dots(arena, strings.format(arena, "/{}", clean)) }
-  return normalize_path_dots(arena, strings.format(arena, "{}/{}", base_dir, clean))
+  if base_dir.len == 0 || base_dir == "." { return normalize_path_dots(clean) }
+  if base_dir == "/" { return normalize_path_dots(strings.format("/{}", clean)) }
+  return normalize_path_dots(strings.format("{}/{}", base_dir, clean))
 }
 
-fn fs_loader_fn(arena: *mem.Arena, _user: rawptr, base_path: str, import_path: str) dcf.SchemaLoadResult {
-  resolved := join_path(arena, dir_of(base_path), import_path)
-  data := fs.read_text(arena, resolved) catch {
+fn fs_loader_fn(_user: rawptr, base_path: str, import_path: str) dcf.SchemaLoadResult in region {
+  resolved := join_path(dir_of(base_path), import_path)
+  data := fs.read_text(resolved) catch {
     return .{
       ok: false,
       resolved_path: resolved,
-      error_message: strings.format(arena, "cannot read imported file '{}'", resolved),
+      error_message: strings.format("cannot read imported file '{}'", resolved),
     }
   }
   return .{ ok: true, source: data, resolved_path: resolved }
 }
 
-fn embedded_schema_loader_fn(arena: *mem.Arena, _user: rawptr, _base_path: str, import_path: str) dcf.SchemaLoadResult {
+fn embedded_schema_loader_fn(_user: rawptr, _base_path: str, import_path: str) dcf.SchemaLoadResult in region {
   clean := import_path
   for strings.starts_with(clean, "./") { clean = clean[2..] }
   if strings.ends_with(clean, "stage.schema.dcf") {
@@ -226,60 +225,60 @@ fn embedded_schema_loader_fn(arena: *mem.Arena, _user: rawptr, _base_path: str, 
   return .{
     ok: false,
     resolved_path: import_path,
-    error_message: strings.format(arena, "unknown embedded schema '{}'", import_path),
+    error_message: strings.format("unknown embedded schema '{}'", import_path),
   }
 }
 
-fn load_embedded_recipe_schema(arena: *mem.Arena, problem: *dcf.Problem) *const dcf.Schema!dcf.Err {
+fn load_embedded_recipe_schema(problem: *dcf.Problem) *const dcf.Schema!dcf.Err in region {
   loader := dcf.SchemaLoader{ load: embedded_schema_loader_fn, user: nil }
-  return try dcf.schema_with_loader(arena, schemas.RecipeSchemaSrc, "embedded/recipe.schema.dcf", &loader, problem)
+  return try dcf.schema_with_loader(schemas.RecipeSchemaSrc, "embedded/recipe.schema.dcf", &loader, problem)
 }
 
-pub fn load_recipe_file(arena: *mem.Arena, path: str) LoadRecipeResult {
-  src := fs.read_text(arena, path) catch {
-    return .{ ok: false, error: strings.format(arena, "cannot read recipe '{}'", path) }
+pub fn load_recipe_file(path: str) LoadRecipeResult in region {
+  src := fs.read_text(path) catch {
+    return .{ ok: false, error: strings.format("cannot read recipe '{}'", path) }
   }
-  res := parse_recipe_source(arena, src, path)
+  res := parse_recipe_source(src, path)
   if res.ok {
     base := dir_of(path)
     if base != "." {
       if res.recipe.context.len > 0 && res.recipe.context[0] != '/' {
         res.recipe.context = if res.recipe.context == "." {
-          strings.clone(arena, base)
+          #clone(base)
         } else {
-          join_path(arena, base, res.recipe.context)
+          join_path(base, res.recipe.context)
         }
       }
       if res.recipe.output_dcf.len > 0 && res.recipe.output_dcf[0] != '/' {
-        res.recipe.output_dcf = join_path(arena, base, res.recipe.output_dcf)
+        res.recipe.output_dcf = join_path(base, res.recipe.output_dcf)
       }
     }
   }
   return res
 }
 
-pub fn parse_recipe_source(arena: *mem.Arena, source: str, virtual_path: str) LoadRecipeResult {
+pub fn parse_recipe_source(source: str, virtual_path: str) LoadRecipeResult in region {
   problem: dcf.Problem
-  schema := load_embedded_recipe_schema(arena, &problem) catch {
-    return .{ ok: false, error: strings.format(arena, "internal schema error: {}", dcf.describe(arena, &problem)) }
+  schema := load_embedded_recipe_schema(&problem) catch {
+    return .{ ok: false, error: strings.format("internal schema error: {}", dcf.describe(&problem)) }
   }
   loader := dcf.SchemaLoader{ load: fs_loader_fn, user: nil }
-  raw := dcf.parse_tree_with_loader(arena, source, virtual_path, &loader, &problem) catch {
-    return .{ ok: false, error: dcf.describe(arena, &problem) }
+  raw := dcf.parse_tree_with_loader(source, virtual_path, &loader, &problem) catch {
+    return .{ ok: false, error: dcf.describe(&problem) }
   }
-  problems := dcf.check_all(arena, raw, schema)
+  problems := dcf.check_all(raw, schema)
   if problems.len > 0 {
-    out := strings.Builder{ arena: arena }
+    out := strings.Builder{}
     for i in 0..problems.len {
       if i > 0 { strings.push(&out, "\n") }
-      strings.push(&out, dcf.describe(arena, &problems[i]))
+      strings.push(&out, dcf.describe(&problems[i]))
     }
     return .{ ok: false, error: strings.text(&out) }
   }
-  resolved := dcf.resolve(arena, raw, schema, &problem) catch {
-    return .{ ok: false, error: dcf.describe(arena, &problem) }
+  resolved := dcf.resolve(raw, schema, &problem) catch {
+    return .{ ok: false, error: dcf.describe(&problem) }
   }
-  return decode_recipe(arena, resolved)
+  return decode_recipe(resolved)
 }
 
 fn val_str(v: *const dcf.Value, fallback: str) str {
@@ -299,9 +298,9 @@ fn val_u64(v: *const dcf.Value, fallback: u64) u64 {
   return if (k == .Integer || k == .Duration || k == .Size) && !v.negative { v.magnitude } else { fallback }
 }
 
-fn decode_str_list(arena: *mem.Arena, v: *const dcf.Value) []str {
+fn decode_str_list(v: *const dcf.Value) []str in region {
   if dcf.kind(v) == .String {
-    out := mem.push_array<str>(arena, 1)
+    out := #alloc([]str, 1)
     out[0] = v.text
     return out
   }
@@ -313,7 +312,7 @@ fn decode_str_list(arena: *mem.Arena, v: *const dcf.Value) []str {
     it = it.next
   }
   if n == 0 { return [] }
-  out := mem.push_array<str>(arena, n)
+  out := #alloc([]str, n)
   k: usize = 0
   it = v.first
   for it != nil {
@@ -326,23 +325,22 @@ fn decode_str_list(arena: *mem.Arena, v: *const dcf.Value) []str {
   return out
 }
 
-fn split_cmd_string(arena: *mem.Arena, raw: str) []str {
+fn split_cmd_string(raw: str) []str in region {
   for ch in raw {
     if ch == '|' || ch == '&' || ch == ';' || ch == '>' || ch == '<' || ch == '$' || ch == '`' || ch == '\n' {
-      out := mem.push_array<str>(arena, 3)
+      out := #alloc([]str, 3)
       out[0] = "sh"
       out[1] = "-c"
       out[2] = raw
       return out
     }
   }
-  list := array.make_borrowing<str>(arena)
-  defer array.release(&list)
+  list: [..]str
   i: usize = 0
   for i < raw.len {
     for i < raw.len && (raw[i] == ' ' || raw[i] == '\t') { i += 1 }
     if i >= raw.len { break }
-    b := strings.Builder{ arena: arena }
+    b := strings.Builder{}
     for i < raw.len && raw[i] != ' ' && raw[i] != '\t' {
       if raw[i] == '"' || raw[i] == '\'' {
         q := raw[i]
@@ -361,21 +359,19 @@ fn split_cmd_string(arena: *mem.Arena, raw: str) []str {
       }
     }
     tok := strings.text(&b)
-    if tok.len > 0 { array.push(&list, tok) }
+    if tok.len > 0 { #push(&list, tok) }
   }
-  out := mem.push_array<str>(arena, list.items.len)
-  _ = slice.copy(out, list.items)
-  return out
+  return list[..]
 }
 
-fn decode_cmd_list(arena: *mem.Arena, v: *const dcf.Value) []str {
-  if dcf.kind(v) == .String { return split_cmd_string(arena, v.text) }
-  return decode_str_list(arena, v)
+fn decode_cmd_list(v: *const dcf.Value) []str in region {
+  if dcf.kind(v) == .String { return split_cmd_string(v.text) }
+  return decode_str_list(v)
 }
 
-fn decode_u16_list(arena: *mem.Arena, v: *const dcf.Value) []u16 {
+fn decode_u16_list(v: *const dcf.Value) []u16 in region {
   if dcf.kind(v) == .Integer && !v.negative && v.magnitude <= 65535 {
-    out := mem.push_array<u16>(arena, 1)
+    out := #alloc([]u16, 1)
     out[0] = #cast(u16, v.magnitude)
     return out
   }
@@ -387,7 +383,7 @@ fn decode_u16_list(arena: *mem.Arena, v: *const dcf.Value) []u16 {
     it = it.next
   }
   if n == 0 { return [] }
-  out := mem.push_array<u16>(arena, n)
+  out := #alloc([]u16, n)
   k: usize = 0
   it = v.first
   for it != nil {
@@ -449,15 +445,14 @@ fn decode_copy_item(v: *const dcf.Value) CopyStepSpec {
   }
 }
 
-fn decode_stage_node(arena: *mem.Arena, it: *const dcf.Value, default_name: str) StageSpec {
-  copies := array.make_borrowing<CopyStepSpec>(arena)
-  defer array.release(&copies)
+fn decode_stage_node(it: *const dcf.Value, default_name: str) StageSpec in region {
+  copies: [..]CopyStepSpec
   cnode := dcf.get(it, "copy")
   if dcf.kind(cnode) == .List {
     ci := cnode.first
     for ci != nil {
       if dcf.kind(ci) == .Table || dcf.kind(ci) == .String {
-        array.push(&copies, decode_copy_item(ci))
+        #push(&copies, decode_copy_item(ci))
       }
       ci = ci.next
     }
@@ -482,30 +477,25 @@ fn decode_stage_node(arena: *mem.Arena, it: *const dcf.Value, default_name: str)
   } else {
     .{ enabled: false }
   }
-  steps := array.make_borrowing<StageStepSpec>(arena)
-  defer array.release(&steps)
+  steps: [..]StageStepSpec
   snode := dcf.get(it, "steps")
   if dcf.kind(snode) == .List {
     si := snode.first
     for si != nil {
       if dcf.kind(si) == .String && si.text.len > 0 {
-        array.push(&steps, .{ has_copy: false, run: si.text })
+        #push(&steps, .{ has_copy: false, run: si.text })
       } else if dcf.kind(si) == .Table {
         sc := dcf.get(si, "copy")
         sr := val_str(dcf.get(si, "run"), "")
         if dcf.kind(sc) == .Table || dcf.kind(sc) == .String {
-          array.push(&steps, .{ has_copy: true, copy: decode_copy_item(sc) })
+          #push(&steps, .{ has_copy: true, copy: decode_copy_item(sc) })
         } else if sr.len > 0 {
-          array.push(&steps, .{ has_copy: false, run: sr })
+          #push(&steps, .{ has_copy: false, run: sr })
         }
       }
       si = si.next
     }
   }
-  out_copies := mem.push_array<CopyStepSpec>(arena, copies.items.len)
-  _ = slice.copy(out_copies, copies.items)
-  out_steps := mem.push_array<StageStepSpec>(arena, steps.items.len)
-  _ = slice.copy(out_steps, steps.items)
   raw_sname := val_str(dcf.get(it, "name"), "")
   sname := if raw_sname.len > 0 { raw_sname } else { default_name }
   return .{
@@ -513,22 +503,22 @@ fn decode_stage_node(arena: *mem.Arena, it: *const dcf.Value, default_name: str)
     from: val_str(dcf.get(it, "from"), ""),
     workdir: val_str(dcf.get(it, "workdir"), ""),
     user: val_str(dcf.get(it, "user"), ""),
-    args: decode_kv_map(arena, dcf.get(it, "args")),
-    env: decode_kv_map(arena, dcf.get(it, "env")),
-    labels: decode_kv_map(arena, dcf.get(it, "labels")),
-    expose: decode_u16_list(arena, dcf.get(it, "expose")),
-    copy: out_copies,
-    run: decode_str_list(arena, dcf.get(it, "run")),
-    steps: out_steps,
-    cache_mounts: decode_str_list(arena, dcf.get(it, "cache_mounts")),
-    secrets: decode_str_list(arena, dcf.get(it, "secrets")),
-    entrypoint: decode_cmd_list(arena, dcf.get(it, "entrypoint")),
-    cmd: decode_cmd_list(arena, dcf.get(it, "cmd")),
+    args: decode_kv_map(dcf.get(it, "args")),
+    env: decode_kv_map(dcf.get(it, "env")),
+    labels: decode_kv_map(dcf.get(it, "labels")),
+    expose: decode_u16_list(dcf.get(it, "expose")),
+    copy: copies[..],
+    run: decode_str_list(dcf.get(it, "run")),
+    steps: steps[..],
+    cache_mounts: decode_str_list(dcf.get(it, "cache_mounts")),
+    secrets: decode_str_list(dcf.get(it, "secrets")),
+    entrypoint: decode_cmd_list(dcf.get(it, "entrypoint")),
+    cmd: decode_cmd_list(dcf.get(it, "cmd")),
     healthcheck: hc,
   }
 }
 
-fn decode_kv_map(arena: *mem.Arena, v: *const dcf.Value) []KvPair {
+fn decode_kv_map(v: *const dcf.Value) []KvPair in region {
   if dcf.kind(v) != .Table { return [] }
   n: usize = 0
   it := v.first
@@ -537,7 +527,7 @@ fn decode_kv_map(arena: *mem.Arena, v: *const dcf.Value) []KvPair {
     it = it.next
   }
   if n == 0 { return [] }
-  out := mem.push_array<KvPair>(arena, n)
+  out := #alloc([]KvPair, n)
   k: usize = 0
   it = v.first
   for it != nil {
@@ -550,39 +540,38 @@ fn decode_kv_map(arena: *mem.Arena, v: *const dcf.Value) []KvPair {
   return out
 }
 
-fn decode_recipe(arena: *mem.Arena, root: *const dcf.Value) LoadRecipeResult {
-  canonical := dcf.format_value(arena, root)
+fn decode_recipe(root: *const dcf.Value) LoadRecipeResult in region {
+  canonical := dcf.format_value(root)
   rec := RecipeSpec{
     name: val_str(dcf.get(root, "name"), ""),
     target: val_str(dcf.get(root, "target"), "oci"),
-    tags: decode_str_list(arena, dcf.get(root, "tags")),
+    tags: decode_str_list(dcf.get(root, "tags")),
     context: val_str(dcf.get(root, "context"), "."),
-    ignore: decode_str_list(arena, dcf.get(root, "ignore")),
-    platforms: decode_str_list(arena, dcf.get(root, "platforms")),
-    cache_from: decode_str_list(arena, dcf.get(root, "cache_from")),
-    cache_to: decode_str_list(arena, dcf.get(root, "cache_to")),
+    ignore: decode_str_list(dcf.get(root, "ignore")),
+    platforms: decode_str_list(dcf.get(root, "platforms")),
+    cache_from: decode_str_list(dcf.get(root, "cache_from")),
+    cache_to: decode_str_list(dcf.get(root, "cache_to")),
     sign: val_bool(dcf.get(root, "sign"), false),
     signing_key: val_str(dcf.get(root, "signing_key"), ""),
-    args: decode_kv_map(arena, dcf.get(root, "args")),
+    args: decode_kv_map(dcf.get(root, "args")),
     push: val_bool(dcf.get(root, "push"), false),
     tls_verify: val_bool(dcf.get(root, "tls_verify"), true),
     output_dcf: val_str(dcf.get(root, "output_dcf"), ""),
     canonical_dcf: canonical,
-    recipe_hash: sha256_short_hex(arena, canonical),
+    recipe_hash: sha256_short_hex(canonical),
   }
 
   // Decode OCI stages: ordered list, keyed map (`stages { builder { ... } runtime { ... } }`),
   // or top-level single-stage shorthand (`from = ...`).
-  st_list := array.make_borrowing<StageSpec>(arena)
-  defer array.release(&st_list)
+  st_list: [..]StageSpec
   st_node := dcf.get(root, "stages")
   if dcf.kind(st_node) == .List {
     idx: usize = 0
     it := st_node.first
     for it != nil {
       if dcf.kind(it) == .Table {
-        fallback := strings.format(arena, "stage_{}", idx)
-        array.push(&st_list, decode_stage_node(arena, it, fallback))
+        fallback := strings.format("stage_{}", idx)
+        #push(&st_list, decode_stage_node(it, fallback))
         idx += 1
       }
       it = it.next
@@ -591,28 +580,25 @@ fn decode_recipe(arena: *mem.Arena, root: *const dcf.Value) LoadRecipeResult {
     it := st_node.first
     for it != nil {
       if dcf.kind(it) == .Table && it.key.len > 0 {
-        array.push(&st_list, decode_stage_node(arena, it, it.key))
+        #push(&st_list, decode_stage_node(it, it.key))
       }
       it = it.next
     }
   } else if val_str(dcf.get(root, "from"), "").len > 0 {
-    st := decode_stage_node(arena, root, "main")
+    st := decode_stage_node(root, "main")
     st.name = "main"
-    array.push(&st_list, st)
+    #push(&st_list, st)
   }
-  out_stages := mem.push_array<StageSpec>(arena, st_list.items.len)
-  _ = slice.copy(out_stages, st_list.items)
-  rec.stages = out_stages
+  rec.stages = st_list[..]
 
   // Decode post-build verify smoke checks
-  ver_list := array.make_borrowing<VerifyCheckSpec>(arena)
-  defer array.release(&ver_list)
+  ver_list: [..]VerifyCheckSpec
   ver_node := dcf.get(root, "verify")
   if dcf.kind(ver_node) == .List {
     vit := ver_node.first
     for vit != nil {
       if dcf.kind(vit) == .String && vit.text.len > 0 {
-        array.push(&ver_list, .{ cmd: vit.text, expect: "", expect_exit: 0 })
+        #push(&ver_list, .{ cmd: vit.text, expect: "", expect_exit: 0 })
       } else if dcf.kind(vit) == .Table {
         vcmd := val_str(dcf.get(vit, "cmd"), "")
         if vcmd.len > 0 {
@@ -623,21 +609,19 @@ fn decode_recipe(arena: *mem.Arena, root: *const dcf.Value) LoadRecipeResult {
           } else {
             0
           }
-          array.push(&ver_list, .{ cmd: vcmd, expect: vexp, expect_exit: vcode })
+          #push(&ver_list, .{ cmd: vcmd, expect: vexp, expect_exit: vcode })
         }
       }
       vit = vit.next
     }
   }
-  out_ver := mem.push_array<VerifyCheckSpec>(arena, ver_list.items.len)
-  _ = slice.copy(out_ver, ver_list.items)
-  rec.verify = out_ver
+  rec.verify = ver_list[..]
 
   // Decode the supply-chain gate
   sb_node := dcf.get(root, "sbom")
   if dcf.kind(sb_node) == .Table {
     rec.sbom_policy = .{
-      deny: decode_str_list(arena, dcf.get(sb_node, "deny")),
+      deny: decode_str_list(dcf.get(sb_node, "deny")),
       max_components: val_u32(dcf.get(sb_node, "max_components"), 0),
       require_packages: val_bool(dcf.get(sb_node, "require_packages"), false),
     }
@@ -670,33 +654,30 @@ fn decode_recipe(arena: *mem.Arena, root: *const dcf.Value) LoadRecipeResult {
   }
 
   // Decode VM provisioners (bare string = shell provisioner, or full table).
-  pr_list := array.make_borrowing<ProvisionerSpec>(arena)
-  defer array.release(&pr_list)
+  pr_list: [..]ProvisionerSpec
   pr_node := dcf.get(root, "provisioners")
   if dcf.kind(pr_node) == .List {
     it := pr_node.first
     for it != nil {
       if dcf.kind(it) == .String && it.text.len > 0 {
-        lines := mem.push_array<str>(arena, 1)
+        lines := #alloc([]str, 1)
         lines[0] = it.text
-        array.push(&pr_list, .{ kind: "shell", inline: lines })
+        #push(&pr_list, .{ kind: "shell", inline: lines })
       } else if dcf.kind(it) == .Table {
-        array.push(&pr_list, .{
+        #push(&pr_list, .{
           kind: val_str(dcf.get(it, "kind"), ""),
           name: val_str(dcf.get(it, "name"), ""),
-          inline: decode_str_list(arena, dcf.get(it, "inline")),
+          inline: decode_str_list(dcf.get(it, "inline")),
           src: val_str(dcf.get(it, "src"), ""),
           dst: val_str(dcf.get(it, "dst"), ""),
-          env: decode_kv_map(arena, dcf.get(it, "env")),
+          env: decode_kv_map(dcf.get(it, "env")),
           version: val_str(dcf.get(it, "version"), ""),
         })
       }
       it = it.next
     }
   }
-  out_pr := mem.push_array<ProvisionerSpec>(arena, pr_list.items.len)
-  _ = slice.copy(out_pr, pr_list.items)
-  rec.provisioners = out_pr
+  rec.provisioners = pr_list[..]
 
   // Semantic checks
   if rec.target == "oci" {
@@ -726,20 +707,20 @@ fn decode_recipe(arena: *mem.Arena, root: *const dcf.Value) LoadRecipeResult {
         if !found {
           return .{
             ok: false,
-            error: strings.format(arena, "stage '{}' copy.from references unknown or later stage '{}'", s.name, c.from),
+            error: strings.format("stage '{}' copy.from references unknown or later stage '{}'", s.name, c.from),
           }
         }
       }
     }
   } else {
     if !rec.vm.enabled {
-      return .{ ok: false, error: strings.format(arena, "target = {} requires a `vm {{ base_image = ... }}` block", rec.target) }
+      return .{ ok: false, error: strings.format("target = {} requires a `vm {{ base_image = ... }}` block", rec.target) }
     }
     if rec.target == "gcp_image" && rec.vm.project.len == 0 {
       return .{ ok: false, error: "target = gcp_image requires `vm.project`" }
     }
     if rec.target == "do_image" {
-      why := do_image_recipe_problem(arena, &rec)
+      why := do_image_recipe_problem(&rec)
       if why.len > 0 { return .{ ok: false, error: why } }
     }
   }
@@ -760,7 +741,7 @@ fn is_do_region_slug(s: str) bool {
 }
 
 // Why a `target = do_image` recipe cannot be built, or "".
-fn do_image_recipe_problem(arena: *mem.Arena, rec: *const RecipeSpec) str {
+fn do_image_recipe_problem(rec: *const RecipeSpec) str in region {
   if !rec.vm.boot {
     return "target = do_image requires `vm.boot = true` (the provisioners run in a local QEMU boot before the disk is uploaded)"
   }
@@ -768,10 +749,10 @@ fn do_image_recipe_problem(arena: *mem.Arena, rec: *const RecipeSpec) str {
     return "target = do_image requires `vm.spaces_bucket` (DigitalOcean imports custom images only from a URL; draw uploads the disk there)"
   }
   if !is_do_region_slug(rec.vm.region) {
-    return strings.format(arena, "target = do_image requires `vm.region` to be a DigitalOcean region slug such as nyc3 (got '{}')", rec.vm.region)
+    return strings.format("target = do_image requires `vm.region` to be a DigitalOcean region slug such as nyc3 (got '{}')", rec.vm.region)
   }
   if rec.vm.spaces_region.len > 0 && !is_do_region_slug(rec.vm.spaces_region) {
-    return strings.format(arena, "`vm.spaces_region` must be a DigitalOcean region slug such as nyc3 (got '{}')", rec.vm.spaces_region)
+    return strings.format("`vm.spaces_region` must be a DigitalOcean region slug such as nyc3 (got '{}')", rec.vm.spaces_region)
   }
   // DigitalOcean tag names: letters, digits, `:`, `-` and `_`, at most 255 bytes.
   for t in rec.tags {
@@ -780,7 +761,7 @@ fn do_image_recipe_problem(arena: *mem.Arena, rec: *const RecipeSpec) str {
       if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == ':' || ch == '-' || ch == '_') { ok = false }
     }
     if !ok {
-      return strings.format(arena, "target = do_image: tag '{}' is not a valid DigitalOcean tag (letters, digits, ':', '-' and '_', at most 255)", t)
+      return strings.format("target = do_image: tag '{}' is not a valid DigitalOcean tag (letters, digits, ':', '-' and '_', at most 255)", t)
     }
   }
   return ""

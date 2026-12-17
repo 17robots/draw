@@ -7,7 +7,6 @@
 //
 // Tests run one at a time, so changing the working directory affects no other test.
 
-use "heap/mem"
 use "heap/strings"
 use "std/process"
 use "std/testing"
@@ -19,12 +18,12 @@ struct Scratch {
   tmp: testing.TemporaryDirectory,
 }
 
-fn scratch_enter(arena: *mem.Arena, prefix: str) Scratch {
+fn scratch_enter(prefix: str) Scratch in region {
   empty_tmp := testing.TemporaryDirectory{}
-  tmp := testing.temporary_directory(arena, prefix) catch empty_tmp
+  tmp := testing.temporary_directory(prefix) catch empty_tmp
   testing.expect(tmp.active, "scratch directory created")
   if !tmp.active { return .{} }
-  prev := process.current_directory(arena) catch ""
+  prev := process.current_directory() catch ""
   moved := true
   process.set_current_directory(tmp.path) catch { moved = false }
   testing.expect(moved, "moved into the scratch directory")
@@ -32,20 +31,20 @@ fn scratch_enter(arena: *mem.Arena, prefix: str) Scratch {
 }
 
 // Goes back to the previous working directory and removes the scratch directory.
-fn scratch_leave(arena: *mem.Arena, s: *Scratch) {
+fn scratch_leave(s: *Scratch) {
   if s.prev_cwd.len > 0 {
     process.set_current_directory(s.prev_cwd) catch {}
   }
-  testing.remove_temporary_in(arena, &s.tmp) catch {}
+  testing.remove_temporary_in(&s.tmp) catch {}
 }
 
 // `<scratch>/<rel>`.
-fn scratch_path(arena: *mem.Arena, s: *const Scratch, rel: str) str {
-  return strings.format(arena, "{}/{}", s.dir, rel)
+fn scratch_path(s: *const Scratch, rel: str) str in region {
+  return strings.format("{}/{}", s.dir, rel)
 }
 
 // The absolute path of `rel` under the working directory (a test's scratch directory).
-fn cwd_path(arena: *mem.Arena, rel: str) str {
-  cwd := process.current_directory(arena) catch ""
-  return strings.format(arena, "{}/{}", cwd, rel)
+fn cwd_path(rel: str) str in region {
+  cwd := process.current_directory() catch ""
+  return strings.format("{}/{}", cwd, rel)
 }

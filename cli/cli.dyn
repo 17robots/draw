@@ -1,9 +1,6 @@
 // Draw CLI: DCF-native container & golden VM image baker (Dockerfile + Packer replacement).
 // Entry point, command dispatch, usage/completions, schema installation, and CLI flag helpers.
 
-use "core/slice"
-use "heap/container/array"
-use "heap/mem"
 use "heap/strings"
 use "std/console"
 use core "../core"
@@ -14,7 +11,7 @@ use schemas "../schemas"
 // later release unless SHA256SUMS.txt.minisig verifies against kit's release keys.
 const SelfUpdateMinSigned: str = "0.13.3"
 
-pub fn run(arena: *mem.Arena, args: []const str) i32 {
+pub fn run(args: []const str) i32 in region {
   if args.len < 2 {
     print_usage()
     return 0
@@ -30,26 +27,26 @@ pub fn run(arena: *mem.Arena, args: []const str) i32 {
     console.println("draw {}", core.draw_version())
     return 0
   }
-  if cmd == "completions" { return cmd_completions(arena, rest) }
+  if cmd == "completions" { return cmd_completions(rest) }
   if cmd == "self-update" {
-    return kit.run_self_update(arena, "17robots/draw", "draw", core.draw_version(), SelfUpdateMinSigned, rest, "")
+    return kit.run_self_update("17robots/draw", "draw", core.draw_version(), SelfUpdateMinSigned, rest, "")
   }
-  if cmd == "schemas" { return cmd_schemas(arena, rest) }
-  ensure_draw_schemas(arena)
+  if cmd == "schemas" { return cmd_schemas(rest) }
+  ensure_draw_schemas()
   return case cmd {
-    "init" => cmd_init(arena, rest)
-    "import" => cmd_import(arena, rest)
-    "validate" => cmd_validate(arena, rest)
-    "render" => cmd_render(arena, rest)
-    "build" => cmd_build(arena, rest)
-    "bake" => cmd_bake(arena, rest)
-    "sign" => cmd_sign(arena, rest)
-    "verify" => cmd_verify(arena, rest)
-    "sbom" => cmd_sbom(arena, rest)
-    "prune" => cmd_prune(arena, rest)
-    "watch" => cmd_watch(arena, rest)
-    "inspect" => cmd_inspect(arena, rest)
-    "history" => cmd_history(arena, rest)
+    "init" => cmd_init(rest)
+    "import" => cmd_import(rest)
+    "validate" => cmd_validate(rest)
+    "render" => cmd_render(rest)
+    "build" => cmd_build(rest)
+    "bake" => cmd_bake(rest)
+    "sign" => cmd_sign(rest)
+    "verify" => cmd_verify(rest)
+    "sbom" => cmd_sbom(rest)
+    "prune" => cmd_prune(rest)
+    "watch" => cmd_watch(rest)
+    "inspect" => cmd_inspect(rest)
+    "history" => cmd_history(rest)
     _ => {
       console.eprintln("error: unknown command '{}'", cmd)
       print_usage()
@@ -81,7 +78,7 @@ fn print_usage() {
   console.println("  draw self-update [VERSION] [--check] [--force]                   Upgrade draw to the latest release")
 }
 
-fn cmd_completions(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_completions(args: []const str) i32 {
   spec := kit.CompletionSpec{
     tool: "draw",
     commands: [
@@ -138,7 +135,7 @@ fn cmd_completions(arena: *mem.Arena, args: []const str) i32 {
       "--force",
     ],
   }
-  return kit.run_completions_cmd(arena, &spec, args)
+  return kit.run_completions_cmd(&spec, args)
 }
 
 fn flag_or(args: []const str, flag: str, fallback: str) str {
@@ -150,9 +147,8 @@ fn is_value_flag(arg: str) bool {
   return arg == "--target" || arg == "-o" || arg == "--out" || arg == "--keep" || arg == "--arg" || arg == "--secret" || arg == "--emit-dcf" || arg == "--name" || arg == "--interval" || arg == "--platform" || arg == "--cache-from" || arg == "--cache-to" || arg == "--key" || arg == "--pub" || arg == "--builder" || arg == "--deny-pkg" || arg == "--max-components"
 }
 
-fn collect_multi_flag(arena: *mem.Arena, args: []const str, flag: str) []str {
-  out := array.make_borrowing<str>(arena)
-  defer array.release(&out)
+fn collect_multi_flag(args: []const str, flag: str) []str in region {
+  out: [..]str
   i: usize = 0
   for i < args.len {
     if args[i] == flag && i + 1 < args.len {
@@ -163,20 +159,18 @@ fn collect_multi_flag(arena: *mem.Arena, args: []const str, flag: str) []str {
         for pos < raw.len {
           end := pos
           for end < raw.len && raw[end] != ',' { end += 1 }
-          if end > pos { array.push(&out, raw[pos..end]) }
+          if end > pos { #push(&out, raw[pos..end]) }
           pos = end + 1
         }
       } else {
-        array.push(&out, raw)
+        #push(&out, raw)
       }
       i += 2
       continue
     }
     i += 1
   }
-  res := mem.push_array<str>(arena, out.items.len)
-  _ = slice.copy(res, out.items)
-  return res
+  return out[..]
 }
 
 fn first_positional(args: []const str) str {
@@ -195,52 +189,46 @@ fn first_positional(args: []const str) str {
   return ""
 }
 
-fn collect_cli_args(arena: *mem.Arena, args: []const str) []core.KvPair {
-  list := array.make_borrowing<core.KvPair>(arena)
-  defer array.release(&list)
+fn collect_cli_args(args: []const str) []core.KvPair in region {
+  list: [..]core.KvPair
   i: usize = 0
   for i < args.len {
     if args[i] == "--arg" && i + 1 < args.len {
       c := strings.cut(args[i + 1], "=")
       if c.found && c.before.len > 0 {
-        array.push(&list, .{ key: c.before, value: c.after })
+        #push(&list, .{ key: c.before, value: c.after })
       }
       i += 2
       continue
     }
     i += 1
   }
-  res := mem.push_array<core.KvPair>(arena, list.items.len)
-  _ = slice.copy(res, list.items)
-  return res
+  return list[..]
 }
 
-fn collect_cli_secrets(arena: *mem.Arena, args: []const str) []str {
-  list := array.make_borrowing<str>(arena)
-  defer array.release(&list)
+fn collect_cli_secrets(args: []const str) []str in region {
+  list: [..]str
   i: usize = 0
   for i < args.len {
     if args[i] == "--secret" && i + 1 < args.len {
-      array.push(&list, args[i + 1])
+      #push(&list, args[i + 1])
       i += 2
       continue
     }
     i += 1
   }
-  res := mem.push_array<str>(arena, list.items.len)
-  _ = slice.copy(res, list.items)
-  return res
+  return list[..]
 }
 
 // Build options from the command line. `draw build`, `bake`, `render`, `inspect` and `watch` share
 // them so the cache key `inspect` reports matches the one `build` uses for the same flags.
-fn build_opts_from_args(arena: *mem.Arena, args: []const str) core.BuildOptions {
+fn build_opts_from_args(args: []const str) core.BuildOptions in region {
   return .{
-    cli_args: collect_cli_args(arena, args),
-    cli_secrets: collect_cli_secrets(arena, args),
-    cli_platforms: collect_multi_flag(arena, args, "--platform"),
-    cli_cache_from: collect_multi_flag(arena, args, "--cache-from"),
-    cli_cache_to: collect_multi_flag(arena, args, "--cache-to"),
+    cli_args: collect_cli_args(args),
+    cli_secrets: collect_cli_secrets(args),
+    cli_platforms: collect_multi_flag(args, "--platform"),
+    cli_cache_from: collect_multi_flag(args, "--cache-from"),
+    cli_cache_to: collect_multi_flag(args, "--cache-to"),
     remote_builder: kit.find_flag(args, "--builder"),
     force_push: kit.has_flag(args, "--push"),
     force_sign: kit.has_flag(args, "--sign"),
@@ -274,12 +262,12 @@ fn draw_schema_files() [4]kit.SchemaFile {
   ]
 }
 
-fn ensure_draw_schemas(arena: *mem.Arena) {
+fn ensure_draw_schemas() {
   files := draw_schema_files()
-  kit.ensure_schemas(arena, "draw", core.draw_version(), files[..])
+  kit.ensure_schemas("draw", core.draw_version(), files[..])
 }
 
-fn cmd_schemas(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_schemas(args: []const str) i32 {
   files := draw_schema_files()
-  return kit.run_schemas_cmd(arena, "draw", core.draw_version(), "recipe", "", files[..], args)
+  return kit.run_schemas_cmd("draw", core.draw_version(), "recipe", "", files[..], args)
 }
