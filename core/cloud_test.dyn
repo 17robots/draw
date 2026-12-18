@@ -4,6 +4,7 @@
 // being taken as success. Each test points `vm.endpoint` at an in-process mock cloud API and
 // shortens the waits with `BuildOptions.cloud_poll_interval` / `cloud_wait`.
 
+use "core/slice"
 use "heap/encoding/base64"
 use "heap/strings"
 use "std/fs"
@@ -22,23 +23,30 @@ struct MockReply {
   headers: str,
 }
 
-struct MockLog {
-  mem: region,
-  buf: strings.Builder,
-}
-
 // A scripted AWS / GCP / DigitalOcean + Spaces API on 127.0.0.1. The server thread owns everything but `scenario` until
-// `mock_stop` joins it; then `log` holds one "METHOD path body" line per request.
+// `mock_stop` joins it; then `log_buf[..log_len]` holds one "METHOD path body" line per request.
 struct MockCloud {
   scenario: str,
   listener: net.Listener,
   port: u16,
-  log: *MockLog,
-  // Each request is answered in a fixed-buffer region over this storage, allocated before the
-  // server starts: a region of its own would map pages the other thread unmapped, which the race
-  // detector cannot see as handed over.
+  // Both buffers are pre-allocated before the server starts: a region of its own would map pages
+  // another thread unmapped, which the race detector cannot see as handed over.
+  log_buf: []u8,
+  log_len: usize,
   storage: []u8,
   calls: MockCalls,
+}
+
+fn mock_log_append(m: *MockCloud, s: str) {
+  if m.log_len >= m.log_buf.len { return }
+  avail := m.log_buf.len - m.log_len
+  n := if s.len < avail { s.len } else { avail }
+  _ = slice.copy(m.log_buf[m.log_len..m.log_len + n], s[..n])
+  m.log_len += n
+}
+
+fn mock_log_text(m: *const MockCloud) str {
+  return #cast(str, m.log_buf[..m.log_len])
 }
 
 // How often the mock answered each kind of request.
@@ -233,9 +241,7 @@ fn mock_handle(m: *MockCloud, conn: *net.Connection) bool in region {
     net.connection_write(conn, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") catch {}
     return true
   }
-  in m.log.mem {
-    strings.push_format(&m.log.buf, "{} {} {}\n", method, path, body)
-  }
+  mock_log_append(m, strings.format("{} {} {}\n", method, path, body))
   reply := if strings.starts_with(path, "/v2/") {
     do_api_reply(m, method, path, body, req[..head_end])
   } else if strings.starts_with(path, "/mock-bucket/") {
@@ -277,7 +283,7 @@ fn mock_start(scenario: str, m: *MockCloud) *posix.Thread in region {
     scenario: scenario,
     listener: listener,
     port: (#cast(u16, bound.bytes[2]) << 8) | #cast(u16, bound.bytes[3]),
-    log: #alloc(MockLog),
+    log_buf: #alloc([]u8, 512 * 1024),
     storage: #alloc([]u8, 4 * 1024 * 1024),
   }
   t := posix.spawn<MockCloud>(mock_serve, m, .{ stack_size: 512 * KiB }) catch no_t
@@ -291,16 +297,8 @@ fn mock_start(scenario: str, m: *MockCloud) *posix.Thread in region {
 fn mock_stop(m: *MockCloud, t: *posix.Thread) str in region out {
   _ = curl_request("GET", strings.format("http://127.0.0.1:{}/__stop", m.port), [], "")
   _ = posix.join(t) catch {}
-  ml := m.log
-  log: str = ""
-  in ml.mem {
-    text := strings.text(&ml.buf)
-    in out {
-      log = #clone(text)
-    }
-  }
+  log := #clone(mock_log_text(m))
   net.listener_close(&m.listener)
-  #clear(&ml.mem)
   return log
 }
 

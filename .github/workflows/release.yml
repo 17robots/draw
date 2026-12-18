@@ -21,7 +21,7 @@ jobs:
       RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
     with:
       tool: draw
-      dyn_version: 0.1.0-preview.79
+      dyn_version: 0.1.0-preview.80
       dcf_version: 0.18.1
       # draw links no native libraries, so macOS is cross-compiled on Linux.
       macos_cross: true

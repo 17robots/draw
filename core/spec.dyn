@@ -159,7 +159,12 @@ fn dir_of(path: str) str {
 
 fn normalize_path_dots(raw: str) str in region {
   is_abs := raw.len > 0 && raw[0] == '/'
+  seg_cap: usize = 1
+  for i in 0..raw.len {
+    if raw[i] == '/' { seg_cap += 1 }
+  }
   segs: [..]str
+  #reserve(&segs, seg_cap)
   pos: usize = 0
   for pos < raw.len {
     for pos < raw.len && raw[pos] == '/' { pos += 1 }

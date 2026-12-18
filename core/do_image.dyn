@@ -456,11 +456,33 @@ fn do_delete_image(api: *const DoApi, image_id: str, interval: i64) str in regio
 
 // `text` with every non-empty secret replaced, so no error ever carries a credential.
 fn scrub_secrets(text: str, secrets: []const str) str in region {
-  out := text
-  for s in secrets {
-    if s.len > 0 { out = strings.replace(out, s, "<redacted>") }
+  b := strings.Builder{}
+  changed := false
+  i: usize = 0
+  run: usize = 0
+  for i < text.len {
+    matched: usize = 0
+    for s in secrets {
+      if s.len > matched && s.len <= text.len - i && text[i..i + s.len] == s {
+        matched = s.len
+      }
+    }
+    if matched > 0 {
+      if !changed {
+        strings.reserve(&b, text.len)
+        changed = true
+      }
+      if i > run { strings.push(&b, text[run..i]) }
+      strings.push(&b, "<redacted>")
+      i += matched
+      run = i
+    } else {
+      i += 1
+    }
   }
-  return out
+  if !changed { return text }
+  if run < text.len { strings.push(&b, text[run..]) }
+  return strings.text(&b)
 }
 
 // `why`, then what the cleanup did, or what it could not do; scrubbed of `secrets`.

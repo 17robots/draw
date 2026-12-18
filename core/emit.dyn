@@ -307,7 +307,13 @@ fn split_bar_into(buf: []str, line: str) []str {
 /// Parses the output of `PackageScanScript`.
 pub fn parse_package_scan(output: str) PackageScan in region {
   scan := PackageScan{}
+  line_count: usize = 0
+  for i in 0..output.len {
+    if output[i] == '\n' { line_count += 1 }
+  }
+  if output.len > 0 && output[output.len - 1] != '\n' { line_count += 1 }
   pkgs: [..]OsPackage
+  #reserve(&pkgs, line_count)
   field_buf: [8]str
   pos: usize = 0
   for pos < output.len {

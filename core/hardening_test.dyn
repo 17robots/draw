@@ -1,6 +1,7 @@
 // Regression tests for the signing trust root, image digests, registry attachments, the build cache
 // key, the context hash / ignore rules and the SBOM gates.
 
+use "core/slice"
 use "heap/strings"
 use "std/fs"
 use "std/testing"
@@ -232,12 +233,17 @@ fn test_context_hash_covers_what_the_builder_receives() {
     defer scratch_leave(&sc)
     dir := sc.dir
     write_file_in(dir, "app.txt", "v1")
+    h_buf: [128]u8
     h := ctx_hash(dir, [])
     for rel in ["build/out.bin", "node_modules/x/index.js", "a.tmp", "a.swp", "a.swo", "notes~"] {
-      write_file_in(dir, rel, "data")
-      h2 := ctx_hash(dir, [])
-      testing.expect(h != h2, strings.format("{} changes the context hash", rel))
-      h = h2
+      region scratch {
+        write_file_in(dir, rel, "data")
+        h2 := ctx_hash(dir, [])
+        testing.expect(h != h2, strings.format("{} changes the context hash", rel))
+        testing.expect(h2.len <= h_buf.len, "context hash fits in buffer")
+        _ = slice.copy(h_buf[..h2.len], h2)
+        h = #cast(str, h_buf[..h2.len])
+      }
     }
     write_file_in(dir, ".git/HEAD", "ref")
     testing.expect(h == ctx_hash(dir, []), ".git is never sent, so never hashed")
