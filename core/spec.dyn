@@ -180,10 +180,10 @@ fn normalize_path_dots(raw: str) str in region {
     }
     #push(&segs, part)
   }
-  b := strings.Builder{}
-  if is_abs { strings.push(&b, "/") }
+  b := strings.make_builder(raw.len)
+  if is_abs { strings.push_byte(&b, '/') }
   for i in 0..segs.len {
-    if i > 0 { strings.push(&b, "/") }
+    if i > 0 { strings.push_byte(&b, '/') }
     strings.push(&b, segs[i])
   }
   out := strings.text(&b)
@@ -234,11 +234,6 @@ fn embedded_schema_loader_fn(_user: rawptr, _base_path: str, import_path: str) d
   }
 }
 
-fn load_embedded_recipe_schema(problem: *dcf.Problem) *const dcf.Schema!dcf.Err in region {
-  loader := dcf.SchemaLoader{ load: embedded_schema_loader_fn, user: nil }
-  return try dcf.schema_with_loader(schemas.RecipeSchemaSrc, "embedded/recipe.schema.dcf", &loader, problem)
-}
-
 pub fn load_recipe_file(path: str) LoadRecipeResult in region {
   src := fs.read_text(path) catch {
     return .{ ok: false, error: strings.format("cannot read recipe '{}'", path) }
@@ -264,21 +259,24 @@ pub fn load_recipe_file(path: str) LoadRecipeResult in region {
 
 pub fn parse_recipe_source(source: str, virtual_path: str) LoadRecipeResult in region {
   problem: dcf.Problem
-  schema := load_embedded_recipe_schema(&problem) catch {
-    return .{ ok: false, error: strings.format("internal schema error: {}", dcf.describe(&problem)) }
-  }
   loader := dcf.SchemaLoader{ load: fs_loader_fn, user: nil }
   raw := dcf.parse_tree_with_loader(source, virtual_path, &loader, &problem) catch {
     return .{ ok: false, error: dcf.describe(&problem) }
   }
+
+  sp: dcf.Problem
+  emb := dcf.SchemaLoader{ load: embedded_schema_loader_fn, user: nil }
+  schema := dcf.schema_with_loader(schemas.RecipeSchemaSrc, "embedded/recipe.schema.dcf", &emb, &sp) catch {
+    return .{ ok: false, error: strings.format("internal schema error: {}", dcf.describe(&sp)) }
+  }
   problems := dcf.check_all(raw, schema)
   if problems.len > 0 {
-    out := strings.Builder{}
+    eb := strings.make_builder(problems.len * 64)
     for i in 0..problems.len {
-      if i > 0 { strings.push(&out, "\n") }
-      strings.push(&out, dcf.describe(&problems[i]))
+      if i > 0 { strings.push_byte(&eb, '\n') }
+      strings.push(&eb, dcf.describe(&problems[i]))
     }
-    return .{ ok: false, error: strings.text(&out) }
+    return .{ ok: false, error: strings.text(&eb) }
   }
   resolved := dcf.resolve(raw, schema, &problem) catch {
     return .{ ok: false, error: dcf.describe(&problem) }
@@ -286,8 +284,17 @@ pub fn parse_recipe_source(source: str, virtual_path: str) LoadRecipeResult in r
   return decode_recipe(resolved)
 }
 
+fn clone_nonempty(s: str) str in region {
+  if s.len == 0 { return "" }
+  return #clone(s)
+}
+
 fn val_str(v: *const dcf.Value, fallback: str) str {
   return if dcf.kind(v) == .String { v.text } else { fallback }
+}
+
+fn val_str_owned(v: *const dcf.Value, fallback: str) str in region {
+  return if dcf.kind(v) == .String { clone_nonempty(v.text) } else { fallback }
 }
 
 fn val_bool(v: *const dcf.Value, fallback: bool) bool {
@@ -306,7 +313,7 @@ fn val_u64(v: *const dcf.Value, fallback: u64) u64 {
 fn decode_str_list(v: *const dcf.Value) []str in region {
   if dcf.kind(v) == .String {
     out := #alloc([]str, 1)
-    out[0] = v.text
+    out[0] = clone_nonempty(v.text)
     return out
   }
   if dcf.kind(v) != .List { return [] }
@@ -322,7 +329,7 @@ fn decode_str_list(v: *const dcf.Value) []str in region {
   it = v.first
   for it != nil {
     if dcf.kind(it) == .String {
-      out[k] = it.text
+      out[k] = clone_nonempty(it.text)
       k += 1
     }
     it = it.next
@@ -336,16 +343,17 @@ fn split_cmd_string(raw: str) []str in region {
       out := #alloc([]str, 3)
       out[0] = "sh"
       out[1] = "-c"
-      out[2] = raw
+      out[2] = #clone(raw)
       return out
     }
   }
   list: [..]str
+  #reserve(&list, 8)
   i: usize = 0
   for i < raw.len {
     for i < raw.len && (raw[i] == ' ' || raw[i] == '\t') { i += 1 }
     if i >= raw.len { break }
-    b := strings.Builder{}
+    b := strings.make_builder(32)
     for i < raw.len && raw[i] != ' ' && raw[i] != '\t' {
       if raw[i] == '"' || raw[i] == '\'' {
         q := raw[i]
@@ -401,7 +409,7 @@ fn decode_u16_list(v: *const dcf.Value) []u16 in region {
   return out
 }
 
-fn parse_copy_shorthand(raw: str) CopyStepSpec {
+fn parse_copy_shorthand(raw: str) CopyStepSpec in region {
   // Format: "src dst" or "stage:src dst" (falls back to dst = "." if single token).
   a: usize = 0
   for a < raw.len && (raw[a] == ' ' || raw[a] == '\t') { a += 1 }
@@ -424,7 +432,7 @@ fn parse_copy_shorthand(raw: str) CopyStepSpec {
     end_lhs := split
     for end_lhs > 0 && (s[end_lhs - 1] == ' ' || s[end_lhs - 1] == '\t') { end_lhs -= 1 }
     lhs = s[..end_lhs]
-    dst = s[split + 1..]
+    dst = clone_nonempty(s[split + 1..])
   }
   // Check for "stage:src" prefix (no '/' before ':' so paths aren't misread).
   from: str = ""
@@ -432,21 +440,21 @@ fn parse_copy_shorthand(raw: str) CopyStepSpec {
   for j in 0..lhs.len {
     if lhs[j] == '/' { break }
     if lhs[j] == ':' && j > 0 && j + 1 < lhs.len {
-      from = lhs[..j]
+      from = clone_nonempty(lhs[..j])
       src = lhs[j + 1..]
       break
     }
   }
-  return .{ src: src, dst: dst, from: from, chown: "" }
+  return .{ src: clone_nonempty(src), dst: dst, from: from, chown: "" }
 }
 
-fn decode_copy_item(v: *const dcf.Value) CopyStepSpec {
+fn decode_copy_item(v: *const dcf.Value) CopyStepSpec in region {
   if dcf.kind(v) == .String { return parse_copy_shorthand(v.text) }
   return .{
-    src: val_str(dcf.get(v, "src"), ""),
-    dst: val_str(dcf.get(v, "dst"), ""),
-    from: val_str(dcf.get(v, "from"), ""),
-    chown: val_str(dcf.get(v, "chown"), ""),
+    src: val_str_owned(dcf.get(v, "src"), ""),
+    dst: val_str_owned(dcf.get(v, "dst"), ""),
+    from: val_str_owned(dcf.get(v, "from"), ""),
+    chown: val_str_owned(dcf.get(v, "chown"), ""),
   }
 }
 
@@ -454,7 +462,14 @@ fn decode_stage_node(it: *const dcf.Value, default_name: str) StageSpec in regio
   copies: [..]CopyStepSpec
   cnode := dcf.get(it, "copy")
   if dcf.kind(cnode) == .List {
+    cn: usize = 0
     ci := cnode.first
+    for ci != nil {
+      if dcf.kind(ci) == .Table || dcf.kind(ci) == .String { cn += 1 }
+      ci = ci.next
+    }
+    if cn > 0 { #reserve(&copies, cn) }
+    ci = cnode.first
     for ci != nil {
       if dcf.kind(ci) == .Table || dcf.kind(ci) == .String {
         #push(&copies, decode_copy_item(ci))
@@ -466,7 +481,7 @@ fn decode_stage_node(it: *const dcf.Value, default_name: str) StageSpec in regio
   hc: HealthcheckSpec = if dcf.kind(hc_node) == .String && hc_node.text.len > 0 {
     .{
       enabled: true,
-      cmd: hc_node.text,
+      cmd: clone_nonempty(hc_node.text),
       interval_ns: 30000000000,
       timeout_ns: 5000000000,
       retries: 3,
@@ -474,7 +489,7 @@ fn decode_stage_node(it: *const dcf.Value, default_name: str) StageSpec in regio
   } else if dcf.kind(hc_node) == .Table {
     .{
       enabled: true,
-      cmd: val_str(dcf.get(hc_node, "cmd"), ""),
+      cmd: val_str_owned(dcf.get(hc_node, "cmd"), ""),
       interval_ns: val_u64(dcf.get(hc_node, "interval"), 30000000000),
       timeout_ns: val_u64(dcf.get(hc_node, "timeout"), 5000000000),
       retries: val_u32(dcf.get(hc_node, "retries"), 3),
@@ -485,13 +500,20 @@ fn decode_stage_node(it: *const dcf.Value, default_name: str) StageSpec in regio
   steps: [..]StageStepSpec
   snode := dcf.get(it, "steps")
   if dcf.kind(snode) == .List {
+    sn: usize = 0
     si := snode.first
     for si != nil {
+      sn += 1
+      si = si.next
+    }
+    if sn > 0 { #reserve(&steps, sn) }
+    si = snode.first
+    for si != nil {
       if dcf.kind(si) == .String && si.text.len > 0 {
-        #push(&steps, .{ has_copy: false, run: si.text })
+        #push(&steps, .{ has_copy: false, run: clone_nonempty(si.text) })
       } else if dcf.kind(si) == .Table {
         sc := dcf.get(si, "copy")
-        sr := val_str(dcf.get(si, "run"), "")
+        sr := val_str_owned(dcf.get(si, "run"), "")
         if dcf.kind(sc) == .Table || dcf.kind(sc) == .String {
           #push(&steps, .{ has_copy: true, copy: decode_copy_item(sc) })
         } else if sr.len > 0 {
@@ -501,13 +523,13 @@ fn decode_stage_node(it: *const dcf.Value, default_name: str) StageSpec in regio
       si = si.next
     }
   }
-  raw_sname := val_str(dcf.get(it, "name"), "")
+  raw_sname := val_str_owned(dcf.get(it, "name"), "")
   sname := if raw_sname.len > 0 { raw_sname } else { default_name }
   return .{
     name: sname,
-    from: val_str(dcf.get(it, "from"), ""),
-    workdir: val_str(dcf.get(it, "workdir"), ""),
-    user: val_str(dcf.get(it, "user"), ""),
+    from: val_str_owned(dcf.get(it, "from"), ""),
+    workdir: val_str_owned(dcf.get(it, "workdir"), ""),
+    user: val_str_owned(dcf.get(it, "user"), ""),
     args: decode_kv_map(dcf.get(it, "args")),
     env: decode_kv_map(dcf.get(it, "env")),
     labels: decode_kv_map(dcf.get(it, "labels")),
@@ -537,7 +559,7 @@ fn decode_kv_map(v: *const dcf.Value) []KvPair in region {
   it = v.first
   for it != nil {
     if it.key.len > 0 && dcf.kind(it) == .String {
-      out[k] = .{ key: it.key, value: it.text }
+      out[k] = .{ key: #clone(it.key), value: clone_nonempty(it.text) }
       k += 1
     }
     it = it.next
@@ -548,20 +570,20 @@ fn decode_kv_map(v: *const dcf.Value) []KvPair in region {
 fn decode_recipe(root: *const dcf.Value) LoadRecipeResult in region {
   canonical := dcf.format_value(root)
   rec := RecipeSpec{
-    name: val_str(dcf.get(root, "name"), ""),
-    target: val_str(dcf.get(root, "target"), "oci"),
+    name: val_str_owned(dcf.get(root, "name"), ""),
+    target: val_str_owned(dcf.get(root, "target"), "oci"),
     tags: decode_str_list(dcf.get(root, "tags")),
-    context: val_str(dcf.get(root, "context"), "."),
+    context: val_str_owned(dcf.get(root, "context"), "."),
     ignore: decode_str_list(dcf.get(root, "ignore")),
     platforms: decode_str_list(dcf.get(root, "platforms")),
     cache_from: decode_str_list(dcf.get(root, "cache_from")),
     cache_to: decode_str_list(dcf.get(root, "cache_to")),
     sign: val_bool(dcf.get(root, "sign"), false),
-    signing_key: val_str(dcf.get(root, "signing_key"), ""),
+    signing_key: val_str_owned(dcf.get(root, "signing_key"), ""),
     args: decode_kv_map(dcf.get(root, "args")),
     push: val_bool(dcf.get(root, "push"), false),
     tls_verify: val_bool(dcf.get(root, "tls_verify"), true),
-    output_dcf: val_str(dcf.get(root, "output_dcf"), ""),
+    output_dcf: val_str_owned(dcf.get(root, "output_dcf"), ""),
     canonical_dcf: canonical,
     recipe_hash: sha256_short_hex(canonical),
   }
@@ -571,8 +593,15 @@ fn decode_recipe(root: *const dcf.Value) LoadRecipeResult in region {
   st_list: [..]StageSpec
   st_node := dcf.get(root, "stages")
   if dcf.kind(st_node) == .List {
-    idx: usize = 0
+    sn: usize = 0
     it := st_node.first
+    for it != nil {
+      if dcf.kind(it) == .Table { sn += 1 }
+      it = it.next
+    }
+    if sn > 0 { #reserve(&st_list, sn) }
+    idx: usize = 0
+    it = st_node.first
     for it != nil {
       if dcf.kind(it) == .Table {
         fallback := strings.format("stage_{}", idx)
@@ -582,14 +611,22 @@ fn decode_recipe(root: *const dcf.Value) LoadRecipeResult in region {
       it = it.next
     }
   } else if dcf.kind(st_node) == .Table {
+    sn: usize = 0
     it := st_node.first
     for it != nil {
+      if dcf.kind(it) == .Table && it.key.len > 0 { sn += 1 }
+      it = it.next
+    }
+    if sn > 0 { #reserve(&st_list, sn) }
+    it = st_node.first
+    for it != nil {
       if dcf.kind(it) == .Table && it.key.len > 0 {
-        #push(&st_list, decode_stage_node(it, it.key))
+        #push(&st_list, decode_stage_node(it, #clone(it.key)))
       }
       it = it.next
     }
   } else if val_str(dcf.get(root, "from"), "").len > 0 {
+    #reserve(&st_list, 1)
     st := decode_stage_node(root, "main")
     st.name = "main"
     #push(&st_list, st)
@@ -600,14 +637,21 @@ fn decode_recipe(root: *const dcf.Value) LoadRecipeResult in region {
   ver_list: [..]VerifyCheckSpec
   ver_node := dcf.get(root, "verify")
   if dcf.kind(ver_node) == .List {
+    vn: usize = 0
     vit := ver_node.first
     for vit != nil {
+      vn += 1
+      vit = vit.next
+    }
+    if vn > 0 { #reserve(&ver_list, vn) }
+    vit = ver_node.first
+    for vit != nil {
       if dcf.kind(vit) == .String && vit.text.len > 0 {
-        #push(&ver_list, .{ cmd: vit.text, expect: "", expect_exit: 0 })
+        #push(&ver_list, .{ cmd: clone_nonempty(vit.text), expect: "", expect_exit: 0 })
       } else if dcf.kind(vit) == .Table {
-        vcmd := val_str(dcf.get(vit, "cmd"), "")
+        vcmd := val_str_owned(dcf.get(vit, "cmd"), "")
         if vcmd.len > 0 {
-          vexp := val_str(dcf.get(vit, "expect"), "")
+          vexp := val_str_owned(dcf.get(vit, "expect"), "")
           vcode_n := dcf.get(vit, "expect_exit")
           vcode: i32 = if dcf.kind(vcode_n) == .Integer {
             if vcode_n.negative { -(#cast(i32, vcode_n.magnitude)) } else { #cast(i32, vcode_n.magnitude) }
@@ -637,23 +681,23 @@ fn decode_recipe(root: *const dcf.Value) LoadRecipeResult in region {
   if dcf.kind(vm_node) == .Table {
     rec.vm = .{
       enabled: true,
-      base_image: val_str(dcf.get(vm_node, "base_image"), ""),
-      region: val_str(dcf.get(vm_node, "region"), "us-east-1"),
-      zone: val_str(dcf.get(vm_node, "zone"), ""),
-      project: val_str(dcf.get(vm_node, "project"), ""),
-      instance_type: val_str(dcf.get(vm_node, "instance_type"), "t3.small"),
+      base_image: val_str_owned(dcf.get(vm_node, "base_image"), ""),
+      region: val_str_owned(dcf.get(vm_node, "region"), "us-east-1"),
+      zone: val_str_owned(dcf.get(vm_node, "zone"), ""),
+      project: val_str_owned(dcf.get(vm_node, "project"), ""),
+      instance_type: val_str_owned(dcf.get(vm_node, "instance_type"), "t3.small"),
       disk_size_bytes: val_u64(dcf.get(vm_node, "disk_size"), 20000000000),
-      ssh_user: val_str(dcf.get(vm_node, "ssh_user"), "ubuntu"),
-      endpoint: val_str(dcf.get(vm_node, "endpoint"), ""),
-      output_path: val_str(dcf.get(vm_node, "output_path"), ""),
+      ssh_user: val_str_owned(dcf.get(vm_node, "ssh_user"), "ubuntu"),
+      endpoint: val_str_owned(dcf.get(vm_node, "endpoint"), ""),
+      output_path: val_str_owned(dcf.get(vm_node, "output_path"), ""),
       boot: val_bool(dcf.get(vm_node, "boot"), false),
       wait_secs: val_u32(dcf.get(vm_node, "wait_secs"), 0),
-      from_oci: val_str(dcf.get(vm_node, "from_oci"), ""),
-      spaces_bucket: val_str(dcf.get(vm_node, "spaces_bucket"), ""),
-      spaces_region: val_str(dcf.get(vm_node, "spaces_region"), ""),
-      spaces_endpoint: val_str(dcf.get(vm_node, "spaces_endpoint"), ""),
+      from_oci: val_str_owned(dcf.get(vm_node, "from_oci"), ""),
+      spaces_bucket: val_str_owned(dcf.get(vm_node, "spaces_bucket"), ""),
+      spaces_region: val_str_owned(dcf.get(vm_node, "spaces_region"), ""),
+      spaces_endpoint: val_str_owned(dcf.get(vm_node, "spaces_endpoint"), ""),
       keep_upload: val_bool(dcf.get(vm_node, "keep_upload"), false),
-      distribution: val_str(dcf.get(vm_node, "distribution"), ""),
+      distribution: val_str_owned(dcf.get(vm_node, "distribution"), ""),
       generalize: val_bool(dcf.get(vm_node, "generalize"), true),
     }
   }
@@ -662,21 +706,28 @@ fn decode_recipe(root: *const dcf.Value) LoadRecipeResult in region {
   pr_list: [..]ProvisionerSpec
   pr_node := dcf.get(root, "provisioners")
   if dcf.kind(pr_node) == .List {
+    pn: usize = 0
     it := pr_node.first
+    for it != nil {
+      pn += 1
+      it = it.next
+    }
+    if pn > 0 { #reserve(&pr_list, pn) }
+    it = pr_node.first
     for it != nil {
       if dcf.kind(it) == .String && it.text.len > 0 {
         lines := #alloc([]str, 1)
-        lines[0] = it.text
+        lines[0] = clone_nonempty(it.text)
         #push(&pr_list, .{ kind: "shell", inline: lines })
       } else if dcf.kind(it) == .Table {
         #push(&pr_list, .{
-          kind: val_str(dcf.get(it, "kind"), ""),
-          name: val_str(dcf.get(it, "name"), ""),
+          kind: val_str_owned(dcf.get(it, "kind"), ""),
+          name: val_str_owned(dcf.get(it, "name"), ""),
           inline: decode_str_list(dcf.get(it, "inline")),
-          src: val_str(dcf.get(it, "src"), ""),
-          dst: val_str(dcf.get(it, "dst"), ""),
+          src: val_str_owned(dcf.get(it, "src"), ""),
+          dst: val_str_owned(dcf.get(it, "dst"), ""),
           env: decode_kv_map(dcf.get(it, "env")),
-          version: val_str(dcf.get(it, "version"), ""),
+          version: val_str_owned(dcf.get(it, "version"), ""),
         })
       }
       it = it.next

@@ -17,6 +17,7 @@
 // SPACES_SECRET_ACCESS_KEY). They are never passed to a tool, and every error is scrubbed of them
 // and of the presigned URL before it is reported.
 
+use "core/crypto/sha256"
 use json "heap/encoding/json"
 use "heap/strings"
 use "std/fs"
@@ -81,11 +82,18 @@ struct SpacesApi {
 // S3 URI encoding: every byte but the unreserved ones (and `/` when `keep_slash`) as `%XX`.
 fn s3_uri_encode(s: str, keep_slash: bool) str in region {
   if !keep_slash { return url_encode_form(s) }
-  hex_chars := "0123456789ABCDEF"
-  b := strings.Builder{}
+  needs := false
   for ch in s {
-    is_unreserved := (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.' || ch == '~' || ch == '/'
-    if is_unreserved {
+    if !is_url_unreserved(ch) && ch != '/' {
+      needs = true
+      break
+    }
+  }
+  if !needs { return s }
+  hex_chars := "0123456789ABCDEF"
+  b := strings.make_builder(s.len + 16)
+  for ch in s {
+    if is_url_unreserved(ch) || ch == '/' {
       strings.push_byte(&b, ch)
     } else {
       strings.push_bytes(&b, ['%', hex_chars[(ch >> 4) & 0x0f], hex_chars[ch & 0x0f]])
@@ -101,28 +109,47 @@ fn spaces_object_path(api: *const SpacesApi, key: str) str in region {
 // The SigV4 `Authorization` value of a request. `headers` are its canonical headers: lowercase names,
 // sorted by name, `host` included.
 fn sigv4_authorization(t: *const AmzTime, region: str, service: str, access_key: str, secret_key: str, method: str, path: str, canon_query: str, headers: []const KvPair, payload_hash: str) str in region {
-  canon_headers := strings.Builder{}
-  signed_b := strings.Builder{}
+  signed_b := strings.make_builder(64)
+  st := sha256.make()
+  sha256.update(&st, method)
+  sha256.update(&st, "\n")
+  sha256.update(&st, path)
+  sha256.update(&st, "\n")
+  sha256.update(&st, canon_query)
+  sha256.update(&st, "\n")
   for i in 0..headers.len {
     h := &headers[i]
-    strings.push_format(&canon_headers, "{}:{}\n", h.key, strings.trim(h.value))
+    sha256.update(&st, h.key)
+    sha256.update(&st, ":")
+    sha256.update(&st, strings.trim(h.value))
+    sha256.update(&st, "\n")
     if i > 0 { strings.push_byte(&signed_b, ';') }
     strings.push(&signed_b, h.key)
   }
   signed := strings.text(&signed_b)
-  canon_req := strings.format("{}\n{}\n{}\n{}\n{}\n{}", method, path, canon_query, strings.text(&canon_headers), signed, payload_hash)
-  sig := sigv4_signature(t, region, service, secret_key, canon_req)
-  return strings.format("AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}", access_key, sigv4_scope(t, region, service), signed, sig)
+  sha256.update(&st, "\n")
+  sha256.update(&st, signed)
+  sha256.update(&st, "\n")
+  sha256.update(&st, payload_hash)
+  cdig: [32]u8
+  _ = sha256.finish(&st, cdig[..])
+  _ = st
+  chex: [64]u8
+  _ = hex_encode_n(chex[..], cdig[..], 32)
+  scope := sigv4_scope(t, region, service)
+  sig := sigv4_signature_hashed(t, region, service, secret_key, scope, strings.from_bytes(chex[..]))
+  return strings.format("AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}", access_key, scope, signed, sig)
 }
 
 // A presigned GET URL (SigV4 query authentication, `UNSIGNED-PAYLOAD`) for `path` on `endpoint`,
 // valid for `expires_secs` seconds from `t`.
 fn s3_presign_get(endpoint: str, path: str, region: str, access_key: str, secret_key: str, t: *const AmzTime, expires_secs: u32) str in region {
   host := extract_host_from_url(endpoint)
-  cred := url_encode_form(strings.format("{}/{}", access_key, sigv4_scope(t, region, "s3")))
+  scope := sigv4_scope(t, region, "s3")
+  cred := url_encode_form(strings.format("{}/{}", access_key, scope))
   q := strings.format("X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={}&X-Amz-Date={}&X-Amz-Expires={}&X-Amz-SignedHeaders=host", cred, t.amz_date, expires_secs)
   canon_req := strings.format("GET\n{}\n{}\nhost:{}\n\nhost\nUNSIGNED-PAYLOAD", path, q, host)
-  sig := sigv4_signature(t, region, "s3", secret_key, canon_req)
+  sig := sigv4_signature_hashed(t, region, "s3", secret_key, scope, sha256_hex(canon_req))
   return strings.format("{}{}?{}&X-Amz-Signature={}", endpoint, path, q, sig)
 }
 
@@ -133,17 +160,8 @@ struct SpacesResp {
   ok: bool,
 }
 
-// One signed request on object `key`. `query` is already encoded and sorted (`uploads`,
-// `partNumber=1&uploadId=...`).
-fn spaces_request(api: *const SpacesApi, method: str, key: str, query: str, body: []const u8) SpacesResp in region {
+fn spaces_request_prepared(api: *const SpacesApi, method: str, path: str, host: str, canon_query: str, url: str, payload_hash: str, body: []const u8) SpacesResp in region {
   t := amz_time_now()
-  path := spaces_object_path(api, key)
-  canon_query := if query.len > 0 && !strings.contains(query, "=") {
-    strings.format("{}=", query)
-  } else {
-    query
-  }
-  payload_hash := sha256_hex(body)
   auth := sigv4_authorization(
     &t,
     api.region,
@@ -154,17 +172,12 @@ fn spaces_request(api: *const SpacesApi, method: str, key: str, query: str, body
     path,
     canon_query,
     [
-      .{ key: "host", value: extract_host_from_url(api.endpoint) },
+      .{ key: "host", value: host },
       .{ key: "x-amz-content-sha256", value: payload_hash },
       .{ key: "x-amz-date", value: t.amz_date },
     ],
     payload_hash,
   )
-  url := if query.len > 0 {
-    strings.format("{}{}?{}", api.endpoint, path, query)
-  } else {
-    strings.format("{}{}", api.endpoint, path)
-  }
   resp := native_http_do_pooled(
     api.pool,
     method,
@@ -181,6 +194,25 @@ fn spaces_request(api: *const SpacesApi, method: str, key: str, query: str, body
     return .{ status: 0, body: "native HTTP request failed", ok: false }
   }
   return .{ status: resp.status, body: strings.from_bytes(resp.body), etag: native_header(&resp, "ETag"), ok: resp.ok }
+}
+
+// One signed request on object `key`. `query` is already encoded and sorted (`uploads`,
+// `partNumber=1&uploadId=...`).
+fn spaces_request(api: *const SpacesApi, method: str, key: str, query: str, body: []const u8) SpacesResp in region {
+  path := spaces_object_path(api, key)
+  host := extract_host_from_url(api.endpoint)
+  canon_query := if query.len > 0 && !strings.contains(query, "=") {
+    strings.format("{}=", query)
+  } else {
+    query
+  }
+  url := if query.len > 0 {
+    strings.format("{}{}?{}", api.endpoint, path, query)
+  } else {
+    strings.format("{}{}", api.endpoint, path)
+  }
+  payload_hash := sha256_hex(body)
+  return spaces_request_prepared(api, method, path, host, canon_query, url, payload_hash, body)
 }
 
 // Whether a failed request is worth retrying: no answer, a timeout, throttling or a server error.
@@ -202,8 +234,20 @@ struct SpacesCall {
   answer: str,
 }
 
-fn spaces_call_step(c: *SpacesCall) PollStep in region {
-  r := spaces_request(c.api, c.method, c.key, c.query, c.body)
+// Per-call precomputed state (lives inside `spaces_call`'s `prep` region so large upload parts
+// are hashed once instead of once per transient retry).
+struct SpacesPreparedCall {
+  call: *SpacesCall,
+  path: str,
+  host: str,
+  canon_query: str,
+  url: str,
+  payload_hash: str,
+}
+
+fn spaces_call_step(p: *SpacesPreparedCall) PollStep in region {
+  c := p.call
+  r := spaces_request_prepared(c.api, c.method, p.path, p.host, p.canon_query, p.url, p.payload_hash, c.body)
   // CompleteMultipartUpload can answer 200 with an error document: that is a failure to retry.
   if r.ok && !strings.contains(r.body, "<Error>") {
     in c.keep {
@@ -225,14 +269,38 @@ struct SpacesCallOutcome {
 
 // Runs `c` until it succeeds, fails for good, or `deadline` passes (then the error says it
 // timed out, with the last failure).
-fn spaces_call(c: *SpacesCall, deadline: *const time.Deadline, wait: i64, interval: i64) SpacesCallOutcome in region {
-  left := time.deadline_remaining(deadline)
-  r := poll_until<SpacesCall>(left, interval, spaces_call_step, c)
-  if r.state == PollDone { return .{ ok: true } }
-  if r.state == PollTimedOut {
-    return .{ ok: false, error: strings.format("the upload to Spaces did not finish within {} (last: {})", describe_wait(wait), r.detail) }
+fn spaces_call(c: *SpacesCall, deadline: *const time.Deadline, wait: i64, interval: i64) SpacesCallOutcome in region out {
+  region prep(block: 64 * 1024) {
+    path := spaces_object_path(c.api, c.key)
+    host := extract_host_from_url(c.api.endpoint)
+    canon_query := if c.query.len > 0 && !strings.contains(c.query, "=") {
+      strings.format("{}=", c.query)
+    } else {
+      c.query
+    }
+    url := if c.query.len > 0 {
+      strings.format("{}{}?{}", c.api.endpoint, path, c.query)
+    } else {
+      strings.format("{}{}", c.api.endpoint, path)
+    }
+    p := SpacesPreparedCall{
+      call: c,
+      path: path,
+      host: host,
+      canon_query: canon_query,
+      url: url,
+      payload_hash: sha256_hex(c.body),
+    }
+    left := time.deadline_remaining(deadline)
+    in out {
+      r := poll_until<SpacesPreparedCall>(left, interval, spaces_call_step, &p)
+      if r.state == PollDone { return .{ ok: true } }
+      if r.state == PollTimedOut {
+        return .{ ok: false, error: strings.format("the upload to Spaces did not finish within {} (last: {})", describe_wait(wait), r.detail) }
+      }
+      return .{ ok: false, error: r.detail }
+    }
   }
-  return .{ ok: false, error: r.detail }
 }
 
 // A cleanup request (DELETE): tried up to three times; a 2xx or a 404 (already gone) is done.
@@ -243,7 +311,7 @@ fn spaces_cleanup(api: *const SpacesApi, key: str, query: str, what: str, interv
     if attempt > 0 { time.sleep(interval) }
     done := false
     stop := false
-    region scratch {
+    region scratch(block: 64 * 1024) {
       r := spaces_request(api, "DELETE", key, query, [])
       if r.ok || r.status == 404 {
         done = true
@@ -303,7 +371,7 @@ fn spaces_upload(api: *const SpacesApi, key: str, path: str, part_size: u64, wai
   deadline := time.deadline_after(wait)
 
   if size <= part_size {
-    region scratch {
+    region scratch(block: 64 * 1024) {
       data := read_up_to(&f, size)
       if data.len != size {
         in out { return .{ error: strings.format("cannot read the flattened disk '{}'", path) } }
@@ -336,14 +404,14 @@ fn spaces_upload(api: *const SpacesApi, key: str, path: str, part_size: u64, wai
   id_q := url_encode_form(upload_id)
   abort_q := strings.format("uploadId={}", id_q)
 
-  done := strings.Builder{}
+  done := strings.make_builder(256)
   strings.push(&done, "<CompleteMultipartUpload>")
   region buf_mem {
     part_buf := #alloc([]u8, #cast(usize, part_size))
     part: u32 = 1
     off: u64 = 0
     for off < size {
-      region part_mem {
+      region part_mem(block: 64 * 1024) {
         n := size - off
         if n > part_size { n = part_size }
         data := read_into(&f, part_buf[..#cast(usize, n)])
@@ -441,15 +509,25 @@ fn do_image_step(w: *DoImageWait) PollStep in region {
 }
 
 // Deletes the image (tried up to three times; a 404 means it is already gone). "" when done.
-fn do_delete_image(api: *const DoApi, image_id: str, interval: i64) str in region {
+fn do_delete_image(api: *const DoApi, image_id: str, interval: i64) str in region out {
   url := strings.format("{}/v2/images/{}", api.endpoint, image_id)
   last: str = ""
   for attempt in 0..3 {
     if attempt > 0 { time.sleep(interval) }
-    r := curl_request_pooled(api.pool, "DELETE", url, api.headers, "")
-    if r.ok || r.status == 404 { return "" }
-    last = http_failure_detail(strings.format("DigitalOcean DELETE image {}", image_id), &r)
-    if !transient_status(r.status) { break }
+    done := false
+    stop := false
+    region scratch(block: 64 * 1024) {
+      r := curl_request_pooled(api.pool, "DELETE", url, api.headers, "")
+      if r.ok || r.status == 404 {
+        done = true
+      } else {
+        detail := http_failure_detail(strings.format("DigitalOcean DELETE image {}", image_id), &r)
+        in out { last = #clone(detail) }
+        if !transient_status(r.status) { stop = true }
+      }
+    }
+    if done { return "" }
+    if stop { break }
   }
   return last
 }
@@ -541,16 +619,25 @@ fn presign_expiry_secs(img_wait: i64) u32 {
 
 // The `POST /v2/images` body.
 fn do_import_body(recipe: *const RecipeSpec, img_name: str, url: str) str in region {
-  b := strings.Builder{}
-  strings.push_format(&b, "{{\"name\":{},\"url\":{},\"region\":{}", json.write_string(img_name), json.write_string(url), json.write_string(recipe.vm.region))
+  b := strings.make_builder(512)
+  strings.push(&b, "{\"name\":")
+  push_json_str(&b, img_name)
+  strings.push(&b, ",\"url\":")
+  push_json_str(&b, url)
+  strings.push(&b, ",\"region\":")
+  push_json_str(&b, recipe.vm.region)
   if recipe.vm.distribution.len > 0 {
-    strings.push_format(&b, ",\"distribution\":{}", json.write_string(recipe.vm.distribution))
+    strings.push(&b, ",\"distribution\":")
+    push_json_str(&b, recipe.vm.distribution)
   }
-  strings.push_format(&b, ",\"description\":{}", json.write_string(strings.format("Baked by draw (recipe {}, hash {})", recipe.name, recipe.recipe_hash)))
-  strings.push(&b, ",\"tags\":[")
+  strings.push(&b, ",\"description\":\"Baked by draw (recipe ")
+  push_json_escaped(&b, recipe.name)
+  strings.push(&b, ", hash ")
+  push_json_escaped(&b, recipe.recipe_hash)
+  strings.push(&b, ")\",\"tags\":[")
   for i in 0..recipe.tags.len {
-    if i > 0 { strings.push(&b, ",") }
-    strings.push(&b, json.write_string(recipe.tags[i]))
+    if i > 0 { strings.push_byte(&b, ',') }
+    push_json_str(&b, recipe.tags[i])
   }
   strings.push(&b, "]}")
   return strings.text(&b)

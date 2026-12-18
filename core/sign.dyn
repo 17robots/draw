@@ -3,6 +3,7 @@
 
 use "core/crypto/ed25519"
 use "core/io"
+use "core/slice"
 use "heap/encoding/base64"
 use json "heap/encoding/json"
 use "heap/strings"
@@ -41,7 +42,7 @@ pub const DsseInTotoType: str = "application/vnd.in-toto+json"
 // Standard DSSE Pre-Authentication Encoding (PAE):
 // PAE(type, body) = "DSSEv1 " + len(type) + " " + type + " " + len(body) + " " + body
 pub fn dsse_pae(payload_type: str, payload: []const u8) []const u8 in region {
-  b := strings.Builder{}
+  b := strings.make_builder(32 + payload_type.len + payload.len)
   strings.push_format(&b, "DSSEv1 {} {} {} ", payload_type.len, payload_type, payload.len)
   strings.push_bytes(&b, payload)
   return strings.bytes(&b)
@@ -64,7 +65,13 @@ pub fn normalize_image_digest(raw: str) str in region {
   if at < s.len { s = s[at + 1..] }
   s = strings.strip_prefix(s, "sha256:")
   if !is_hex64(s) { return "" }
-  return strings.format("sha256:{}", strings.ascii_lower(s))
+  out := #alloc([]u8, 71)
+  _ = slice.copy(out[0..7], "sha256:")
+  for i in 0..64 {
+    c := s[i]
+    out[7 + i] = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+  }
+  return strings.from_bytes(out)
 }
 
 // The hex part of `digest` for an in-toto subject, or "" when it is not a sha256 image digest.
@@ -133,9 +140,8 @@ pub fn ensure_signing_key(key_path: str) SigningKeypair!io.IoErr in region {
 }
 
 fn sha256_file_hex(path: str) str in region {
-  if path.len == 0 || !fs.exists(path) { return "" }
-  data := fs.read_all(path, 16 * MiB) catch { return "" }
-  return sha256_hex(data)
+  if path.len == 0 { return "" }
+  return sha256_file_stream_hex(path)
 }
 
 /// What a signature attests to for `res`. An OCI image is identified by its content digest only
@@ -172,52 +178,68 @@ fn sign_build_result_with_digest(
   key_path: str,
   pre_digest: str,
   pre_sbom_sha: str,
-) str!io.IoErr in region {
-  kp := try ensure_signing_key(key_path)
-  seed := base64.decode_str(kp.private_b64) catch { fail .InvalidInput }
-  if seed.len != 32 { fail .InvalidInput }
-
-  sbom_sha := if pre_sbom_sha.len > 0 { pre_sbom_sha } else { sha256_file_hex(res.sbom_path) }
-  // Sign the image's content digest only; without one there is nothing to attest to.
-  digest := if pre_digest.len > 0 { pre_digest } else { signed_subject_digest(res) }
-  if digest.len == 0 { fail .InvalidInput }
-
-  ts := now_unix_secs()
-  payload := strings.format(
-    "{{\"_type\":\"https://in-toto.io/Statement/v1\",\"predicateType\":\"https://slsa.dev/provenance/v1\",\"type\":\"https://draw.17robots.com/attestation/v1\",\"name\":{},\"target\":{},\"primary_tag\":{},\"digest\":{},\"artifact_id\":{},\"recipe_hash\":{},\"context_hash\":{},\"sbom_path\":{},\"sbom_sha256\":{},\"signed_at\":{},\"predicate\":{{\"buildDefinition\":{{\"buildType\":\"https://draw.17robots.com/recipe/v1\",\"externalParameters\":{{\"recipe\":{},\"target\":{},\"recipe_hash\":{},\"context_hash\":{}}}}},\"runDetails\":{{\"builder\":{{\"id\":\"https://17robots.com/draw\"}},\"metadata\":{{\"finishedOn\":{}}}}}}}}}",
-    json.write_string(recipe_name),
-    json.write_string(res.target),
-    json.write_string(res.primary_tag),
-    json.write_string(digest),
-    json.write_string(res.artifact_id),
-    json.write_string(res.recipe_hash),
-    json.write_string(res.context_hash),
-    json.write_string(res.sbom_path),
-    json.write_string(sbom_sha),
-    ts,
-    json.write_string(recipe_name),
-    json.write_string(res.target),
-    json.write_string(res.recipe_hash),
-    json.write_string(res.context_hash),
-    ts,
-  )
-
-  sig_raw: [64]u8
-  ed25519.sign(sig_raw[..], payload, seed) catch { fail .InvalidInput }
-  sig_b64 := base64.encode_str(sig_raw[..])
-  payload_b64 := base64.encode_str(payload)
-
+) str!io.IoErr in region out {
   _ = fs.make_directory_all(".draw") catch {}
   out_path := strings.format(".draw/{}.sig.json", stem)
-  envelope := strings.format(
-    "{{\"algorithm\":\"ed25519\",\"payload_type\":\"application/vnd.draw.attestation+json\",\"public_key\":{},\"signature\":{},\"payload_b64\":{},\"payload\":{}}}\n",
-    json.write_string(kp.public_b64),
-    json.write_string(sig_b64),
-    json.write_string(payload_b64),
-    payload,
-  )
-  try fs.write_text(out_path, envelope)
-  _ = try write_slsa_provenance_with(recipe_name, stem, res, &kp, digest, sbom_sha)
+  region scratch(block: 64 * 1024) {
+    kp := try ensure_signing_key(key_path)
+    seed := base64.decode_str(kp.private_b64) catch { fail .InvalidInput }
+    if seed.len != 32 { fail .InvalidInput }
+
+    sbom_sha := if pre_sbom_sha.len > 0 { pre_sbom_sha } else { sha256_file_hex(res.sbom_path) }
+    // Sign the image's content digest only; without one there is nothing to attest to.
+    digest := if pre_digest.len > 0 { pre_digest } else { signed_subject_digest(res) }
+    if digest.len == 0 { fail .InvalidInput }
+
+    ts := now_unix_secs()
+    pb := strings.make_builder(640)
+    strings.push(&pb, "{\"_type\":\"https://in-toto.io/Statement/v1\",\"predicateType\":\"https://slsa.dev/provenance/v1\",\"type\":\"https://draw.17robots.com/attestation/v1\",\"name\":")
+    push_json_str(&pb, recipe_name)
+    strings.push(&pb, ",\"target\":")
+    push_json_str(&pb, res.target)
+    strings.push(&pb, ",\"primary_tag\":")
+    push_json_str(&pb, res.primary_tag)
+    strings.push(&pb, ",\"digest\":")
+    push_json_str(&pb, digest)
+    strings.push(&pb, ",\"artifact_id\":")
+    push_json_str(&pb, res.artifact_id)
+    strings.push(&pb, ",\"recipe_hash\":")
+    push_json_str(&pb, res.recipe_hash)
+    strings.push(&pb, ",\"context_hash\":")
+    push_json_str(&pb, res.context_hash)
+    strings.push(&pb, ",\"sbom_path\":")
+    push_json_str(&pb, res.sbom_path)
+    strings.push(&pb, ",\"sbom_sha256\":")
+    push_json_str(&pb, sbom_sha)
+    strings.push_format(&pb, ",\"signed_at\":{},\"predicate\":{{\"buildDefinition\":{{\"buildType\":\"https://draw.17robots.com/recipe/v1\",\"externalParameters\":{{\"recipe\":", ts)
+    push_json_str(&pb, recipe_name)
+    strings.push(&pb, ",\"target\":")
+    push_json_str(&pb, res.target)
+    strings.push(&pb, ",\"recipe_hash\":")
+    push_json_str(&pb, res.recipe_hash)
+    strings.push(&pb, ",\"context_hash\":")
+    push_json_str(&pb, res.context_hash)
+    strings.push_format(&pb, "}}}},\"runDetails\":{{\"builder\":{{\"id\":\"https://17robots.com/draw\"}},\"metadata\":{{\"finishedOn\":{}}}}}}}}}", ts)
+    payload := strings.text(&pb)
+
+    sig_raw: [64]u8
+    ed25519.sign(sig_raw[..], payload, seed) catch { fail .InvalidInput }
+    sig_b64 := base64.encode_str(sig_raw[..])
+    payload_b64 := base64.encode_str(payload)
+
+    eb := strings.make_builder(payload.len + payload_b64.len + 256)
+    strings.push(&eb, "{\"algorithm\":\"ed25519\",\"payload_type\":\"application/vnd.draw.attestation+json\",\"public_key\":")
+    push_json_str(&eb, kp.public_b64)
+    strings.push(&eb, ",\"signature\":")
+    push_json_str(&eb, sig_b64)
+    strings.push(&eb, ",\"payload_b64\":")
+    push_json_str(&eb, payload_b64)
+    strings.push(&eb, ",\"payload\":")
+    strings.push(&eb, payload)
+    strings.push(&eb, "}\n")
+    try fs.write_text(out_path, strings.text(&eb))
+    _ = try write_slsa_provenance_with(recipe_name, stem, res, &kp, digest, sbom_sha)
+  }
   return out_path
 }
 
@@ -234,105 +256,105 @@ fn write_slsa_provenance_with(
   kp: *const SigningKeypair,
   pre_subject: str,
   pre_sbom_sha: str,
-) str!io.IoErr in region {
-  seed := base64.decode_str(kp.private_b64) catch { fail .InvalidInput }
-  if seed.len != 32 { fail .InvalidInput }
-  pub_raw := base64.decode_str(kp.public_b64) catch { fail .InvalidInput }
-  key_id := strings.format("sha256:{}", sha256_hex(pub_raw))
-
-  // An in-toto subject needs a sha256: a VM image identified by its id gets the SHA-256 of that id.
-  subject := if pre_subject.len > 0 { pre_subject } else { signed_subject_digest(res) }
-  subj_sha := normalize_subject_sha256(subject)
-  if subj_sha.len == 0 && res.target != "oci" && subject.len > 0 { subj_sha = sha256_hex(subject) }
-  if subj_sha.len == 0 { fail .InvalidInput }
-  subj_name := if res.primary_tag.len > 0 { res.primary_tag } else { recipe_name }
-
-  sbom_sha := if pre_sbom_sha.len > 0 { pre_sbom_sha } else { sha256_file_hex(res.sbom_path) }
-  dt := time.date_time(time.realtime_now(), 0)
-  ts_iso := strings.format("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
-  inv_id := strings.format("draw-{}-{}", recipe_name, now_unix_secs())
-
-  deps_json := if res.sbom_path.len > 0 && sbom_sha.len > 0 {
-    strings.format(
-      "[{{\"uri\":{},\"digest\":{{\"sha256\":{}}}}}]",
-      json.write_string(res.sbom_path),
-      json.write_string(sbom_sha),
-    )
-  } else {
-    "[]"
-  }
-
-  stmt := strings.format(
-    "{{\"_type\":\"https://in-toto.io/Statement/v1\",\"subject\":[{{\"name\":{},\"digest\":{{\"sha256\":{}}}}}],\"predicateType\":\"https://slsa.dev/provenance/v1\",\"predicate\":{{\"buildDefinition\":{{\"buildType\":\"https://draw.17robots.com/recipe/v1\",\"externalParameters\":{{\"recipe\":{},\"target\":{},\"recipe_hash\":{},\"context_hash\":{}}},\"resolvedDependencies\":{}}},\"runDetails\":{{\"builder\":{{\"id\":{}}},\"metadata\":{{\"invocationId\":{},\"finishedOn\":{}}}}}}}}}",
-    json.write_string(subj_name),
-    json.write_string(subj_sha),
-    json.write_string(recipe_name),
-    json.write_string(res.target),
-    json.write_string(res.recipe_hash),
-    json.write_string(res.context_hash),
-    deps_json,
-    json.write_string(strings.format("https://17robots.com/draw/v{}", draw_version())),
-    json.write_string(inv_id),
-    json.write_string(ts_iso),
-  )
-
-  pae := dsse_pae(DsseInTotoType, stmt)
-  sig_raw: [64]u8
-  ed25519.sign(sig_raw[..], pae, seed) catch { fail .InvalidInput }
-  sig_b64 := base64.encode_str(sig_raw[..])
-  payload_b64 := base64.encode_str(stmt)
-
+) str!io.IoErr in region out {
   _ = fs.make_directory_all(".draw") catch {}
   out_path := strings.format(".draw/{}.slsa.intoto.json", stem)
-  dsse := strings.format(
-    "{{\"payloadType\":{},\"payload\":{},\"signatures\":[{{\"keyid\":{},\"sig\":{},\"public_key\":{}}}]}}\n",
-    json.write_string(DsseInTotoType),
-    json.write_string(payload_b64),
-    json.write_string(key_id),
-    json.write_string(sig_b64),
-    json.write_string(kp.public_b64),
-  )
-  try fs.write_text(out_path, dsse)
-  return out_path
-}
+  region scratch(block: 64 * 1024) {
+    seed := base64.decode_str(kp.private_b64) catch { fail .InvalidInput }
+    if seed.len != 32 { fail .InvalidInput }
+    pub_raw := base64.decode_str(kp.public_b64) catch { fail .InvalidInput }
+    key_id := strings.format("sha256:{}", sha256_hex(pub_raw))
 
-// Resolves the trusted Ed25519 public key (a key file path or raw base64) into `out_b64`.
-// Returns "" on success, otherwise why it failed. The key embedded in a signature envelope is never
-// used: anyone can produce a self-consistent envelope, so trust has to come from the caller.
-fn resolve_trusted_pub_key(pub_key_arg: str, out_b64: *str) str in region {
-  arg := strings.trim(pub_key_arg)
-  if arg.len == 0 {
-    return strings.format("no trusted public key given: pass --pub <key.pub|base64> (or set {}); draw never trusts the key embedded in a signature", TrustedKeyEnv)
-  }
-  // A path that exists is a key file; otherwise the argument must itself be a base64 Ed25519 key
-  // (standard base64 uses `/`, so the presence of `/` says nothing about which one it is).
-  if fs.exists(arg) {
-    pk_raw := fs.read_text(arg) catch {
-      return strings.format("cannot read public key '{}'", arg)
+    // An in-toto subject needs a sha256: a VM image identified by its id gets the SHA-256 of that id.
+    subject := if pre_subject.len > 0 { pre_subject } else { signed_subject_digest(res) }
+    subj_sha := normalize_subject_sha256(subject)
+    if subj_sha.len == 0 && res.target != "oci" && subject.len > 0 { subj_sha = sha256_hex(subject) }
+    if subj_sha.len == 0 { fail .InvalidInput }
+    subj_name := if res.primary_tag.len > 0 { res.primary_tag } else { recipe_name }
+
+    sbom_sha := if pre_sbom_sha.len > 0 { pre_sbom_sha } else { sha256_file_hex(res.sbom_path) }
+    dt := time.date_time(time.realtime_now(), 0)
+
+    sb := strings.make_builder(640)
+    strings.push(&sb, "{\"_type\":\"https://in-toto.io/Statement/v1\",\"subject\":[{\"name\":")
+    push_json_str(&sb, subj_name)
+    strings.push(&sb, ",\"digest\":{\"sha256\":")
+    push_json_str(&sb, subj_sha)
+    strings.push(&sb, "}}],\"predicateType\":\"https://slsa.dev/provenance/v1\",\"predicate\":{\"buildDefinition\":{\"buildType\":\"https://draw.17robots.com/recipe/v1\",\"externalParameters\":{\"recipe\":")
+    push_json_str(&sb, recipe_name)
+    strings.push(&sb, ",\"target\":")
+    push_json_str(&sb, res.target)
+    strings.push(&sb, ",\"recipe_hash\":")
+    push_json_str(&sb, res.recipe_hash)
+    strings.push(&sb, ",\"context_hash\":")
+    push_json_str(&sb, res.context_hash)
+    strings.push(&sb, "},\"resolvedDependencies\":")
+    if res.sbom_path.len > 0 && sbom_sha.len > 0 {
+      strings.push(&sb, "[{\"uri\":")
+      push_json_str(&sb, res.sbom_path)
+      strings.push(&sb, ",\"digest\":{\"sha256\":")
+      push_json_str(&sb, sbom_sha)
+      strings.push(&sb, "}}]")
+    } else {
+      strings.push(&sb, "[]")
     }
-    out_b64.* = strings.trim(pk_raw)
-    return ""
+    strings.push(&sb, "},\"runDetails\":{\"builder\":{\"id\":\"https://17robots.com/draw/v")
+    push_json_escaped(&sb, draw_version())
+    strings.push(&sb, "\"},\"metadata\":{\"invocationId\":\"draw-")
+    push_json_escaped(&sb, recipe_name)
+    strings.push_format(&sb, "-{}\",\"finishedOn\":\"{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z\"}}}}}}}}", now_unix_secs(), dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
+    stmt := strings.text(&sb)
+
+    pae := dsse_pae(DsseInTotoType, stmt)
+    sig_raw: [64]u8
+    ed25519.sign(sig_raw[..], pae, seed) catch { fail .InvalidInput }
+    sig_b64 := base64.encode_str(sig_raw[..])
+    payload_b64 := base64.encode_str(stmt)
+
+    db := strings.make_builder(payload_b64.len + 320)
+    strings.push(&db, "{\"payloadType\":")
+    push_json_str(&db, DsseInTotoType)
+    strings.push(&db, ",\"payload\":")
+    push_json_str(&db, payload_b64)
+    strings.push(&db, ",\"signatures\":[{\"keyid\":")
+    push_json_str(&db, key_id)
+    strings.push(&db, ",\"sig\":")
+    push_json_str(&db, sig_b64)
+    strings.push(&db, ",\"public_key\":")
+    push_json_str(&db, kp.public_b64)
+    strings.push(&db, "}]}\n")
+    try fs.write_text(out_path, strings.text(&db))
   }
-  empty: []u8
-  raw := base64.decode_str(arg) catch empty
-  if raw.len == 32 {
-    out_b64.* = arg
-    return ""
-  }
-  return strings.format("public key '{}': file not found, and not a valid base64 Ed25519 public key", arg)
+  return out_path
 }
 
 fn decode_trusted_pub_key(pub_key_arg: str, b64_out: *str, err_out: *str) []u8 in region {
   empty: []u8
-  use_b64: str = ""
-  kerr := resolve_trusted_pub_key(pub_key_arg, &use_b64)
-  if kerr.len > 0 {
-    err_out.* = kerr
+  arg := strings.trim(pub_key_arg)
+  if arg.len == 0 {
+    err_out.* = strings.format("no trusted public key given: pass --pub <key.pub|base64> (or set {}); draw never trusts the key embedded in a signature", TrustedKeyEnv)
     return empty
   }
-  pub_bytes := base64.decode_str(use_b64) catch {
-    err_out.* = "invalid base64 Ed25519 public key"
-    return empty
+  use_b64: str = ""
+  pub_bytes: []u8
+  if fs.exists(arg) {
+    pk_raw := fs.read_text(arg) catch {
+      err_out.* = strings.format("cannot read public key '{}'", arg)
+      return empty
+    }
+    use_b64 = strings.trim(pk_raw)
+    pub_bytes = base64.decode_str(use_b64) catch {
+      err_out.* = "invalid base64 Ed25519 public key"
+      return empty
+    }
+  } else {
+    raw := base64.decode_str(arg) catch empty
+    if raw.len != 32 {
+      err_out.* = strings.format("public key '{}': file not found, and not a valid base64 Ed25519 public key", arg)
+      return empty
+    }
+    use_b64 = arg
+    pub_bytes = raw
   }
   if pub_bytes.len != 32 || !ed25519.valid_public_key(pub_bytes) {
     err_out.* = "malformed Ed25519 public key"
@@ -616,21 +638,18 @@ pub fn parse_oci_ref(raw: str, tls_verify: bool) OciRefParts in region {
   }
   if repo.len == 0 { return .{ ok: false } }
   // Cosign / OCI-compatible attestation tag (`<tag>.sig`, replacing `:` with `-` for digest refs)
-  sig_tag_b := strings.Builder{}
-  for c in tag {
-    if c == ':' {
-      strings.push(&sig_tag_b, "-")
-    } else {
-      strings.push_byte(&sig_tag_b, c)
-    }
+  sig_buf := #alloc([]u8, tag.len + 4)
+  for i in 0..tag.len {
+    c := tag[i]
+    sig_buf[i] = if c == ':' { '-' } else { c }
   }
-  strings.push(&sig_tag_b, ".sig")
+  _ = slice.copy(sig_buf[tag.len..], ".sig")
   return .{
     scheme: scheme,
     registry: registry,
     repo: repo,
     tag: tag,
-    sig_tag: strings.text(&sig_tag_b),
+    sig_tag: strings.from_bytes(sig_buf),
     ok: true,
   }
 }
@@ -650,39 +669,46 @@ fn extract_auth_param(hdr: str, key: str) str {
   return ""
 }
 
-fn load_docker_basic_auth(registry: str) str in region {
-  // 1. Explicit env vars: REGISTRY_USER + REGISTRY_PASSWORD
-  u := kit.env_or("REGISTRY_USER", "")
-  p := kit.env_or("REGISTRY_PASSWORD", "")
-  if u.len > 0 && p.len > 0 { return base64.encode_str(strings.format("{}:{}", u, p)) }
-  // 2. Standard Podman/Docker auth files
-  paths: [3]str
-  n_paths: usize = 0
-  xdg_rt := kit.env_or("XDG_RUNTIME_DIR", "")
-  if xdg_rt.len > 0 {
-    paths[n_paths] = strings.format("{}/containers/auth.json", xdg_rt)
-    n_paths += 1
-  }
-  home := kit.env_or("HOME", "")
-  if home.len > 0 {
-    paths[n_paths] = strings.format("{}/.docker/config.json", home)
-    n_paths += 1
-    paths[n_paths] = strings.format("{}/.config/containers/auth.json", home)
-    n_paths += 1
-  }
-  for fp in paths[..n_paths] {
-    if !fs.exists(fp) { continue }
-    raw := fs.read_text(fp) catch { continue }
-    parsed := json.parse_borrowed(raw) catch { continue }
-    auths := json.object_get(parsed, "auths")
-    if !json.is_object(auths) { continue }
-    entry := json.object_get(auths, registry)
-    if !json.is_object(entry) {
-      entry = json.object_get(auths, strings.format("https://{}", registry))
+fn load_docker_basic_auth(registry: str) str in region out {
+  region scratch(block: 64 * 1024) {
+    // 1. Explicit env vars: REGISTRY_USER + REGISTRY_PASSWORD
+    u := kit.env_or("REGISTRY_USER", "")
+    p := kit.env_or("REGISTRY_PASSWORD", "")
+    if u.len > 0 && p.len > 0 {
+      cred := strings.format("{}:{}", u, p)
+      in out { return base64.encode_str(cred) }
     }
-    if json.is_object(entry) {
-      b64 := json.get<str>(entry, "auth") catch ""
-      if b64.len > 0 { return b64 }
+    // 2. Standard Podman/Docker auth files
+    paths: [3]str
+    n_paths: usize = 0
+    xdg_rt := kit.env_or("XDG_RUNTIME_DIR", "")
+    if xdg_rt.len > 0 {
+      paths[n_paths] = strings.format("{}/containers/auth.json", xdg_rt)
+      n_paths += 1
+    }
+    home := kit.env_or("HOME", "")
+    if home.len > 0 {
+      paths[n_paths] = strings.format("{}/.docker/config.json", home)
+      n_paths += 1
+      paths[n_paths] = strings.format("{}/.config/containers/auth.json", home)
+      n_paths += 1
+    }
+    for fp in paths[..n_paths] {
+      if !fs.exists(fp) { continue }
+      raw := fs.read_text(fp) catch { continue }
+      parsed := json.parse_borrowed(raw) catch { continue }
+      auths := json.object_get(parsed, "auths")
+      if !json.is_object(auths) { continue }
+      entry := json.object_get(auths, registry)
+      if !json.is_object(entry) {
+        entry = json.object_get(auths, strings.format("https://{}", registry))
+      }
+      if json.is_object(entry) {
+        b64 := json.get<str>(entry, "auth") catch ""
+        if b64.len > 0 {
+          in out { return #clone(b64) }
+        }
+      }
     }
   }
   return ""
@@ -934,38 +960,45 @@ const EmptyConfigSha256: str = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e83
 
 // Pushes `data_path` as a single-layer OCI 1.1 artifact manifest using `sess` (reusing its auth
 // token, HTTP connection pool, and skipping re-uploading `{}` empty config when already pushed).
-fn push_oci_artifact_session(sess: *OciRegistrySession, image_ref: str, image_digest: str, data_path: str, max_size: usize, suffix: str, artifact_type: str, layer_type: str) str in region {
+fn push_oci_artifact_session(sess: *OciRegistrySession, image_ref: str, image_digest: str, data_path: str, max_size: usize, suffix: str, artifact_type: str, layer_type: str) str in region out {
   if !sess.parts.ok { return strings.format("invalid OCI image reference '{}'", image_ref) }
-  data := fs.read_all(data_path, max_size) catch {
-    return strings.format("cannot read '{}'", data_path)
-  }
-  if data.len == 0 { return strings.format("'{}' is empty", data_path) }
-
-  if !sess.empty_cfg_pushed {
-    cerr := oci_upload_blob_pooled(&sess.pool, &sess.parts, EmptyConfigJson, EmptyConfigSha256, sess.auth_hdr, sess.tls_verify)
-    if cerr.len > 0 { return strings.format("push {} attachment for '{}': {}", suffix, image_ref, cerr) }
-    sess.empty_cfg_pushed = true
-  }
-  data_hex := sha256_hex(data)
-  berr := oci_upload_blob_pooled(&sess.pool, &sess.parts, data, data_hex, sess.auth_hdr, sess.tls_verify)
-  if berr.len > 0 { return strings.format("push {} attachment for '{}': {}", suffix, image_ref, berr) }
-
-  manifest := strings.format(
-    "{{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"artifactType\":{},\"config\":{{\"mediaType\":\"application/vnd.oci.empty.v1+json\",\"digest\":\"sha256:{}\",\"size\":{}}},\"layers\":[{{\"mediaType\":{},\"digest\":\"sha256:{}\",\"size\":{}}}]}}",
-    json.write_string(artifact_type),
-    EmptyConfigSha256,
-    EmptyConfigJson.len,
-    json.write_string(layer_type),
-    data_hex,
-    data.len,
-  )
-  for t in attachment_tags(&sess.parts, image_digest, suffix) {
-    man_url := strings.format("{}://{}/v2/{}/manifests/{}", sess.parts.scheme, sess.parts.registry, sess.parts.repo, t)
-    r := oci_http_pooled(&sess.pool, "PUT", man_url, "application/vnd.oci.image.manifest.v1+json", manifest, sess.tls_verify, "", sess.auth_hdr) catch {
-      return strings.format("cannot reach registry to push manifest {}", man_url)
+  region scratch(block: 64 * 1024) {
+    data := fs.read_all(data_path, max_size) catch {
+      in out { return strings.format("cannot read '{}'", data_path) }
     }
-    if r.status != 201 && r.status != 200 {
-      return http_fail(strings.format("pushing manifest {}", man_url), &r)
+    if data.len == 0 {
+      in out { return strings.format("'{}' is empty", data_path) }
+    }
+
+    if !sess.empty_cfg_pushed {
+      cerr := oci_upload_blob_pooled(&sess.pool, &sess.parts, EmptyConfigJson, EmptyConfigSha256, sess.auth_hdr, sess.tls_verify)
+      if cerr.len > 0 {
+        in out { return strings.format("push {} attachment for '{}': {}", suffix, image_ref, cerr) }
+      }
+      sess.empty_cfg_pushed = true
+    }
+    data_hex := sha256_hex(data)
+    berr := oci_upload_blob_pooled(&sess.pool, &sess.parts, data, data_hex, sess.auth_hdr, sess.tls_verify)
+    if berr.len > 0 {
+      in out { return strings.format("push {} attachment for '{}': {}", suffix, image_ref, berr) }
+    }
+
+    mb := strings.make_builder(512)
+    strings.push(&mb, "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"artifactType\":")
+    push_json_str(&mb, artifact_type)
+    strings.push_format(&mb, ",\"config\":{{\"mediaType\":\"application/vnd.oci.empty.v1+json\",\"digest\":\"sha256:{}\",\"size\":{}}},\"layers\":[{{\"mediaType\":", EmptyConfigSha256, EmptyConfigJson.len)
+    push_json_str(&mb, layer_type)
+    strings.push_format(&mb, ",\"digest\":\"sha256:{}\",\"size\":{}}}]}}", data_hex, data.len)
+    manifest := strings.text(&mb)
+    for t in attachment_tags(&sess.parts, image_digest, suffix) {
+      man_url := strings.format("{}://{}/v2/{}/manifests/{}", sess.parts.scheme, sess.parts.registry, sess.parts.repo, t)
+      r := oci_http_pooled(&sess.pool, "PUT", man_url, "application/vnd.oci.image.manifest.v1+json", manifest, sess.tls_verify, "", sess.auth_hdr) catch {
+        in out { return strings.format("cannot reach registry to push manifest {}", man_url) }
+      }
+      if r.status != 201 && r.status != 200 {
+        err := http_fail(strings.format("pushing manifest {}", man_url), &r)
+        in out { return #clone(err) }
+      }
     }
   }
   return ""

@@ -61,80 +61,95 @@ pub struct BakeRunResult {
   error: str,
 }
 
-pub fn load_bake_file(path: str) LoadBakeResult in region {
-  src := fs.read_text(path) catch {
-    return .{ ok: false, error: strings.format("cannot read bake file '{}'", path) }
+pub fn load_bake_file(path: str) LoadBakeResult in region out {
+  region scratch(block: 64 * 1024) {
+    src := fs.read_text(path) catch {
+      in out {
+        return .{ ok: false, error: strings.format("cannot read bake file '{}'", path) }
+      }
+    }
+    in out {
+      return parse_bake_source(src, path)
+    }
   }
-  return parse_bake_source(src, path)
 }
 
-pub fn parse_bake_source(source: str, filename: str) LoadBakeResult in region {
-  problem: dcf.Problem
-  schema := dcf.parse_schema(schemas.BakeSchemaSrc) catch {
-    return .{ ok: false, error: "internal bake schema error" }
-  }
-  val := dcf.parse_tree(source, &problem) catch {
-    return .{ ok: false, error: strings.format("{}: {}", filename, dcf.describe(&problem)) }
-  }
-  problems := dcf.check_all(val, schema)
-  if problems.len > 0 {
-    b := strings.Builder{}
-    for i in 0..problems.len {
-      if i > 0 { strings.push(&b, "\n") }
-      strings.push(&b, dcf.describe(&problems[i]))
+pub fn parse_bake_source(source: str, filename: str) LoadBakeResult in region out {
+  region scratch(block: 64 * 1024) {
+    problem: dcf.Problem
+    val := dcf.parse_tree(source, &problem) catch {
+      err := dcf.describe(&problem)
+      in out { return .{ ok: false, error: strings.format("{}: {}", filename, err) } }
     }
-    return .{ ok: false, error: strings.text(&b) }
-  }
-  resolved := dcf.resolve(val, schema, &problem) catch {
-    return .{ ok: false, error: dcf.describe(&problem) }
-  }
 
-  spec := BakeSpec{
-    name: val_str(dcf.get(resolved, "name"), "bake"),
-    base_dir: dir_of(filename),
-    args: decode_kv_map(dcf.get(resolved, "args")),
-    platforms: decode_str_list(dcf.get(resolved, "platforms")),
-    push: val_bool(dcf.get(resolved, "push"), false),
-    cache_from: decode_str_list(dcf.get(resolved, "cache_from")),
-    cache_to: decode_str_list(dcf.get(resolved, "cache_to")),
-  }
-
-  tnode := dcf.get(resolved, "targets")
-  tcount: usize = 0
-  if dcf.kind(tnode) == .Table {
-    it := tnode.first
-    for it != nil {
-      if dcf.kind(it) == .Table && it.key.len > 0 { tcount += 1 }
-      it = it.next
+    schema := dcf.parse_schema(schemas.BakeSchemaSrc) catch {
+      in out { return .{ ok: false, error: "internal bake schema error" } }
     }
-  }
-  if tcount == 0 { return .{ ok: false, error: "bake file declares zero targets" } }
-  targets := #alloc([]BakeTargetSpec, tcount)
-  tk: usize = 0
-  it := tnode.first
-  for it != nil {
-    if dcf.kind(it) == .Table && it.key.len > 0 {
-      p_node := dcf.get(it, "push")
-      has_p := dcf.kind(p_node) == .Bool
-      targets[tk] = .{
-        name: it.key,
-        recipe_path: val_str(dcf.get(it, "recipe"), ""),
-        tags: decode_str_list(dcf.get(it, "tags")),
-        args: decode_kv_map(dcf.get(it, "args")),
-        platforms: decode_str_list(dcf.get(it, "platforms")),
-        cache_from: decode_str_list(dcf.get(it, "cache_from")),
-        cache_to: decode_str_list(dcf.get(it, "cache_to")),
-        has_push: has_p,
-        push: val_bool(p_node, false),
-        output_dcf: val_str(dcf.get(it, "output_dcf"), ""),
-        depends_on: decode_str_list(dcf.get(it, "depends_on")),
+    problems := dcf.check_all(val, schema)
+    if problems.len > 0 {
+      in out {
+        b := strings.make_builder(problems.len * 64)
+        for i in 0..problems.len {
+          if i > 0 { strings.push_byte(&b, '\n') }
+          strings.push(&b, dcf.describe(&problems[i]))
+        }
+        return .{ ok: false, error: strings.text(&b) }
       }
-      tk += 1
     }
-    it = it.next
+    resolved := dcf.resolve(val, schema, &problem) catch {
+      err := dcf.describe(&problem)
+      in out { return .{ ok: false, error: #clone(err) } }
+    }
+
+    in out {
+      spec := BakeSpec{
+        name: val_str_owned(dcf.get(resolved, "name"), "bake"),
+        base_dir: clone_nonempty(dir_of(filename)),
+        args: decode_kv_map(dcf.get(resolved, "args")),
+        platforms: decode_str_list(dcf.get(resolved, "platforms")),
+        push: val_bool(dcf.get(resolved, "push"), false),
+        cache_from: decode_str_list(dcf.get(resolved, "cache_from")),
+        cache_to: decode_str_list(dcf.get(resolved, "cache_to")),
+      }
+
+      tnode := dcf.get(resolved, "targets")
+      tcount: usize = 0
+      if dcf.kind(tnode) == .Table {
+        it := tnode.first
+        for it != nil {
+          if dcf.kind(it) == .Table && it.key.len > 0 { tcount += 1 }
+          it = it.next
+        }
+      }
+      if tcount == 0 { return .{ ok: false, error: "bake file declares zero targets" } }
+      targets := #alloc([]BakeTargetSpec, tcount)
+      tk: usize = 0
+      it := tnode.first
+      for it != nil {
+        if dcf.kind(it) == .Table && it.key.len > 0 {
+          p_node := dcf.get(it, "push")
+          has_p := dcf.kind(p_node) == .Bool
+          targets[tk] = .{
+            name: #clone(it.key),
+            recipe_path: val_str_owned(dcf.get(it, "recipe"), ""),
+            tags: decode_str_list(dcf.get(it, "tags")),
+            args: decode_kv_map(dcf.get(it, "args")),
+            platforms: decode_str_list(dcf.get(it, "platforms")),
+            cache_from: decode_str_list(dcf.get(it, "cache_from")),
+            cache_to: decode_str_list(dcf.get(it, "cache_to")),
+            has_push: has_p,
+            push: val_bool(p_node, false),
+            output_dcf: val_str_owned(dcf.get(it, "output_dcf"), ""),
+            depends_on: decode_str_list(dcf.get(it, "depends_on")),
+          }
+          tk += 1
+        }
+        it = it.next
+      }
+      spec.targets = targets
+      return .{ bake: spec, ok: true }
+    }
   }
-  spec.targets = targets
-  return .{ bake: spec, ok: true }
 }
 
 fn find_bake_target_idx(name_idx: *const map[str]usize, name: str) isize {
@@ -154,75 +169,83 @@ fn mark_bake_needed(bake: *const BakeSpec, name_idx: *const map[str]usize, idx: 
 }
 
 // Groups selected bake targets into topological parallel execution waves (detecting unknown deps & cycles).
-pub fn plan_bake_waves(bake: *const BakeSpec, selected: []const str) BakePlan in region {
+pub fn plan_bake_waves(bake: *const BakeSpec, selected: []const str) BakePlan in region out {
   n := bake.targets.len
-  name_idx: map[str]usize
-  for i in 0..n {
-    if !(bake.targets[i].name in name_idx) {
-      name_idx[bake.targets[i].name] = i
-    }
-  }
-
-  needed := #alloc([]bool, n)
-  for i in 0..n { needed[i] = false }
-
-  if selected.len == 0 {
-    for i in 0..n { needed[i] = true }
-  } else {
-    for name in selected {
-      idx := find_bake_target_idx(&name_idx, name)
-      if idx < 0 { return .{ ok: false, error: strings.format("unknown bake target '{}'", name) } }
-      if !mark_bake_needed(bake, &name_idx, #cast(usize, idx), needed) {
-        return .{ ok: false, error: strings.format("bake target '{}' has an unknown dependency", name) }
-      }
-    }
-  }
-
-  // Validate all needed dependencies exist
-  for i in 0..n {
-    if !needed[i] { continue }
-    for dep in bake.targets[i].depends_on {
-      if find_bake_target_idx(&name_idx, dep) < 0 {
-        return .{ ok: false, error: strings.format("bake target '{}' depends_on unknown target '{}'", bake.targets[i].name, dep) }
-      }
-    }
-  }
-
-  done := #alloc([]bool, n)
-  for i in 0..n { done[i] = false }
-  remaining: usize = 0
-  for i in 0..n {
-    if needed[i] { remaining += 1 }
-  }
-
   waves: [..]BakeWave
-  wave_scratch := #alloc([]usize, n)
-  for remaining > 0 {
-    wlen: usize = 0
+  region scratch(block: 64 * 1024) {
+    name_idx: map[str]usize
     for i in 0..n {
-      if !needed[i] || done[i] { continue }
-      ready := true
-      for dep in bake.targets[i].depends_on {
-        didx := #cast(usize, find_bake_target_idx(&name_idx, dep))
-        if !done[didx] {
-          ready = false
-          break
+      if !(bake.targets[i].name in name_idx) {
+        name_idx[bake.targets[i].name] = i
+      }
+    }
+
+    needed := #alloc([]bool, n)
+    for i in 0..n { needed[i] = false }
+
+    if selected.len == 0 {
+      for i in 0..n { needed[i] = true }
+    } else {
+      for name in selected {
+        idx := find_bake_target_idx(&name_idx, name)
+        if idx < 0 {
+          in out { return .{ ok: false, error: strings.format("unknown bake target '{}'", name) } }
+        }
+        if !mark_bake_needed(bake, &name_idx, #cast(usize, idx), needed) {
+          in out { return .{ ok: false, error: strings.format("bake target '{}' has an unknown dependency", name) } }
         }
       }
-      if ready {
-        wave_scratch[wlen] = i
-        wlen += 1
+    }
+
+    // Validate all needed dependencies exist
+    for i in 0..n {
+      if !needed[i] { continue }
+      for dep in bake.targets[i].depends_on {
+        if find_bake_target_idx(&name_idx, dep) < 0 {
+          in out { return .{ ok: false, error: strings.format("bake target '{}' depends_on unknown target '{}'", bake.targets[i].name, dep) } }
+        }
       }
     }
-    if wlen == 0 { return .{ ok: false, error: "cyclic `depends_on` detected in bake targets" } }
-    wave_idxs := #alloc([]usize, wlen)
-    for k in 0..wlen {
-      idx := wave_scratch[k]
-      wave_idxs[k] = idx
-      done[idx] = true
-      remaining -= 1
+
+    done := #alloc([]bool, n)
+    for i in 0..n { done[i] = false }
+    remaining: usize = 0
+    for i in 0..n {
+      if needed[i] { remaining += 1 }
     }
-    #push(&waves, .{ target_indices: wave_idxs })
+
+    wave_scratch := #alloc([]usize, n)
+    for remaining > 0 {
+      wlen: usize = 0
+      for i in 0..n {
+        if !needed[i] || done[i] { continue }
+        ready := true
+        for dep in bake.targets[i].depends_on {
+          didx := #cast(usize, find_bake_target_idx(&name_idx, dep))
+          if !done[didx] {
+            ready = false
+            break
+          }
+        }
+        if ready {
+          wave_scratch[wlen] = i
+          wlen += 1
+        }
+      }
+      if wlen == 0 {
+        in out { return .{ ok: false, error: "cyclic `depends_on` detected in bake targets" } }
+      }
+      in out {
+        wave_idxs := #alloc([]usize, wlen)
+        for k in 0..wlen {
+          idx := wave_scratch[k]
+          wave_idxs[k] = idx
+          done[idx] = true
+          remaining -= 1
+        }
+        #push(&waves, .{ target_indices: wave_idxs })
+      }
+    }
   }
   return .{ waves: waves[..], ok: true }
 }
@@ -249,16 +272,16 @@ struct BakeWavePool {
 /// The `.draw/` file stem of a bake target: `<recipe>.<target>`, so targets that build the same
 /// recipe in parallel never share a Containerfile, signature, SBOM or provenance file.
 pub fn bake_artifact_stem(recipe_name: str, target_name: str) str in region {
-  b := strings.Builder{}
+  b := strings.make_builder(recipe_name.len + 1 + target_name.len)
   strings.push(&b, recipe_name)
-  strings.push(&b, ".")
+  strings.push_byte(&b, '.')
   for i in 0..target_name.len {
     c := target_name[i]
     ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
     if ok {
-      strings.push(&b, target_name[i..i + 1])
+      strings.push_byte(&b, c)
     } else {
-      strings.push(&b, "_")
+      strings.push_byte(&b, '_')
     }
   }
   return strings.text(&b)

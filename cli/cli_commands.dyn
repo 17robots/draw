@@ -371,7 +371,7 @@ fn cmd_watch(args: []const str) i32 in region {
 
   console.println("draw watch: watching '{}' and its context (poll {}ms, Ctrl+C to stop)...", path, interval_ms)
   for {
-    region tick_mem {
+    region tick_mem(block: 64 * 1024) {
       cur_meta := fs.Metadata{}
       cur_meta_ok := true
       cur_meta = fs.metadata(path) catch {
