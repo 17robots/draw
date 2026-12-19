@@ -1,12 +1,13 @@
 // Multi-stage OCI Containerfile compiler, content-addressed cache check, builder & registry pusher.
 
+use "core/crypto/sha256"
 use "core/io"
 use "core/slice"
-use atomic "core/sync/atomic"
 use json "heap/encoding/json"
 use "heap/strings"
 use "std/fs"
 use "std/process"
+use "std/sync"
 use "std/time"
 use kit "../deps/kit"
 
@@ -232,15 +233,20 @@ pub fn build_oci_command_args(
   }
   // The builder gets exactly the ignore list the context hash uses, so the hash covers what it sends.
   emit_path := output_dcf_path(recipe, opts)
-  ig_text := strings.format("{}\n", strings.join(context_ignore_lines(recipe.context, emit_path, recipe.ignore), "\n"))
   _ = fs.make_directory_all(".draw") catch {}
   if is_docker {
     // BuildKit reads `<Dockerfile>.dockerignore` next to the Dockerfile in place of the context's.
-    _ = fs.write_text(strings.format("{}.dockerignore", cf_path), ig_text) catch {}
+    region scratch(block: 64 * 1024) {
+      ig_text := strings.format("{}\n", strings.join(context_ignore_lines(recipe.context, emit_path, recipe.ignore), "\n"))
+      _ = fs.write_text(strings.format("{}.dockerignore", cf_path), ig_text) catch {}
+    }
   } else {
     ig_path := strings.format(".draw/{}.ignore", build_stem(recipe, opts))
     wrote_ig := true
-    fs.write_text(ig_path, ig_text) catch { wrote_ig = false }
+    region scratch(block: 64 * 1024) {
+      ig_text := strings.format("{}\n", strings.join(context_ignore_lines(recipe.context, emit_path, recipe.ignore), "\n"))
+      fs.write_text(ig_path, ig_text) catch { wrote_ig = false }
+    }
     if wrote_ig {
       #push(&args, "--ignorefile")
       #push(&args, ig_path)
@@ -250,43 +256,145 @@ pub fn build_oci_command_args(
   return args[..]
 }
 
-fn format_json_str_array(items: []const str) str in region {
-  b := strings.Builder{}
-  strings.push(&b, "[")
+fn push_json_str_array(b: *strings.Builder, items: []const str) in region {
+  strings.push_byte(b, '[')
   for i in 0..items.len {
-    if i > 0 { strings.push(&b, ", ") }
-    strings.push(&b, json.write_string(items[i]))
+    if i > 0 { strings.push(b, ", ") }
+    push_json_str(b, items[i])
   }
-  strings.push(&b, "]")
-  return strings.text(&b)
+  strings.push_byte(b, ']')
 }
 
 /// Build inputs that change the image but do not appear in the rendered Containerfile:
 /// `--arg` build args, the effective platforms, cache sources and destinations, and secret specs
 /// (not their contents). One `kind value` line each, in the order the builder applies them.
 pub fn build_inputs_key(recipe: *const RecipeSpec, opts: *const BuildOptions) str in region {
-  b := strings.Builder{}
+  plats := effective_platforms(recipe, opts)
+  est := (opts.cli_args.len + plats.len + recipe.cache_from.len + opts.cli_cache_from.len + recipe.cache_to.len + opts.cli_cache_to.len + opts.cli_secrets.len) * 32
+  if est == 0 { return "" }
+  b := strings.make_builder(est)
   for a in opts.cli_args {
-    strings.push_format(&b, "arg {}={}\n", a.key, a.value)
+    strings.push(&b, "arg ")
+    strings.push(&b, a.key)
+    strings.push_byte(&b, '=')
+    strings.push(&b, a.value)
+    strings.push_byte(&b, '\n')
   }
-  for p in effective_platforms(recipe, opts) {
-    strings.push_format(&b, "platform {}\n", p)
+  for p in plats {
+    strings.push(&b, "platform ")
+    strings.push(&b, p)
+    strings.push_byte(&b, '\n')
   }
-  for c in merge_str_slices(recipe.cache_from, opts.cli_cache_from) {
-    strings.push_format(&b, "cache-from {}\n", c)
+  for c in recipe.cache_from {
+    if c.len > 0 {
+      strings.push(&b, "cache-from ")
+      strings.push(&b, c)
+      strings.push_byte(&b, '\n')
+    }
   }
-  for c in merge_str_slices(recipe.cache_to, opts.cli_cache_to) {
-    strings.push_format(&b, "cache-to {}\n", c)
+  for c in opts.cli_cache_from {
+    if c.len > 0 {
+      strings.push(&b, "cache-from ")
+      strings.push(&b, c)
+      strings.push_byte(&b, '\n')
+    }
+  }
+  for c in recipe.cache_to {
+    if c.len > 0 {
+      strings.push(&b, "cache-to ")
+      strings.push(&b, c)
+      strings.push_byte(&b, '\n')
+    }
+  }
+  for c in opts.cli_cache_to {
+    if c.len > 0 {
+      strings.push(&b, "cache-to ")
+      strings.push(&b, c)
+      strings.push_byte(&b, '\n')
+    }
   }
   for sec in opts.cli_secrets {
-    if sec.len > 0 { strings.push_format(&b, "secret {}\n", sec) }
+    if sec.len > 0 {
+      strings.push(&b, "secret ")
+      strings.push(&b, sec)
+      strings.push_byte(&b, '\n')
+    }
   }
   return strings.text(&b)
 }
 
-fn render_hash_of(body: str, inputs: str) str in region {
-  if inputs.len == 0 { return sha256_short_hex(body) }
-  return sha256_short_hex(strings.format("{}\n# build inputs\n{}", body, inputs))
+fn sha256_mark_inputs_header(st: *sha256.State, started: *bool) {
+  if !started.* {
+    sha256.update(st, "\n# build inputs\n")
+    started.* = true
+  }
+}
+
+// Computes the 16-char lowercase hex `draw.render_hash` for `body` + `recipe`/`opts` build inputs
+// directly into `out` (must be >= 16 bytes) with zero heap allocations.
+fn render_hash_into(out: []u8, body: str, recipe: *const RecipeSpec, opts: *const BuildOptions) str {
+  st := sha256.make()
+  sha256.update(&st, body)
+  started := false
+  for a in opts.cli_args {
+    sha256_mark_inputs_header(&st, &started)
+    sha256.update(&st, "arg ")
+    sha256.update(&st, a.key)
+    sha256.update(&st, "=")
+    sha256.update(&st, a.value)
+    sha256.update(&st, "\n")
+  }
+  for p in effective_platforms(recipe, opts) {
+    sha256_mark_inputs_header(&st, &started)
+    sha256.update(&st, "platform ")
+    sha256.update(&st, p)
+    sha256.update(&st, "\n")
+  }
+  for c in recipe.cache_from {
+    if c.len > 0 {
+      sha256_mark_inputs_header(&st, &started)
+      sha256.update(&st, "cache-from ")
+      sha256.update(&st, c)
+      sha256.update(&st, "\n")
+    }
+  }
+  for c in opts.cli_cache_from {
+    if c.len > 0 {
+      sha256_mark_inputs_header(&st, &started)
+      sha256.update(&st, "cache-from ")
+      sha256.update(&st, c)
+      sha256.update(&st, "\n")
+    }
+  }
+  for c in recipe.cache_to {
+    if c.len > 0 {
+      sha256_mark_inputs_header(&st, &started)
+      sha256.update(&st, "cache-to ")
+      sha256.update(&st, c)
+      sha256.update(&st, "\n")
+    }
+  }
+  for c in opts.cli_cache_to {
+    if c.len > 0 {
+      sha256_mark_inputs_header(&st, &started)
+      sha256.update(&st, "cache-to ")
+      sha256.update(&st, c)
+      sha256.update(&st, "\n")
+    }
+  }
+  for sec in opts.cli_secrets {
+    if sec.len > 0 {
+      sha256_mark_inputs_header(&st, &started)
+      sha256.update(&st, "secret ")
+      sha256.update(&st, sec)
+      sha256.update(&st, "\n")
+    }
+  }
+  digest: [32]u8
+  _ = sha256.finish(&st, digest[..])
+  _ = st
+  n := hex_encode_n(out, digest[..], 8)
+  return strings.from_bytes(out[..n])
 }
 
 // Compiles a typed multi-stage `RecipeSpec` into a deterministic, canonical Containerfile.
@@ -296,103 +404,155 @@ fn render_hash_of(body: str, inputs: str) str in region {
 /// build with different `--arg`, `--platform` or cache flags, rebuilds the image even though the
 /// recipe and context are unchanged.
 pub fn render_containerfile(recipe: *const RecipeSpec, ctx_hash: str, opts: *const BuildOptions) str in region {
-  body := render_containerfile_body(recipe, ctx_hash)
-  label := render_hash_of(body, build_inputs_key(recipe, opts))
-  return strings.format("{}LABEL draw.render_hash={}\n", body, json.write_string(label))
+  b := strings.make_builder(512 + recipe.stages.len * 384)
+  push_containerfile_body(&b, recipe, ctx_hash)
+  hbuf: [16]u8
+  label := render_hash_into(hbuf[..], strings.text(&b), recipe, opts)
+  strings.push(&b, "LABEL draw.render_hash=\"")
+  strings.push(&b, label)
+  strings.push(&b, "\"\n")
+  return strings.text(&b)
 }
 
 /// The `draw.render_hash` label value `render_containerfile` stamps for these inputs.
-pub fn containerfile_render_hash(recipe: *const RecipeSpec, ctx_hash: str, opts: *const BuildOptions) str in region {
-  return render_hash_of(render_containerfile_body(recipe, ctx_hash), build_inputs_key(recipe, opts))
+pub fn containerfile_render_hash(recipe: *const RecipeSpec, ctx_hash: str, opts: *const BuildOptions) str in region out {
+  hbuf: [16]u8
+  region scratch(block: 64 * 1024) {
+    b := strings.make_builder(512 + recipe.stages.len * 384)
+    push_containerfile_body(&b, recipe, ctx_hash)
+    _ = render_hash_into(hbuf[..], strings.text(&b), recipe, opts)
+  }
+  in out {
+    res := #alloc([]u8, 16)
+    _ = slice.copy(res, hbuf[..])
+    return strings.from_bytes(res)
+  }
 }
 
-fn render_containerfile_body(recipe: *const RecipeSpec, ctx_hash: str) str in region {
-  b := strings.Builder{}
-  strings.push_format(&b, "# Generated by draw (recipe={}, hash={})\n", recipe.name, recipe.recipe_hash)
+fn push_containerfile_body(b: *strings.Builder, recipe: *const RecipeSpec, ctx_hash: str) in region {
+  strings.push(b, "# Generated by draw (recipe=")
+  strings.push(b, recipe.name)
+  strings.push(b, ", hash=")
+  strings.push(b, recipe.recipe_hash)
+  strings.push(b, ")\n")
 
   for si in 0..recipe.stages.len {
     s := &recipe.stages[si]
-    if si > 0 { strings.push(&b, "\n") }
+    if si > 0 { strings.push_byte(b, '\n') }
+    strings.push(b, "FROM ")
+    strings.push(b, s.from)
     if s.name.len > 0 {
-      strings.push_format(&b, "FROM {} AS {}\n", s.from, s.name)
-    } else {
-      strings.push_format(&b, "FROM {}\n", s.from)
+      strings.push(b, " AS ")
+      strings.push(b, s.name)
     }
+    strings.push_byte(b, '\n')
 
     for a in s.args {
+      strings.push(b, "ARG ")
+      strings.push(b, a.key)
       if a.value.len > 0 {
-        strings.push_format(&b, "ARG {}={}\n", a.key, a.value)
-      } else {
-        strings.push_format(&b, "ARG {}\n", a.key)
+        strings.push_byte(b, '=')
+        strings.push(b, a.value)
       }
+      strings.push_byte(b, '\n')
     }
     if s.workdir.len > 0 {
-      strings.push_format(&b, "WORKDIR {}\n", s.workdir)
+      strings.push(b, "WORKDIR ")
+      strings.push(b, s.workdir)
+      strings.push_byte(b, '\n')
     }
     for e in s.env {
-      strings.push_format(&b, "ENV {}={}\n", e.key, json.write_string(e.value))
+      strings.push(b, "ENV ")
+      strings.push(b, e.key)
+      strings.push_byte(b, '=')
+      push_json_str(b, e.value)
+      strings.push_byte(b, '\n')
     }
     for l in s.labels {
-      strings.push_format(&b, "LABEL {}={}\n", l.key, json.write_string(l.value))
+      strings.push(b, "LABEL ")
+      strings.push(b, l.key)
+      strings.push_byte(b, '=')
+      push_json_str(b, l.value)
+      strings.push_byte(b, '\n')
     }
     for c in s.copy {
-      strings.push(&b, "COPY")
+      strings.push(b, "COPY")
       if c.from.len > 0 {
-        strings.push_format(&b, " --from={}", c.from)
+        strings.push(b, " --from=")
+        strings.push(b, c.from)
       }
       if c.chown.len > 0 {
-        strings.push_format(&b, " --chown={}", c.chown)
+        strings.push(b, " --chown=")
+        strings.push(b, c.chown)
       }
-      strings.push_format(&b, " {} {}\n", c.src, c.dst)
+      strings.push_byte(b, ' ')
+      strings.push(b, c.src)
+      strings.push_byte(b, ' ')
+      strings.push(b, c.dst)
+      strings.push_byte(b, '\n')
     }
     for r in s.run {
-      strings.push(&b, "RUN")
+      strings.push(b, "RUN")
       for cm in s.cache_mounts {
         if cm.len > 0 {
-          strings.push_format(&b, " --mount=type=cache,target={}", cm)
+          strings.push(b, " --mount=type=cache,target=")
+          strings.push(b, cm)
         }
       }
       for sec in s.secrets {
         if sec.len > 0 {
-          strings.push_format(&b, " --mount=type=secret,id={}", sec)
+          strings.push(b, " --mount=type=secret,id=")
+          strings.push(b, sec)
         }
       }
-      strings.push_format(&b, " {}\n", r)
+      strings.push_byte(b, ' ')
+      strings.push(b, r)
+      strings.push_byte(b, '\n')
     }
     for st in s.steps {
       if st.has_copy {
-        strings.push(&b, "COPY")
+        strings.push(b, "COPY")
         if st.copy.from.len > 0 {
-          strings.push_format(&b, " --from={}", st.copy.from)
+          strings.push(b, " --from=")
+          strings.push(b, st.copy.from)
         }
         if st.copy.chown.len > 0 {
-          strings.push_format(&b, " --chown={}", st.copy.chown)
+          strings.push(b, " --chown=")
+          strings.push(b, st.copy.chown)
         }
-        strings.push_format(&b, " {} {}\n", st.copy.src, st.copy.dst)
+        strings.push_byte(b, ' ')
+        strings.push(b, st.copy.src)
+        strings.push_byte(b, ' ')
+        strings.push(b, st.copy.dst)
+        strings.push_byte(b, '\n')
       } else if st.run.len > 0 {
-        strings.push(&b, "RUN")
+        strings.push(b, "RUN")
         for cm in s.cache_mounts {
           if cm.len > 0 {
-            strings.push_format(&b, " --mount=type=cache,target={}", cm)
+            strings.push(b, " --mount=type=cache,target=")
+            strings.push(b, cm)
           }
         }
         for sec in s.secrets {
           if sec.len > 0 {
-            strings.push_format(&b, " --mount=type=secret,id={}", sec)
+            strings.push(b, " --mount=type=secret,id=")
+            strings.push(b, sec)
           }
         }
-        strings.push_format(&b, " {}\n", st.run)
+        strings.push_byte(b, ' ')
+        strings.push(b, st.run)
+        strings.push_byte(b, '\n')
       }
     }
     for p in s.expose {
-      strings.push_format(&b, "EXPOSE {}\n", p)
+      strings.push_format(b, "EXPOSE {}\n", p)
     }
     if s.healthcheck.enabled && s.healthcheck.cmd.len > 0 {
       iv_s := s.healthcheck.interval_ns / 1000000000
       if iv_s == 0 { iv_s = 30 }
       to_s := s.healthcheck.timeout_ns / 1000000000
       if to_s == 0 { to_s = 5 }
-      strings.push_format(&b,
+      strings.push_format(b,
         "HEALTHCHECK --interval={}s --timeout={}s --retries={} CMD {}\n",
         iv_s,
         to_s,
@@ -401,62 +561,82 @@ fn render_containerfile_body(recipe: *const RecipeSpec, ctx_hash: str) str in re
       )
     }
     if s.user.len > 0 {
-      strings.push_format(&b, "USER {}\n", s.user)
+      strings.push(b, "USER ")
+      strings.push(b, s.user)
+      strings.push_byte(b, '\n')
     }
     if s.entrypoint.len > 0 {
-      strings.push_format(&b, "ENTRYPOINT {}\n", format_json_str_array(s.entrypoint))
+      strings.push(b, "ENTRYPOINT ")
+      push_json_str_array(b, s.entrypoint)
+      strings.push_byte(b, '\n')
     }
     if s.cmd.len > 0 {
-      strings.push_format(&b, "CMD {}\n", format_json_str_array(s.cmd))
+      strings.push(b, "CMD ")
+      push_json_str_array(b, s.cmd)
+      strings.push_byte(b, '\n')
     }
 
     // Stamp content-addressing labels on the final stage
     if si + 1 == recipe.stages.len {
-      strings.push(&b, "LABEL draw.managed=\"true\"\n")
-      strings.push_format(&b, "LABEL draw.name={}\n", json.write_string(recipe.name))
-      strings.push_format(&b, "LABEL draw.recipe_hash={}\n", json.write_string(recipe.recipe_hash))
-      strings.push_format(&b, "LABEL draw.context_hash={}\n", json.write_string(ctx_hash))
+      strings.push(b, "LABEL draw.managed=\"true\"\nLABEL draw.name=")
+      push_json_str(b, recipe.name)
+      strings.push(b, "\nLABEL draw.recipe_hash=")
+      push_json_str(b, recipe.recipe_hash)
+      strings.push(b, "\nLABEL draw.context_hash=")
+      push_json_str(b, ctx_hash)
+      strings.push_byte(b, '\n')
     }
   }
-  return strings.text(&b)
 }
 
-oci_builder_lock: atomic.SpinLock
-oci_builder_cached: bool
-oci_builder_buf: [512]u8
-oci_builder_len: usize
+struct OciBuilderCache {
+  cached: bool,
+  len: usize,
+  buf: [512]u8,
+}
+
+oci_builder_cache: sync.Locked<OciBuilderCache>
 
 pub fn detect_oci_builder() str in region out {
-  atomic.lock(&oci_builder_lock)
-  if oci_builder_cached {
-    n := oci_builder_len
-    if n == 0 {
-      atomic.unlock(&oci_builder_lock)
-      return ""
+  local: [512]u8
+  hit := false
+  n: usize = 0
+  {
+    c := sync.acquire(&oci_builder_cache)
+    defer sync.release(&oci_builder_cache)
+    if c.cached {
+      hit = true
+      n = c.len
+      if n > 0 {
+        _ = slice.copy(local[..n], c.buf[..n])
+      }
     }
+  }
+  if hit {
+    if n == 0 { return "" }
     res := #alloc([]u8, n)
-    _ = slice.copy(res, oci_builder_buf[..n])
-    atomic.unlock(&oci_builder_lock)
+    _ = slice.copy(res, local[..n])
     return strings.from_bytes(res)
   }
-  atomic.unlock(&oci_builder_lock)
 
-  region scratch {
+  region scratch(block: 64 * 1024) {
     found := process.find_executable("podman") catch ""
     if found.len == 0 { found = process.find_executable("docker") catch "" }
     if found.len == 0 { found = process.find_executable("buildah") catch "" }
 
-    atomic.lock(&oci_builder_lock)
-    if !oci_builder_cached {
-      if found.len > 0 && found.len <= oci_builder_buf.len {
-        _ = slice.copy(oci_builder_buf[..found.len], found)
-        oci_builder_len = found.len
-      } else {
-        oci_builder_len = 0
+    {
+      c := sync.acquire(&oci_builder_cache)
+      defer sync.release(&oci_builder_cache)
+      if !c.cached {
+        if found.len > 0 && found.len <= c.buf.len {
+          _ = slice.copy(c.buf[..found.len], found)
+          c.len = found.len
+        } else {
+          c.len = 0
+        }
+        c.cached = true
       }
-      oci_builder_cached = true
     }
-    atomic.unlock(&oci_builder_lock)
     if found.len == 0 { return "" }
     in out {
       return #clone(found)
@@ -762,9 +942,6 @@ pub fn build_oci_recipe(recipe: *const RecipeSpec, opts_in: *const BuildOptions)
   plats := effective_platforms(recipe, opts)
   stem := build_stem(recipe, opts)
 
-  cf_body := render_containerfile_body(recipe, ctx_hash)
-  render_hash := render_hash_of(cf_body, build_inputs_key(recipe, opts))
-  cf_text := strings.format("{}LABEL draw.render_hash={}\n", cf_body, json.write_string(render_hash))
   if opts.dry_run {
     return finalize_build(recipe, opts, .{
       ok: true,
@@ -778,6 +955,15 @@ pub fn build_oci_recipe(recipe: *const RecipeSpec, opts_in: *const BuildOptions)
       platforms: plats,
     })
   }
+
+  cf_b := strings.make_builder(512 + recipe.stages.len * 384)
+  push_containerfile_body(&cf_b, recipe, ctx_hash)
+  rh_bytes := #alloc([]u8, 16)
+  render_hash := render_hash_into(rh_bytes, strings.text(&cf_b), recipe, opts)
+  strings.push(&cf_b, "LABEL draw.render_hash=\"")
+  strings.push(&cf_b, render_hash)
+  strings.push(&cf_b, "\"\n")
+  cf_text := strings.text(&cf_b)
 
   cli := detect_oci_builder()
   if cli.len == 0 {
@@ -883,7 +1069,7 @@ pub fn build_oci_recipe(recipe: *const RecipeSpec, opts_in: *const BuildOptions)
       return .{ ok: false, error: strings.format("manifest create failed: {}", strings.trim(mk_cap.errors)) }
     }
     for p in plats {
-      region scratch {
+      region scratch(block: 64 * 1024) {
         bargs := build_oci_command_args(cli, cf_path, recipe, opts, p, primary_tag)
         cap := process.capture_text(
           cli,

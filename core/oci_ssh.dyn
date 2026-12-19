@@ -7,25 +7,38 @@ use "std/process"
 use "std/time"
 
 fn sh_escape_sq(s: str) str in region {
-  b := strings.Builder{}
-  for i in 0..s.len {
-    if s[i] == '\'' {
-      strings.push(&b, "'\\''")
-    } else {
-      strings.push(&b, s[i..i + 1])
+  has_sq := false
+  for c in s {
+    if c == '\'' {
+      has_sq = true
+      break
     }
   }
+  if !has_sq { return s }
+  b := strings.make_builder(s.len + 8)
+  run: usize = 0
+  for i in 0..s.len {
+    if s[i] == '\'' {
+      if i > run { strings.push(&b, s[run..i]) }
+      strings.push(&b, "'\\''")
+      run = i + 1
+    }
+  }
+  if run < s.len { strings.push(&b, s[run..]) }
   return strings.text(&b)
 }
 
 /// The NUL-separated list `tar --null -T` reads to send exactly `paths` (relative to the context
 /// root). Each path gets a `./` prefix so a name starting with `-` is never read as an option.
 pub fn tar_file_list(paths: []const str) str in region {
-  b := strings.Builder{}
+  total: usize = 0
+  for p in paths { total += p.len + 3 }
+  if total == 0 { return "" }
+  b := strings.make_builder(total)
   for p in paths {
     strings.push(&b, "./")
     strings.push(&b, p)
-    strings.push(&b, "\x00")
+    strings.push_byte(&b, 0)
   }
   return strings.text(&b)
 }
@@ -78,7 +91,7 @@ fn build_oci_remote_ssh(
     return .{ ok: false, error: strings.format("cannot write the build context file list '{}'", list_rel) }
   }
   list_path: str = ""
-  region cwd_mem {
+  region cwd_mem(block: 64 * 1024) {
     cwd := process.current_directory() catch ""
     in out {
       list_path = strings.format("{}/{}", cwd, list_rel)
