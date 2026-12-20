@@ -72,6 +72,7 @@ pub struct VmConfigSpec {
   project: str,
   instance_type: str,
   disk_size_bytes: u64,
+  disk_size_explicit: bool,
   ssh_user: str,
   endpoint: str,
   output_path: str,
@@ -137,6 +138,8 @@ pub struct RecipeSpec {
   provisioners: []ProvisionerSpec,
   canonical_dcf: str,
   recipe_hash: str,
+  /// Resolved paths of all `use` / `extend` files loaded when parsing this recipe (used by `draw watch`).
+  import_paths: []str,
 }
 
 pub struct LoadRecipeResult {
@@ -174,9 +177,12 @@ fn normalize_path_dots(raw: str) str in region {
     part := raw[pos..end]
     pos = end
     if part == "." { continue }
-    if part == ".." && segs.len > 0 && segs[segs.len - 1] != ".." {
-      _ = #pop(&segs) catch ""
-      continue
+    if part == ".." {
+      if segs.len > 0 && segs[segs.len - 1] != ".." {
+        _ = #pop(&segs) catch ""
+        continue
+      }
+      if is_abs { continue }
     }
     #push(&segs, part)
   }
@@ -203,7 +209,11 @@ fn join_path(base_dir: str, rel: str) str in region {
   return normalize_path_dots(strings.format("{}/{}", base_dir, clean))
 }
 
-fn fs_loader_fn(_user: rawptr, base_path: str, import_path: str) dcf.SchemaLoadResult in region {
+struct ImportRecorder {
+  paths: [..]str,
+}
+
+fn fs_loader_fn(user: rawptr, base_path: str, import_path: str) dcf.SchemaLoadResult in region {
   resolved := join_path(dir_of(base_path), import_path)
   data := fs.read_text(resolved) catch {
     return .{
@@ -211,6 +221,17 @@ fn fs_loader_fn(_user: rawptr, base_path: str, import_path: str) dcf.SchemaLoadR
       resolved_path: resolved,
       error_message: strings.format("cannot read imported file '{}'", resolved),
     }
+  }
+  if user != nil {
+    rec := #cast(*ImportRecorder, user)
+    seen := false
+    for p in rec.paths {
+      if p == resolved {
+        seen = true
+        break
+      }
+    }
+    if !seen { #push(&rec.paths, #clone(resolved)) }
   }
   return .{ ok: true, source: data, resolved_path: resolved }
 }
@@ -259,9 +280,16 @@ pub fn load_recipe_file(path: str) LoadRecipeResult in region {
 
 pub fn parse_recipe_source(source: str, virtual_path: str) LoadRecipeResult in region {
   problem: dcf.Problem
-  loader := dcf.SchemaLoader{ load: fs_loader_fn, user: nil }
+  rec := ImportRecorder{}
+  loader := dcf.SchemaLoader{ load: fs_loader_fn, user: #cast(rawptr, &rec) }
   raw := dcf.parse_tree_with_loader(source, virtual_path, &loader, &problem) catch {
     return .{ ok: false, error: dcf.describe(&problem) }
+  }
+  raw_vm := dcf.get(raw, "vm")
+  has_explicit_disk := false
+  if dcf.kind(raw_vm) == .Table {
+    dk := dcf.kind(dcf.get(raw_vm, "disk_size"))
+    has_explicit_disk = dk == .Size || dk == .Integer
   }
 
   sp: dcf.Problem
@@ -281,7 +309,12 @@ pub fn parse_recipe_source(source: str, virtual_path: str) LoadRecipeResult in r
   resolved := dcf.resolve(raw, schema, &problem) catch {
     return .{ ok: false, error: dcf.describe(&problem) }
   }
-  return decode_recipe(resolved)
+  out := decode_recipe(resolved)
+  if out.ok {
+    out.recipe.vm.disk_size_explicit = has_explicit_disk
+    out.recipe.import_paths = rec.paths[..]
+  }
+  return out
 }
 
 fn clone_nonempty(s: str) str in region {
@@ -354,8 +387,10 @@ fn split_cmd_string(raw: str) []str in region {
     for i < raw.len && (raw[i] == ' ' || raw[i] == '\t') { i += 1 }
     if i >= raw.len { break }
     b := strings.make_builder(32)
+    had_quote := false
     for i < raw.len && raw[i] != ' ' && raw[i] != '\t' {
       if raw[i] == '"' || raw[i] == '\'' {
+        had_quote = true
         q := raw[i]
         i += 1
         for i < raw.len && raw[i] != q {
@@ -366,13 +401,17 @@ fn split_cmd_string(raw: str) []str in region {
           i += 1
         }
         if i < raw.len && raw[i] == q { i += 1 }
+      } else if raw[i] == '\\' && i + 1 < raw.len {
+        i += 1
+        strings.push_byte(&b, raw[i])
+        i += 1
       } else {
         strings.push_byte(&b, raw[i])
         i += 1
       }
     }
     tok := strings.text(&b)
-    if tok.len > 0 { #push(&list, tok) }
+    if tok.len > 0 || had_quote { #push(&list, tok) }
   }
   return list[..]
 }
@@ -735,42 +774,99 @@ fn decode_recipe(root: *const dcf.Value) LoadRecipeResult in region {
   }
   rec.provisioners = pr_list[..]
 
-  // Semantic checks
+  // Semantic & safety checks
+  if !is_safe_recipe_name(rec.name) {
+    return .{
+      ok: false,
+      error: strings.format("invalid recipe name '{}': only letters, digits, '.', '_' and '-' are allowed (cannot start with '.' or contain '..')", rec.name),
+    }
+  }
+  for t in rec.tags {
+    if has_control_byte(t) {
+      return .{ ok: false, error: "tag contains control characters or newlines" }
+    }
+  }
+  for p in rec.platforms {
+    if has_control_byte(p) {
+      return .{ ok: false, error: "platform contains control characters or newlines" }
+    }
+  }
+  for kv in rec.args {
+    if !is_valid_ident_key(kv.key) {
+      return .{ ok: false, error: strings.format("invalid build arg name '{}'", kv.key) }
+    }
+    if has_control_byte(kv.value) {
+      return .{ ok: false, error: strings.format("build arg '{}' value contains control characters or newlines", kv.key) }
+    }
+  }
   if rec.target == "oci" {
     if rec.stages.len == 0 {
       return .{ ok: false, error: "target = oci requires `from` or at least one entry in `stages`" }
     }
-    // Verify multi-stage `copy[].from` references point to an earlier stage (or external image with ':' or '/')
     for i in 0..rec.stages.len {
       s := &rec.stages[i]
+      if has_control_byte(s.from) || has_control_byte(s.name) || has_control_byte(s.workdir) || has_control_byte(s.user) || has_control_byte(s.healthcheck.cmd) {
+        return .{ ok: false, error: strings.format("stage '{}' contains control characters or newlines in a single-line directive", s.name) }
+      }
+      for a in s.args {
+        if !is_valid_ident_key(a.key) || has_control_byte(a.value) {
+          return .{ ok: false, error: strings.format("stage '{}' has invalid ARG '{}'", s.name, a.key) }
+        }
+      }
+      for e in s.env {
+        if !is_valid_ident_key(e.key) {
+          return .{ ok: false, error: strings.format("stage '{}' has invalid ENV key '{}'", s.name, e.key) }
+        }
+      }
+      for l in s.labels {
+        if has_control_byte(l.key) {
+          return .{ ok: false, error: strings.format("stage '{}' has invalid LABEL key", s.name) }
+        }
+      }
+      for cm in s.cache_mounts {
+        if has_control_byte(cm) {
+          return .{ ok: false, error: strings.format("stage '{}' cache_mounts entry contains control characters or newlines", s.name) }
+        }
+      }
+      for sec in s.secrets {
+        if has_control_byte(sec) {
+          return .{ ok: false, error: strings.format("stage '{}' secrets entry contains control characters or newlines", s.name) }
+        }
+      }
+      // Verify multi-stage `copy[].from` and `steps[].copy.from` references point to an earlier stage (or external image with ':' or '/')
       for c in s.copy {
-        if c.from.len == 0 { continue }
-        is_ext := false
-        for ch in c.from {
-          if ch == ':' || ch == '/' {
-            is_ext = true
-            break
-          }
-        }
-        if is_ext { continue }
-        found := false
-        for prev in 0..i {
-          if rec.stages[prev].name == c.from {
-            found = true
-            break
-          }
-        }
-        if !found {
-          return .{
-            ok: false,
-            error: strings.format("stage '{}' copy.from references unknown or later stage '{}'", s.name, c.from),
-          }
+        cerr := validate_copy_step(rec.stages, i, s.name, &c)
+        if cerr.len > 0 { return .{ ok: false, error: cerr } }
+      }
+      for st in s.steps {
+        if st.has_copy {
+          cerr := validate_copy_step(rec.stages, i, s.name, &st.copy)
+          if cerr.len > 0 { return .{ ok: false, error: cerr } }
         }
       }
     }
   } else {
     if !rec.vm.enabled {
       return .{ ok: false, error: strings.format("target = {} requires a `vm {{ base_image = ... }}` block", rec.target) }
+    }
+    if has_control_byte(rec.vm.base_image) || has_control_byte(rec.vm.region) || has_control_byte(rec.vm.zone) || has_control_byte(rec.vm.project) || has_control_byte(rec.vm.instance_type) || has_control_byte(rec.vm.from_oci) {
+      return .{ ok: false, error: "vm configuration contains control characters or newlines" }
+    }
+    if is_unsafe_plaintext_endpoint(rec.vm.endpoint) {
+      return .{ ok: false, error: strings.format("vm.endpoint '{}' uses plain HTTP to a non-loopback host; use https://", rec.vm.endpoint) }
+    }
+    if is_unsafe_plaintext_endpoint(rec.vm.spaces_endpoint) {
+      return .{ ok: false, error: strings.format("vm.spaces_endpoint '{}' uses plain HTTP to a non-loopback host; use https://", rec.vm.spaces_endpoint) }
+    }
+    for p in rec.provisioners {
+      if has_control_byte(p.name) || has_control_byte(p.dst) || has_control_byte(p.version) {
+        return .{ ok: false, error: "vm provisioner contains control characters or newlines" }
+      }
+      for kv in p.env {
+        if !is_valid_ident_key(kv.key) {
+          return .{ ok: false, error: strings.format("invalid provisioner env key '{}'", kv.key) }
+        }
+      }
     }
     if rec.target == "gcp_image" && rec.vm.project.len == 0 {
       return .{ ok: false, error: "target = gcp_image requires `vm.project`" }
@@ -782,6 +878,66 @@ fn decode_recipe(root: *const dcf.Value) LoadRecipeResult in region {
   }
 
   return .{ recipe: rec, ok: true }
+}
+
+fn has_control_byte(s: str) bool {
+  for ch in s {
+    if ch < 0x20 || ch == 0x7F { return true }
+  }
+  return false
+}
+
+fn is_valid_ident_key(k: str) bool {
+  if k.len == 0 { return false }
+  c0 := k[0]
+  if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_') { return false }
+  for i in 1..k.len {
+    c := k[i]
+    if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { return false }
+  }
+  return true
+}
+
+pub fn is_safe_recipe_name(name: str) bool {
+  if name.len == 0 || name.len > 128 { return false }
+  if name[0] == '.' { return false }
+  for i in 0..name.len {
+    c := name[i]
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+    if !ok { return false }
+    if c == '.' && i + 1 < name.len && name[i + 1] == '.' { return false }
+  }
+  return true
+}
+
+fn is_loopback_host(host: str) bool {
+  if host == "localhost" || strings.starts_with(host, "localhost:") { return true }
+  if host == "127.0.0.1" || strings.starts_with(host, "127.0.0.1:") { return true }
+  if host == "[::1]" || strings.starts_with(host, "[::1]:") { return true }
+  return false
+}
+
+fn is_unsafe_plaintext_endpoint(url: str) bool {
+  if url.len < 7 { return false }
+  if !strings.equal_ascii_fold(url[..7], "http://") { return false }
+  rest := url[7..]
+  slash := strings.find_byte(rest, '/') catch rest.len
+  host := rest[..slash]
+  return !is_loopback_host(host)
+}
+
+fn validate_copy_step(stages: []const StageSpec, stage_idx: usize, stage_name: str, c: *const CopyStepSpec) str in region {
+  if has_control_byte(c.src) || has_control_byte(c.dst) || has_control_byte(c.from) || has_control_byte(c.chown) {
+    return strings.format("stage '{}' copy step contains control characters or newlines", stage_name)
+  }
+  if c.from.len == 0 { return "" }
+  for ch in c.from {
+    if ch == ':' || ch == '/' { return "" }
+  }
+  for prev in 0..stage_idx {
+    if stages[prev].name == c.from { return "" }
+  }
+  return strings.format("stage '{}' copy.from references unknown or later stage '{}'", stage_name, c.from)
 }
 
 // A DigitalOcean slug: lowercase letters then digits (`nyc3`, `fra1`).

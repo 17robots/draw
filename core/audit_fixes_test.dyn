@@ -1,0 +1,476 @@
+// Regression tests covering security, correctness, concurrency, memory, and usability fixes.
+
+use "core/crypto/ed25519"
+use "heap/encoding/base64"
+use "heap/strings"
+use "std/fs"
+use "std/testing"
+use "std/time"
+
+fn test_ssh_builder_uri_validation_and_safe_quoting() {
+  region {
+    // Reject SSH option injection, shell metacharacters, bad ports, and empty hosts.
+    bad_uris := [
+      "ssh://-oProxyCommand=id",
+      "ssh://user@-oProxyCommand=id",
+      "ssh://-evil@host",
+      "ssh://host:22;id",
+      "ssh://host:abc",
+      "ssh://host:0",
+      "ssh://host:99999",
+      "ssh://host$(id)",
+      "ssh://user@host/path",
+      "ssh://",
+      "ssh://:22",
+      "http://host",
+    ]
+    for u in bad_uris {
+      region scratch(block: 4 * 1024) {
+        t := parse_ssh_builder_uri(u)
+        testing.expect(!t.ok, strings.format("expected SSH URI rejected: {}", u))
+      }
+    }
+
+    // Valid SSH URIs (default port omitted so ~/.ssh/config works, explicit port, user@host, IPv6).
+    t1 := parse_ssh_builder_uri("ssh://builder.internal")
+    testing.expect(t1.ok && t1.host == "builder.internal" && t1.port == "", "basic ssh host")
+    t2 := parse_ssh_builder_uri("ssh://ci@10.0.0.5:2222")
+    testing.expect(t2.ok && t2.host == "ci@10.0.0.5" && t2.port == "2222", "user@host:port")
+    t3 := parse_ssh_builder_uri("ssh://ci@[::1]:2200")
+    testing.expect(t3.ok && t3.host == "ci@::1" && t3.port == "2200", "ipv6 ssh host")
+
+    // Remote script single-quotes all user-supplied values and forwards flags.
+    loaded := parse_recipe_source(
+      "name = app\ntarget = oci\nfrom = \"alpine:3.20\"\ntags = [\"reg.io/a:v1\", \"reg.io/a:v2\"]\nrun = [\"echo ok\"]\n",
+      "app.dcf",
+    )
+    testing.expect(loaded.ok, loaded.error)
+    cli_args := [KvPair{ key: "FOO", value: "$(id);echo'x'" }]
+    c_from := ["type=registry,ref=reg.io/cache"]
+    c_to := ["type=registry,ref=reg.io/cache,mode=max"]
+    opts := BuildOptions{
+      no_cache: true,
+      no_tls_verify: true,
+      force_push: true,
+      cli_args: cli_args[..],
+      cli_cache_from: c_from[..],
+      cli_cache_to: c_to[..],
+    }
+    script := render_remote_ssh_build_script(
+      "/tmp/draw-remote-1234",
+      &loaded.recipe,
+      &opts,
+      ["reg.io/a:v1", "reg.io/a:v2"],
+      ["linux/amd64"],
+    )
+    testing.expect(contains(script, "--no-cache"), "forwards --no-cache")
+    testing.expect(contains(script, "--platform 'linux/amd64'"), "single-quotes platform")
+    testing.expect(contains(script, "--build-arg 'FOO=$(id);echo'\\''x'\\'''"), "safely escapes build-arg single quotes and $(...)")
+    testing.expect(contains(script, "--cache-from 'type=registry,ref=reg.io/cache'"), "forwards cache-from")
+    testing.expect(contains(script, "--cache-to 'type=registry,ref=reg.io/cache,mode=max'"), "forwards cache-to")
+    testing.expect(contains(script, "-t 'reg.io/a:v1' -t 'reg.io/a:v2'"), "tags all tags")
+    testing.expect(contains(script, "--tls-verify=false"), "forwards --no-tls-verify on push")
+  }
+}
+
+fn test_recipe_validation_rejects_traversal_injection_and_plaintext_endpoints() {
+  region {
+    // Path traversal / unsafe recipe names.
+    bad_names := ["../evil", "a/b", ".hidden", "a\\b", "foo..bar", "foo bar", "foo\nbar"]
+    for nm in bad_names {
+      region scratch(block: 16 * 1024) {
+        src := strings.format("name = \"{}\"\ntarget = oci\nfrom = \"alpine:3.20\"\nrun = [\"echo hi\"]\n", nm)
+        r := parse_recipe_source(src, "bad.dcf")
+        testing.expect(!r.ok, strings.format("unsafe recipe name rejected: {}", nm))
+      }
+    }
+
+    // Newline injection in Containerfile single-line fields.
+    nl_from := parse_recipe_source("name = app\ntarget = oci\nfrom = \"alpine:3.20\\nRUN id\"\nrun = [\"echo hi\"]\n", "bad.dcf")
+    testing.expect(!nl_from.ok, "newline in from rejected")
+
+    nl_wd := parse_recipe_source("name = app\ntarget = oci\nfrom = \"alpine:3.20\"\nworkdir = \"/app\\nRUN id\"\nrun = [\"echo hi\"]\n", "bad.dcf")
+    testing.expect(!nl_wd.ok, "newline in workdir rejected")
+
+    nl_tag := parse_recipe_source("name = app\ntarget = oci\nfrom = \"alpine:3.20\"\ntags = [\"reg.io/app:v1\\nRUN id\"]\nrun = [\"echo hi\"]\n", "bad.dcf")
+    testing.expect(!nl_tag.ok, "newline in tag rejected")
+
+    // Invalid env / arg keys.
+    bad_env := parse_recipe_source("name = app\ntarget = oci\nfrom = \"alpine:3.20\"\nenv { \"1BAD\" = \"x\" }\nrun = [\"echo hi\"]\n", "bad.dcf")
+    testing.expect(!bad_env.ok, "invalid env key rejected")
+
+    // Invalid steps[].copy.from must be caught just like copy[].from.
+    bad_step_from := parse_recipe_source(
+      "name = app\ntarget = oci\nstages = [{ name = s1, from = \"alpine:3.20\", steps = [{ copy = { src = a, dst = b, from = nonexistent } }] }]\n",
+      "bad.dcf",
+    )
+    testing.expect(!bad_step_from.ok && contains(bad_step_from.error, "nonexistent"), "bad steps[].copy.from rejected")
+
+    // Non-loopback plaintext HTTP VM endpoints are rejected; loopback and HTTPS allowed.
+    http_remote := parse_recipe_source(
+      "name = vm1\ntarget = aws_ami\nvm { base_image = ami-123, region = us-east-1, endpoint = \"http://ec2.evil.example.com\" }\nprovisioners = [\"echo ok\"]\n",
+      "vm.dcf",
+    )
+    testing.expect(!http_remote.ok && contains(http_remote.error, "https://"), "non-loopback http:// vm.endpoint rejected")
+
+    http_local := parse_recipe_source(
+      "name = vm1\ntarget = aws_ami\nvm { base_image = ami-123, region = us-east-1, endpoint = \"http://127.0.0.1:8080\" }\nprovisioners = [\"echo ok\"]\n",
+      "vm.dcf",
+    )
+    testing.expect(http_local.ok, http_local.error)
+
+    // normalize_path_dots clamps leading .. on absolute paths.
+    testing.expect(normalize_path_dots("/../etc/passwd") == "/etc/passwd", "absolute path clamps ..")
+    testing.expect(normalize_path_dots("/a/b/../../c") == "/c", "absolute path resolves ..")
+  }
+}
+
+fn test_auth_realm_downgrade_and_header_param_parsing() {
+  region {
+    https_reg := parse_oci_ref("ghcr.io/org/app:v1", true)
+    testing.expect(https_reg.ok && https_reg.scheme == "https", "https registry")
+    testing.expect(realm_allows_credentials(&https_reg, "https://ghcr.io/token"), "https realm allowed")
+    testing.expect(!realm_allows_credentials(&https_reg, "http://ghcr.io/token"), "https -> http downgrade rejected")
+    testing.expect(!realm_allows_credentials(&https_reg, "http://127.0.0.1:5000/token"), "https -> loopback http downgrade rejected")
+
+    http_local := parse_oci_ref("127.0.0.1:5000/org/app:v1", false)
+    testing.expect(http_local.ok && http_local.scheme == "http", "loopback http registry")
+    testing.expect(realm_allows_credentials(&http_local, "http://127.0.0.1:5001/token"), "loopback http realm allowed for http registry")
+    testing.expect(!realm_allows_credentials(&http_local, "http://evil.example.com/token"), "remote http realm rejected")
+
+    // Token boundary check: must not match `myrealm="..."` when looking for `realm`.
+    hdr := "Bearer myrealm=\"https://evil.example/token\", realm=\"https://good.example/token\", service=\"reg\""
+    testing.expect(extract_auth_param(hdr, "realm") == "https://good.example/token", "extract_auth_param respects word boundaries")
+    testing.expect(extract_auth_param(hdr, "service") == "reg", "extract_auth_param finds service")
+  }
+}
+
+fn test_oci_ref_parsing_shorthands_and_tag_plus_digest() {
+  region {
+    // Tag + digest combined reference.
+    r1 := parse_oci_ref("ghcr.io/17robots/app:v1@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", true)
+    testing.expect(r1.ok, "tag@digest ok")
+    testing.expect(r1.registry == "ghcr.io" && r1.repo == "17robots/app" && r1.tag == "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "tag@digest resolves by digest")
+
+    // Bare Docker Hub official image.
+    r2 := parse_oci_ref("alpine:3.20", true)
+    testing.expect(r2.ok, "alpine:3.20 ok")
+    testing.expect(r2.registry == "registry-1.docker.io" && r2.repo == "library/alpine" && r2.tag == "3.20", "bare alpine:3.20 -> registry-1.docker.io/library/alpine")
+
+    // Org-qualified Docker Hub short image.
+    r3 := parse_oci_ref("myorg/app:v2", true)
+    testing.expect(r3.ok, "myorg/app:v2 ok")
+    testing.expect(r3.registry == "registry-1.docker.io" && r3.repo == "myorg/app" && r3.tag == "v2", "myorg/app:v2 -> registry-1.docker.io/myorg/app")
+
+    // Explicit docker.io single-segment image.
+    r4 := parse_oci_ref("docker.io/alpine:3.20", true)
+    testing.expect(r4.ok, "docker.io/alpine:3.20 ok")
+    testing.expect(r4.registry == "registry-1.docker.io" && r4.repo == "library/alpine" && r4.tag == "3.20", "docker.io/alpine -> library/alpine")
+
+    // IPv6 loopback (https when tls_verify=true, http when tls_verify=false).
+    r5 := parse_oci_ref("[::1]:5000/test/img:v1", false)
+    testing.expect(r5.ok && r5.scheme == "http" && r5.registry == "[::1]:5000" && r5.repo == "test/img", "ipv6 loopback http")
+    r5s := parse_oci_ref("[::1]:5000/test/img:v1", true)
+    testing.expect(r5s.ok && r5s.scheme == "https" && r5s.registry == "[::1]:5000" && r5s.repo == "test/img", "ipv6 loopback https")
+
+    // Control byte rejected.
+    r6 := parse_oci_ref("ghcr.io/org/app:v1\r\nX-Inject: 1", true)
+    testing.expect(!r6.ok, "CRLF in OCI ref rejected")
+  }
+}
+
+fn test_signature_cleartext_tamper_dsse_multi_sig_and_nonregular_sbom() {
+  region {
+    sc := scratch_enter("draw-sig-audit")
+    defer scratch_leave(&sc)
+
+    loaded := parse_recipe_source("name = sigapp\ntarget = oci\nfrom = \"alpine:3.20\"\nrun = [\"echo ok\"]\n", "sigapp.dcf")
+    testing.expect(loaded.ok, loaded.error)
+    res := BuildResult{
+      ok: true,
+      target: "oci",
+      primary_tag: "localhost/sigapp:v1",
+      artifact_id: "img123",
+      image_digest: TestDigest,
+      recipe_hash: loaded.recipe.recipe_hash,
+      context_hash: "1122334455667788",
+    }
+    empty_scan := PackageScan{}
+    res.sbom_path = write_sbom(&loaded.recipe, &res, &empty_scan)
+
+    k1 := ensure_signing_key("k1.key") catch {
+      testing.expect(false, "k1 keygen failed")
+      return
+    }
+    sig_path := sign_build_result("sigapp", &res, "k1.key") catch {
+      testing.expect(false, "sign_build_result failed")
+      return
+    }
+    prov_path := write_slsa_provenance("sigapp", &res, &k1) catch {
+      testing.expect(false, "write_slsa_provenance failed")
+      return
+    }
+
+    // Tamper only the cleartext `payload` JSON field (leaving `payload_b64` and `sig_b64` intact).
+    raw_sig := read_text(sig_path)
+    tampered := strings.replace(raw_sig, "\"sigapp\"", "\"evilapp\"")
+    testing.expect(tampered != raw_sig, "cleartext payload modified")
+    v_tamper := verify_signature_bytes(tampered, sig_path, k1.public_b64, false, nil)
+    testing.expect(!v_tamper.ok && contains(v_tamper.error, "tampered"), "cleartext payload tamper detected")
+
+    // Multi-signature DSSE provenance: first sig from wrong key, second sig from trusted key.
+    prov_raw := read_text(prov_path)
+    k2 := ensure_signing_key("k2.key") catch {
+      testing.expect(false, "k2 keygen failed")
+      return
+    }
+    // Inject a dummy first signature entry before the valid signature.
+    fake_sig := base64.encode_str("0000000000000000000000000000000000000000000000000000000000000000")
+    multi_prov := strings.replace(
+      prov_raw,
+      "\"signatures\": [",
+      strings.format("\"signatures\": [{{\"keyid\": \"other\", \"sig\": \"{}\"}}, ", fake_sig),
+    )
+    v_multi := verify_slsa_provenance_bytes(multi_prov, prov_path, k1.public_b64, false, nil)
+    testing.expect(v_multi.ok, v_multi.error)
+    v_wrong := verify_slsa_provenance_bytes(multi_prov, prov_path, k2.public_b64, false, nil)
+    testing.expect(!v_wrong.ok, "untrusted key still rejected in multi-sig DSSE")
+
+    // check_signed_sbom rejects non-regular files (e.g. a directory path).
+    _ = fs.make_directory_all("not-a-file") catch {}
+    verified := false
+    skipped := false
+    err := check_signed_sbom("not-a-file", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", true, nil, &verified, &skipped)
+    testing.expect(err.len > 0 && contains(err, "not a regular file"), err)
+  }
+}
+
+fn test_context_exclude_escape_glob_and_split_cmd() {
+  region {
+    sc := scratch_enter("draw-ctx-excl")
+    defer scratch_leave(&sc)
+    _ = fs.make_directory_all("sub") catch {}
+    _ = fs.make_directory_all("other") catch {}
+
+    // Output DCF outside context_dir must return "" (never exclude an unrelated relative path).
+    testing.expect(context_relative_exclude("sub", "other/out.dcf") == "", "sibling path not excluded")
+    testing.expect(context_relative_exclude("sub/", "sub/out.dcf") == "out.dcf", "trailing slash handled")
+    testing.expect(context_relative_exclude("sub", "sub/../other/out.dcf") == "", ".. escape not excluded")
+    testing.expect(context_relative_exclude(sc.dir, "./sub/out.dcf") == "sub/out.dcf", "mixed abs ctx + rel exclude")
+    testing.expect(context_relative_exclude(".", strings.format("{}/sub/out.dcf", sc.dir)) == "sub/out.dcf", "mixed rel ctx + abs exclude")
+    // Symlinked context_dir alias (models macOS /var -> /private/var).
+    _ = fs.symbolic_link("sub", "sub-link") catch {}
+    testing.expect(context_relative_exclude("sub-link", "sub/out.dcf") == "out.dcf", "symlinked ctx matches real exclude")
+    testing.expect(context_relative_exclude("sub", "sub-link/out.dcf") == "out.dcf", "real ctx matches symlinked exclude")
+
+    // escape_glob escapes leading '#'.
+    testing.expect(escape_glob("#notes.txt") == "\\#notes.txt", "leading # escaped")
+    testing.expect(escape_glob("dir/#file[1].txt") == "dir/#file\\[1\\].txt", "brackets escaped")
+
+    // split_cmd_string preserves quoted empty string args and escaped spaces.
+    parts := split_cmd_string("app --prefix '' --suffix \"\" my\\ file.txt")
+    testing.expect(parts.len == 6, "6 tokens preserved")
+    testing.expect(parts[0] == "app" && parts[1] == "--prefix" && parts[2] == "" && parts[3] == "--suffix" && parts[4] == "" && parts[5] == "my file.txt", "empty quoted args and escaped space")
+  }
+}
+
+fn test_containerfile_global_args_spaces_and_multiline_run() {
+  region {
+    src := "name = cf-edge\ntarget = oci\nargs { VER = \"1.2.3\" }\nstages = [\n  {\n    name = build\n    from = \"alpine:3.20\"\n    copy = [{ src = \"my dir/file.txt\", dst = \"/out dir/file.txt\" }]\n    run = [\"echo a\\necho b\"]\n  }\n  {\n    name = runtime\n    from = \"alpine:3.20\"\n    run = [\"echo $VER\"]\n  }\n]\n"
+    loaded := parse_recipe_source(src, "cf.dcf")
+    testing.expect(loaded.ok, loaded.error)
+    cf := render_containerfile(&loaded.recipe, "abcdef0123456789", &BuildOptions{})
+    testing.expect(contains(cf, "ARG VER=1.2.3\nFROM alpine:3.20 AS build"), "global ARG emitted before first FROM")
+    testing.expect(contains(cf, "COPY [\"my dir/file.txt\", \"/out dir/file.txt\"]"), "JSON-array COPY for paths with spaces")
+    testing.expect(contains(cf, "RUN echo a \\\necho b\n"), "multi-line RUN uses backslash continuation")
+  }
+}
+
+fn test_vm_provisioner_escaping_missing_file_and_spdx_format() {
+  region {
+    sc := scratch_enter("draw-vm-audit")
+    defer scratch_leave(&sc)
+
+    // VM provisioner safely single-quotes env values, dst paths, and from_oci.
+    src := "name = vm-sec\ntarget = qemu\nvm { base_image = base.qcow2, from_oci = \"reg.io/app:v1\" }\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent, version = \"0.5.0\" }\n  { kind = shell, inline = \"echo hi\", env = { SECRET = \"$(id);$HOME'q'\" } }\n]\n"
+    loaded := parse_recipe_source(src, "vm.dcf")
+    testing.expect(loaded.ok, loaded.error)
+    script := render_vm_provision_script(&loaded.recipe)
+    testing.expect(contains(script, "export SECRET='$(id);$HOME'\\''q'\\'''"), "env value single-quoted without expansion")
+    testing.expect(contains(script, "dnf install -y podman"), "multi-distro podman install")
+    testing.expect(contains(script, "install -m 0755"), "desk_agent actually installs binary")
+
+    // Missing `kind = file` source fails preflight loudly.
+    fsrc := "name = vm-miss\ntarget = qemu\nvm { base_image = base.qcow2 }\nprovisioners = [{ kind = file, src = does-not-exist.conf, dst = /etc/app.conf }]\n"
+    floaded := parse_recipe_source(fsrc, "vm-miss.dcf")
+    testing.expect(floaded.ok, floaded.error)
+    ferr := check_vm_file_provisioners(&floaded.recipe)
+    testing.expect(ferr.len > 0 && contains(ferr, "does-not-exist.conf"), "missing file provisioner rejected")
+
+    // SPDX 2.3 checksumValue is a valid 64-hex SHA256 and BUILD_TOOL_OF points stage -> artifact.
+    oci_r := parse_recipe_source("name = spdx-ok\ntarget = oci\nfrom = \"alpine:3.20\"\nrun = [\"echo ok\"]\n", "spdx.dcf")
+    testing.expect(oci_r.ok, oci_r.error)
+    br := BuildResult{ ok: true, target: "oci", primary_tag: "localhost/spdx:v1", artifact_id: "id1", recipe_hash: oci_r.recipe.recipe_hash, context_hash: "0011223344556677" }
+    empty_scan2 := PackageScan{}
+    sbom_p := write_sbom(&oci_r.recipe, &br, &empty_scan2)
+    sbom := read_text(sbom_p)
+    testing.expect(contains(sbom, "{\"spdxElementId\":\"SPDXRef-Stage-0\",\"relationshipType\":\"BUILD_TOOL_OF\",\"relatedSpdxElement\":\"SPDXRef-Artifact\"}"), "SPDX BUILD_TOOL_OF direction")
+    testing.expect(!contains(sbom, strings.format("\"checksumValue\":\"{}\"", oci_r.recipe.recipe_hash)), "checksumValue is full 64-hex SHA256, not 16-hex short hash")
+
+    // prune_draw_dir removes .Containerfile.dockerignore, *-seed/, *-seed.iso, *-serial.log, *.partial.
+    _ = fs.make_directory_all(".draw/myvm-seed") catch {}
+    _ = fs.write_text(".draw/myvm-seed/user-data", "cloud-config") catch {}
+    _ = fs.write_text(".draw/app.Containerfile.dockerignore", ".git\n") catch {}
+    _ = fs.write_text(".draw/myvm-seed.iso", "iso") catch {}
+    _ = fs.write_text(".draw/myvm-serial.log", "log") catch {}
+    _ = fs.write_text(".draw/disk.qcow2.partial", "partial") catch {}
+    pr := prune_draw_dir(".draw", 10, false)
+    testing.expect(pr.files_removed >= 5, "all temporary draw artifacts pruned")
+    testing.expect(!fs.exists(".draw/myvm-seed"), "seed dir pruned")
+    testing.expect(!fs.exists(".draw/app.Containerfile.dockerignore"), "dockerignore pruned")
+    testing.expect(!fs.exists(".draw/myvm-seed.iso"), "seed iso pruned")
+    testing.expect(!fs.exists(".draw/myvm-serial.log"), "serial log pruned")
+    testing.expect(!fs.exists(".draw/disk.qcow2.partial"), "partial file pruned")
+  }
+}
+
+fn test_dockerfile_import_order_global_args_and_features() {
+  region {
+    df := "ARG BASE_TAG=3.20\nFROM --platform=linux/amd64 alpine:${BASE_TAG} AS build\nENV FOO=1 BAR=\"hello world\"\nCOPY [\"a.txt\", \"/work/a.txt\"]\nRUN echo step1 \\\n  # comment inside continuation\n  && echo step2\nCOPY b.txt /work/b.txt\nRUN echo step3\nHEALTHCHECK --interval=10s --timeout=3s --retries=5 CMD wget -qO- http://127.0.0.1/\nEXPOSE 8080/tcp\n"
+    out := convert_dockerfile_to_dcf(df, "edge-import", "")
+    testing.expect(contains(out, "args {\n  BASE_TAG = \"3.20\"\n}"), "global ARG preserved")
+    testing.expect(contains(out, "platforms = [\"linux/amd64\"]"), "FROM --platform preserved")
+    testing.expect(contains(out, "FOO = \"1\"") && contains(out, "BAR = \"hello world\""), "multi-pair ENV preserved")
+    testing.expect(contains(out, "steps = ["), "interleaved COPY/RUN uses ordered steps")
+    testing.expect(contains(out, "healthcheck {"), "HEALTHCHECK preserved")
+
+    // Must parse as a valid draw recipe AND preserve exact COPY -> RUN -> COPY -> RUN order!
+    loaded := parse_recipe_source(out, "edge.dcf")
+    testing.expect(loaded.ok, loaded.error)
+    cf := render_containerfile(&loaded.recipe, "1122334455667788", &BuildOptions{})
+    p1 := strings.find(cf, "COPY a.txt /work/a.txt") catch 999999
+    p2 := strings.find(cf, "RUN echo step1") catch 999999
+    p3 := strings.find(cf, "COPY b.txt /work/b.txt") catch 999999
+    p4 := strings.find(cf, "RUN echo step3") catch 999999
+    testing.expect(p1 < p2 && p2 < p3 && p3 < p4, "exact COPY/RUN interleaving preserved through round-trip")
+  }
+}
+
+fn test_bake_loader_gcp_name_and_spaces_helpers() {
+  region {
+    sc := scratch_enter("draw-bake-misc")
+    defer scratch_leave(&sc)
+
+    // Bake supports DCF `extend` via fs_loader_fn.
+    _ = fs.write_text("base.dcf", "name = demo-bake\ntargets {\n  a { recipe = \"a.dcf\" }\n}\n") catch {}
+    bake_src := "extend \"base.dcf\"\ntargets {\n  b { recipe = \"b.dcf\", depends_on = [\"a\"] }\n}\n"
+    b := parse_bake_source(bake_src, "bake.dcf")
+    testing.expect(b.ok, b.error)
+    testing.expect(b.bake.targets.len == 2, "bake loaded extended targets")
+
+    // gcp_resource_name produces RFC 1035 compliant names.
+    testing.expect(gcp_resource_name("My_App.01") == "my-app-01", "lowercase and hyphens")
+    testing.expect(gcp_resource_name("123app") == "d123app", "leading digit prefixed")
+    long_nm := gcp_resource_name("a-very-long-recipe-name-that-exceeds-sixty-three-characters-easily-123456")
+    testing.expect(long_nm.len <= 63 && long_nm[long_nm.len - 1] != '-', "clamped to <= 63 chars with no trailing hyphen")
+
+    // Spaces endpoint with path prefix & XML escaping.
+    sapi := SpacesApi{
+      endpoint: "https://storage.internal:9000/s3-prefix",
+      region: "nyc3",
+      bucket: "mybucket",
+      access_key: "k",
+      secret_key: "s",
+    }
+    testing.expect(spaces_origin(sapi.endpoint) == "https://storage.internal:9000", "spaces_origin strips path prefix")
+    testing.expect(spaces_object_path(&sapi, "draw/img.qcow2") == "/s3-prefix/mybucket/draw/img.qcow2", "spaces_object_path keeps endpoint prefix")
+    testing.expect(xml_escape("\"a&b<c>\"") == "\"a&amp;b&lt;c&gt;\"", "xml_escape escapes special chars")
+  }
+}
+
+fn test_qemu_explicit_disk_size_resizes_disk() {
+  region {
+    sc := scratch_enter("draw-qemu-resize")
+    defer scratch_leave(&sc)
+    dir := sc.dir
+    _ = fs.make_directory_all(strings.format("{}/bin", dir)) catch {}
+    log := strings.format("{}/qemu-img.log", dir)
+    // Append-mode stub so both `create` and `resize` invocations are recorded.
+    stub := strings.format("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = create ]; then\n  for a in \"$@\"; do last=\"$a\"; done\n  printf 'QFI\\373stub-overlay' > \"$last\"\nfi\n", log)
+    testing.expect(write_stub_tool(strings.format("{}/bin/qemu-img", dir), stub), "stub written")
+    base := strings.format("{}/base.qcow2", dir)
+    out := strings.format("{}/disk.qcow2", dir)
+    _ = fs.write_text(base, "QFI\xfbbase") catch {}
+
+    r := qemu_recipe("qemu-sz", base, out, ", disk_size = 40GiB")
+    testing.expect(r.vm.disk_size_explicit, "explicit disk_size tracked")
+    opts := BuildOptions{ vm_tool_path: strings.format("{}/bin", dir) }
+    res := build_vm_recipe(&r, &opts)
+    testing.expect(res.ok, res.error)
+    calls := read_text(log)
+    testing.expect(contains(calls, "create -f qcow2"), "create called")
+    testing.expect(contains(calls, "resize ") && contains(calls, " 40G"), "resize called with 40G")
+  }
+}
+
+fn test_aws_session_token_block_device_zone_and_userdata_limit() {
+  region {
+    sc := scratch_enter("draw-aws-extra")
+    defer scratch_leave(&sc)
+
+    // Oversized UserData (> 16 KiB) fails cleanly before making any network call.
+    big := strings.make_builder(17000)
+    for _ in 0..17000 { strings.push_byte(&big, 'A') }
+    src_big := strings.format(
+      "name = aws-big\ntarget = aws_ami\nvm {{ base_image = ami-1, region = us-east-1, endpoint = \"http://127.0.0.1:1\" }}\nprovisioners = [\"{}\"]\n",
+      strings.text(&big),
+    )
+    loaded_big := parse_recipe_source(src_big, "aws-big.dcf")
+    testing.expect(loaded_big.ok, loaded_big.error)
+    api_big := AwsApi{ endpoint: loaded_big.recipe.vm.endpoint, region: "us-east-1", access_key: "AKIAMOCK", secret_key: "SECRET" }
+    res_big := bake_aws_ami(&loaded_big.recipe, &BuildOptions{}, &api_big, render_vm_provision_script(&loaded_big.recipe), "ctx0", "worker")
+    testing.expect(!res_big.ok && contains(res_big.error, "16 KiB"), res_big.error)
+
+    // Live mock EC2: verify BlockDeviceMapping, Placement.AvailabilityZone, and session_token.
+    m := #alloc(MockCloud)
+    t := mock_start("aws-ok", m)
+    testing.expect(t != nil, "mock cloud started")
+    if t == nil { return }
+    src := strings.format(
+      "name = aws-sts\ntarget = aws_ami\nvm {{ base_image = ami-base, region = us-east-1, zone = us-east-1b, disk_size = 30GiB, endpoint = \"http://127.0.0.1:{}\" }}\nprovisioners = [\"echo ok\"]\n",
+      m.port,
+    )
+    loaded := parse_recipe_source(src, "aws-sts.dcf")
+    testing.expect(loaded.ok, loaded.error)
+    opts := fast_cloud_opts(5 * time.Second)
+    api := AwsApi{
+      endpoint: loaded.recipe.vm.endpoint,
+      region: "us-east-1",
+      access_key: "AKIAMOCK",
+      secret_key: "SECRET",
+      session_token: "TOK-STS-123",
+    }
+    res := bake_aws_ami(&loaded.recipe, &opts, &api, render_vm_provision_script(&loaded.recipe), "ctx0", "worker")
+    log := mock_stop(m, t)
+    testing.expect(res.ok, res.error)
+    testing.expect(contains(log, "BlockDeviceMapping.1.Ebs.VolumeSize=30"), "explicit disk_size sent as BlockDeviceMapping")
+    testing.expect(contains(log, "Placement.AvailabilityZone=us-east-1b"), "vm.zone sent as AvailabilityZone")
+
+    // Live mock GCP: verify networkInterfaces and diskSizeGb are sent on instance creation.
+    mg := #alloc(MockCloud)
+    tg := mock_start("gcp-ok", mg)
+    testing.expect(tg != nil, "mock gcp started")
+    if tg == nil { return }
+    gsrc := strings.format(
+      "name = gcp-net\ntarget = gcp_image\nvm {{ base_image = \"projects/debian-cloud/global/images/family/debian-12\", project = \"mock-proj\", zone = us-central1-a, disk_size = 25GiB, endpoint = \"http://127.0.0.1:{}\" }}\nprovisioners = [\"echo ok\"]\n",
+      mg.port,
+    )
+    gloaded := parse_recipe_source(gsrc, "gcp-net.dcf")
+    testing.expect(gloaded.ok, gloaded.error)
+    gres := bake_gcp_image(&gloaded.recipe, &opts, "ya29.mock", render_vm_provision_script(&gloaded.recipe), "ctx0", "worker")
+    glog := mock_stop(mg, tg)
+    testing.expect(gres.ok, gres.error)
+    testing.expect(contains(glog, "\"networkInterfaces\""), "GCP instance includes networkInterfaces")
+    testing.expect(contains(glog, "\"diskSizeGb\":\"25\""), "GCP boot disk includes diskSizeGb")
+  }
+}

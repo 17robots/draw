@@ -6,6 +6,7 @@ use "core/slice"
 use "core/sort"
 use "heap/strings"
 use "std/fs"
+use "std/process"
 use "std/time"
 use kit "../deps/kit"
 
@@ -19,10 +20,21 @@ pub fn sha256_hex(data: []const u8) str in region {
 
 /// `n` random bytes as hex, for names of temporary files that must not collide or be guessed.
 pub fn random_hex(n: usize) str in region {
+  if n == 0 { return "" }
   return kit.random_hex(n) catch {
     // No OS randomness: the clock still keeps concurrent builds apart.
     t := time.monotonic_now()
-    return kit.sha256_hex(strings.format("{}-{}", t.seconds, t.nanoseconds))[..n * 2]
+    want := n * 2
+    b := strings.make_builder(want)
+    ctr: usize = 0
+    for strings.text(&b).len < want {
+      h := kit.sha256_hex(strings.format("{}-{}-{}", t.seconds, t.nanoseconds, ctr))
+      rem := want - strings.text(&b).len
+      take := if rem < h.len { rem } else { h.len }
+      strings.push(&b, h[..take])
+      ctr += 1
+    }
+    return strings.text(&b)
   }
 }
 
@@ -325,6 +337,15 @@ fn is_excluded(rules: []const IgnoreRule, segs: []const str) bool {
   return excluded
 }
 
+// Fast-path exclusion check used when no `!` negation rules exist: since ancestors were already
+// checked before descending, only the full segment path needs to be tested against each rule.
+fn is_excluded_leaf(rules: []const IgnoreRule, segs: []const str) bool {
+  for i in 0..rules.len {
+    if match_segments(rules[i].segs, segs) { return true }
+  }
+  return false
+}
+
 fn normalize_rel_path(p: str) str {
   out := p
   for strings.starts_with(out, "./") {
@@ -338,7 +359,7 @@ fn escape_glob(s: str) str in region {
   needs := false
   for i in 0..s.len {
     c := s[i]
-    if c == '*' || c == '?' || c == '[' || c == ']' || c == '\\' || (c == '!' && i == 0) {
+    if c == '*' || c == '?' || c == '[' || c == ']' || c == '\\' || ((c == '!' || c == '#') && i == 0) {
       needs = true
       break
     }
@@ -347,7 +368,7 @@ fn escape_glob(s: str) str in region {
   b := strings.make_builder(s.len + 4)
   for i in 0..s.len {
     c := s[i]
-    if c == '*' || c == '?' || c == '[' || c == ']' || c == '\\' || (c == '!' && i == 0) {
+    if c == '*' || c == '?' || c == '[' || c == ']' || c == '\\' || ((c == '!' || c == '#') && i == 0) {
       strings.push_byte(&b, '\\')
     }
     strings.push_byte(&b, c)
@@ -398,18 +419,58 @@ pub fn load_ignore_patterns(context_dir: str, extra: []const str) []str in regio
   return list[..]
 }
 
+fn resolve_for_compare(p: str, cwd: str) str in region {
+  s := strings.trim(p)
+  if s.len == 0 { return "" }
+  if s[0] == '/' {
+    norm := normalize_path_dots(s)
+    for norm.len > 1 && norm[norm.len - 1] == '/' { norm = norm[..norm.len - 1] }
+    return norm
+  }
+  if cwd.len > 0 && cwd[0] == '/' {
+    joined := if s == "." { cwd } else { strings.format("{}/{}", cwd, s) }
+    norm := normalize_path_dots(joined)
+    for norm.len > 1 && norm[norm.len - 1] == '/' { norm = norm[..norm.len - 1] }
+    return norm
+  }
+  norm := normalize_path_dots(s)
+  for norm.len > 1 && norm[norm.len - 1] == '/' { norm = norm[..norm.len - 1] }
+  return norm
+}
+
 /// `exclude_path` (e.g. the emitted output DCF) relative to `context_dir`, or "" when it is not inside it.
-pub fn context_relative_exclude(context_dir: str, exclude_path: str) str {
-  ex := normalize_rel_path(exclude_path)
-  if ex.len == 0 { return "" }
-  ctx_norm := normalize_rel_path(context_dir)
-  if ctx_norm.len > 0 && ctx_norm != "." {
-    if ex.len > ctx_norm.len && strings.starts_with(ex, ctx_norm) && ex[ctx_norm.len] == '/' {
-      return ex[ctx_norm.len + 1..]
+pub fn context_relative_exclude(context_dir: str, exclude_path: str) str in region {
+  if strings.trim(exclude_path).len == 0 { return "" }
+  cwd := process.current_directory() catch ""
+  ctx_abs := resolve_for_compare(if strings.trim(context_dir).len > 0 { context_dir } else { "." }, cwd)
+  ex_abs := resolve_for_compare(exclude_path, cwd)
+  if ctx_abs.len == 0 || ex_abs.len == 0 { return "" }
+  if ctx_abs == "/" {
+    if ex_abs.len > 1 && ex_abs[0] == '/' { return ex_abs[1..] }
+    return ""
+  }
+  if ctx_abs == "." {
+    if ex_abs[0] == '/' || ex_abs == "." || ex_abs == ".." || strings.starts_with(ex_abs, "../") { return "" }
+    return ex_abs
+  }
+  if ex_abs.len > ctx_abs.len && strings.starts_with(ex_abs, ctx_abs) && ex_abs[ctx_abs.len] == '/' {
+    return ex_abs[ctx_abs.len + 1..]
+  }
+  // Fallback for symlinked ancestors (e.g. macOS `/var` -> `/private/var`): walk ancestor prefixes
+  // of `ex_abs` and match against `context_dir`'s `(device, inode)`.
+  ctx_meta := fs.metadata(ctx_abs) catch { return "" }
+  i := ex_abs.len
+  for i > 0 {
+    i -= 1
+    if ex_abs[i] != '/' { continue }
+    prefix := if i == 0 { "/" } else { ex_abs[..i] }
+    if i + 1 >= ex_abs.len { continue }
+    m := fs.metadata(prefix) catch { continue }
+    if m.device == ctx_meta.device && m.inode == ctx_meta.inode {
+      return ex_abs[i + 1..]
     }
   }
-  if ex[0] == '/' || strings.starts_with(ex, "../") { return "" }
-  return ex
+  return ""
 }
 
 /// The complete ignore list for a build context: draw's built-in excludes, the emitted output DCF,
@@ -507,13 +568,14 @@ fn pack_u64_le(dst: []u8, v: u64) {
 }
 
 fn hash_file_meta(st: *sha256.State, meta: *const fs.Metadata) {
-  buf: [48]u8
+  buf: [56]u8
   pack_u64_le(buf[0..8], meta.size)
   pack_u64_le(buf[8..16], meta.inode)
-  pack_u64_le(buf[16..24], meta.mode)
-  pack_u64_le(buf[24..32], #cast(u64, meta.modified_seconds))
-  pack_u64_le(buf[32..40], #cast(u64, meta.changed_seconds))
-  pack_u64_le(buf[40..48], (#cast(u64, meta.modified_nanoseconds) << 32) | #cast(u64, meta.changed_nanoseconds))
+  pack_u64_le(buf[16..24], meta.device)
+  pack_u64_le(buf[24..32], meta.mode)
+  pack_u64_le(buf[32..40], #cast(u64, meta.modified_seconds))
+  pack_u64_le(buf[40..48], #cast(u64, meta.changed_seconds))
+  pack_u64_le(buf[48..56], (#cast(u64, meta.modified_nanoseconds) << 32) | #cast(u64, meta.changed_nanoseconds))
   sha256.update(st, buf[..])
 }
 
@@ -573,7 +635,7 @@ fn walk_context_dir(
         fill_segments_overflow(rel, &seg_overflow)
         break seg_overflow[..]
       }
-      excluded := is_excluded(rules, segs)
+      excluded := if has_negations { is_excluded(rules, segs) } else { is_excluded_leaf(rules, segs) }
       meta := fs.link_metadata(full) catch {
         if !excluded {
           if sink.mode == WalkModeEntries {

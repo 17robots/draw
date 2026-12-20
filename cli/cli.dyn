@@ -1,6 +1,7 @@
 // Draw CLI: DCF-native container & golden VM image baker (Dockerfile + Packer replacement).
 // Entry point, command dispatch, usage/completions, schema installation, and CLI flag helpers.
 
+use "core/parse"
 use "heap/strings"
 use "std/console"
 use core "../core"
@@ -32,7 +33,9 @@ pub fn run(args: []const str) i32 in region {
     return kit.run_self_update("17robots/draw", "draw", core.draw_version(), SelfUpdateMinSigned, rest, "")
   }
   if cmd == "schemas" { return cmd_schemas(rest) }
-  ensure_draw_schemas()
+  if !want_help(rest) {
+    ensure_draw_schemas()
+  }
   return case cmd {
     "init" => cmd_init(rest)
     "import" => cmd_import(rest)
@@ -60,17 +63,17 @@ fn print_usage() {
   console.println("")
   console.println("Usage:")
   console.println("  draw init     [image.dcf] [--target oci|aws_ami|gcp_image|qemu|do_image]  Scaffold a starter recipe")
-  console.println("  draw import   <Dockerfile> [-o image.dcf] [--name NAME]          Convert Dockerfile to image.dcf")
+  console.println("  draw import   <Dockerfile> [-o|--out image.dcf] [--name NAME]    Convert Dockerfile to image.dcf")
   console.println("  draw schemas  [DIR]                                              Install DCF schemas for dcf lsp")
   console.println("  draw validate <image.dcf>                                        Validate recipe & stage graph")
-  console.println("  draw render   <image.dcf>                                        Print compiled Containerfile / cloud-init")
-  console.println("  draw build    <image.dcf> [--arg K=V] [--platform P] [--cache-from C] [--cache-to C] [--sign] [--key K] [--push] [--no-cache] [--dry-run] [--allow-unenforced-policy]")
-  console.println("  draw bake     [bake.dcf] [--target NAME] [--push] [--sign] [--dry-run]  Build multiple recipes in parallel waves")
-  console.println("  draw sign     <image.dcf> [--key PATH] [--push]                  Sign the built image's digest & DSSE SLSA v1.0 provenance")
-  console.println("  draw verify   <sig|slsa.intoto.json|image> --pub KEY [--provenance] [--skip-sbom]  Verify Ed25519 signature / DSSE SLSA v1.0")
-  console.println("  draw sbom     <image.dcf> [--out FILE] [--push] [--deny-pkg P] [--max-components N]  CycloneDX 1.5 SBOM & policy gate")
+  console.println("  draw render   <image.dcf> [build flags] [--no-context-hash]      Print compiled Containerfile / cloud-init")
+  console.println("  draw build    <image.dcf> [--arg K=V] [--platform P] [--cache-from C] [--cache-to C] [--sign] [--key K] [--push] [--no-cache] [--no-tls-verify] [--timeout S] [--verbose] [--dry-run] [--allow-unenforced-policy]")
+  console.println("  draw bake     [bake.dcf] [--target NAME] [build flags]           Build multiple recipes in parallel waves")
+  console.println("  draw sign     <image.dcf> [--key PATH] [--push] [--no-tls-verify]  Sign the built image's digest & DSSE SLSA v1.0 provenance")
+  console.println("  draw verify   <sig|slsa.intoto.json|image> --pub KEY [--provenance] [--skip-sbom] [--no-tls-verify]  Verify Ed25519 signature / DSSE SLSA v1.0")
+  console.println("  draw sbom     <image.dcf> [-o|--out FILE] [--push] [--deny-pkg P] [--max-components N] [--require-packages]  CycloneDX 1.5 SBOM & policy gate")
   console.println("  draw prune    [--keep 20] [--images]                             Clean stale .draw scratch files & history")
-  console.println("  draw watch    <image.dcf> [--interval MS] [--push] [--emit-dcf PATH] [--once]")
+  console.println("  draw watch    <image.dcf> [--interval MS] [build flags] [--once]")
   console.println("  draw inspect  <image.dcf> [build flags]                          Show hashes & cache status")
   console.println("  draw history                                                     Show past builds (.draw/history.log)")
   console.println("  draw completions <bash|zsh|fish>                                 Print shell tab-completion script")
@@ -102,6 +105,8 @@ fn cmd_completions(args: []const str) i32 {
       .{ name: "help", desc: "Show help" },
     ],
     flags: [
+      "-h",
+      "--help",
       "--target",
       "-o",
       "--out",
@@ -124,6 +129,10 @@ fn cmd_completions(args: []const str) i32 {
       "--allow-unenforced-policy",
       "--no-tls-verify",
       "--no-inspect",
+      "--no-context-hash",
+      "--timeout",
+      "-v",
+      "--verbose",
       "--deny-pkg",
       "--max-components",
       "--require-packages",
@@ -138,21 +147,89 @@ fn cmd_completions(args: []const str) i32 {
   return kit.run_completions_cmd(&spec, args)
 }
 
+fn want_help(args: []const str) bool {
+  for a in args {
+    if a == "--" { break }
+    if a == "-h" || a == "--help" { return true }
+  }
+  return false
+}
+
+fn in_str_list(items: []const str, target: str) bool {
+  for s in items {
+    if s == target { return true }
+  }
+  return false
+}
+
+// Validates all CLI flags in `args` before `--`: rejects unknown `-flags` and value flags with
+// missing values. Returns "" when valid, else an error message.
+fn validate_flags(cmd: str, args: []const str, bool_flags: []const str, val_flags: []const str) str in region {
+  i: usize = 0
+  for i < args.len {
+    a := args[i]
+    if a == "--" { break }
+    if a.len == 0 || a[0] != '-' || a == "-" {
+      i += 1
+      continue
+    }
+    eq := strings.find_byte(a, '=') catch a.len
+    if eq < a.len {
+      name := a[..eq]
+      if in_str_list(val_flags, name) {
+        i += 1
+        continue
+      }
+      if in_str_list(bool_flags, name) {
+        return strings.format("draw {}: flag '{}' does not take a value", cmd, name)
+      }
+      return strings.format("draw {}: unknown flag '{}'", cmd, name)
+    }
+    if in_str_list(bool_flags, a) {
+      i += 1
+      continue
+    }
+    if in_str_list(val_flags, a) {
+      if i + 1 >= args.len {
+        return strings.format("draw {}: flag '{}' requires a value", cmd, a)
+      }
+      i += 2
+      continue
+    }
+    return strings.format("draw {}: unknown flag '{}'", cmd, a)
+  }
+  return ""
+}
+
 fn flag_or(args: []const str, flag: str, fallback: str) str {
   v := kit.find_flag(args, flag)
   return if v.len > 0 { v } else { fallback }
 }
 
 fn is_value_flag(arg: str) bool {
-  return arg == "--target" || arg == "-o" || arg == "--out" || arg == "--keep" || arg == "--arg" || arg == "--secret" || arg == "--emit-dcf" || arg == "--name" || arg == "--interval" || arg == "--platform" || arg == "--cache-from" || arg == "--cache-to" || arg == "--key" || arg == "--pub" || arg == "--builder" || arg == "--deny-pkg" || arg == "--max-components"
+  return arg == "--target" || arg == "-o" || arg == "--out" || arg == "--keep" || arg == "--arg" || arg == "--secret" || arg == "--emit-dcf" || arg == "--name" || arg == "--interval" || arg == "--platform" || arg == "--cache-from" || arg == "--cache-to" || arg == "--key" || arg == "--pub" || arg == "--builder" || arg == "--deny-pkg" || arg == "--max-components" || arg == "--timeout"
 }
 
 fn collect_multi_flag(args: []const str, flag: str) []str in region {
   out: [..]str
   i: usize = 0
   for i < args.len {
-    if args[i] == flag && i + 1 < args.len {
-      raw := args[i + 1]
+    a := args[i]
+    if a == "--" { break }
+    raw: str = ""
+    matched := false
+    if a == flag && i + 1 < args.len {
+      raw = args[i + 1]
+      matched = true
+      i += 2
+    } else if a.len > flag.len + 1 && strings.starts_with(a, flag) && a[flag.len] == '=' {
+      raw = a[flag.len + 1..]
+      matched = true
+      i += 1
+    } else {
+      i += 1
+    }
+    if matched {
       // Also support comma-separated values for --platform linux/amd64,linux/arm64
       if flag == "--platform" {
         pos: usize = 0
@@ -162,67 +239,59 @@ fn collect_multi_flag(args: []const str, flag: str) []str in region {
           if end > pos { #push(&out, raw[pos..end]) }
           pos = end + 1
         }
-      } else {
+      } else if raw.len > 0 {
         #push(&out, raw)
       }
-      i += 2
-      continue
     }
-    i += 1
   }
   return out[..]
 }
 
 fn first_positional(args: []const str) str {
   i: usize = 0
+  after_dd := false
   for i < args.len {
-    if is_value_flag(args[i]) {
-      i += 2
-      continue
-    }
-    if strings.starts_with(args[i], "--") || strings.starts_with(args[i], "-") {
+    a := args[i]
+    if after_dd { return a }
+    if a == "--" {
+      after_dd = true
       i += 1
       continue
     }
-    return args[i]
+    if is_value_flag(a) {
+      i += 2
+      continue
+    }
+    if strings.starts_with(a, "-") && a.len > 1 {
+      i += 1
+      continue
+    }
+    return a
   }
   return ""
 }
 
 fn collect_cli_args(args: []const str) []core.KvPair in region {
   list: [..]core.KvPair
-  i: usize = 0
-  for i < args.len {
-    if args[i] == "--arg" && i + 1 < args.len {
-      c := strings.cut(args[i + 1], "=")
-      if c.found && c.before.len > 0 {
-        #push(&list, .{ key: c.before, value: c.after })
-      }
-      i += 2
-      continue
+  vals := collect_multi_flag(args, "--arg")
+  for raw in vals {
+    c := strings.cut(raw, "=")
+    if c.found && c.before.len > 0 {
+      #push(&list, .{ key: c.before, value: c.after })
     }
-    i += 1
   }
   return list[..]
 }
 
 fn collect_cli_secrets(args: []const str) []str in region {
-  list: [..]str
-  i: usize = 0
-  for i < args.len {
-    if args[i] == "--secret" && i + 1 < args.len {
-      #push(&list, args[i + 1])
-      i += 2
-      continue
-    }
-    i += 1
-  }
-  return list[..]
+  return collect_multi_flag(args, "--secret")
 }
 
 // Build options from the command line. `draw build`, `bake`, `render`, `inspect` and `watch` share
 // them so the cache key `inspect` reports matches the one `build` uses for the same flags.
 fn build_opts_from_args(args: []const str) core.BuildOptions in region {
+  to_s := kit.find_flag(args, "--timeout")
+  to_v := if to_s.len > 0 { parse.value<i64>(to_s) catch 0 } else { 0 }
   return .{
     cli_args: collect_cli_args(args),
     cli_secrets: collect_cli_secrets(args),
@@ -237,7 +306,21 @@ fn build_opts_from_args(args: []const str) core.BuildOptions in region {
     dry_run: kit.has_flag(args, "--dry-run"),
     emit_dcf_override: kit.find_flag(args, "--emit-dcf"),
     allow_unenforced_policy: kit.has_flag(args, "--allow-unenforced-policy"),
+    no_tls_verify: kit.has_flag(args, "--no-tls-verify"),
+    build_timeout_secs: to_v,
+    verbose: kit.has_flag(args, "--verbose") || kit.has_flag(args, "-v"),
   }
+}
+
+// Validates `--timeout` if present; returns "" when valid.
+fn validate_build_timeout(args: []const str) str in region {
+  to_s := kit.find_flag(args, "--timeout")
+  if to_s.len == 0 { return "" }
+  v := parse.value<i64>(to_s) catch -1
+  if v <= 0 {
+    return strings.format("error: --timeout must be a positive integer number of seconds (got '{}')", to_s)
+  }
+  return ""
 }
 
 // The output DCF path a build with these options excludes from the context hash.

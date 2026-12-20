@@ -179,15 +179,21 @@ fn write_sbom_as_with_sha(recipe: *const RecipeSpec, stem: str, res: *const Buil
     push_json_escaped(&b, draw_version())
     strings.push(&b, "\"]},\"packages\":[")
 
-    // Root built artifact package
+    // Root built artifact package (SPDX 2.3 requires a full 64-hex SHA256 checksumValue).
+    spdx_sha := normalize_subject_sha256(digest)
+    if spdx_sha.len == 0 {
+      spdx_sha = sha256_hex(strings.format("{}:{}", res.recipe_hash, res.context_hash))
+    }
     strings.push(&b, "{\"SPDXID\":\"SPDXRef-Artifact\",\"name\":")
     push_json_str(&b, res.primary_tag)
     strings.push(&b, ",\"versionInfo\":")
     push_json_str(&b, res.recipe_hash)
     strings.push(&b, ",\"downloadLocation\":\"NOASSERTION\",\"filesAnalyzed\":false,\"primaryPackagePurpose\":\"CONTAINER\",\"checksums\":[{\"algorithm\":\"SHA256\",\"checksumValue\":")
-    push_json_str(&b, res.context_hash)
+    push_json_str(&b, spdx_sha)
     strings.push(&b, "}],\"comment\":\"target=")
     push_json_escaped(&b, res.target)
+    strings.push(&b, " ctx=")
+    push_json_escaped(&b, res.context_hash)
     strings.push(&b, " digest=")
     push_json_escaped(&b, digest)
     strings.push(&b, "\"}")
@@ -235,7 +241,7 @@ fn write_sbom_as_with_sha(recipe: *const RecipeSpec, stem: str, res: *const Buil
       strings.push_format(&b, ",{{\"spdxElementId\":\"SPDXRef-Artifact\",\"relationshipType\":\"CONTAINS\",\"relatedSpdxElement\":\"SPDXRef-Package-{}\"}}", i)
     }
     for i in 0..recipe.stages.len {
-      strings.push_format(&b, ",{{\"spdxElementId\":\"SPDXRef-Artifact\",\"relationshipType\":\"BUILD_TOOL_OF\",\"relatedSpdxElement\":\"SPDXRef-Stage-{}\"}}", i)
+      strings.push_format(&b, ",{{\"spdxElementId\":\"SPDXRef-Stage-{}\",\"relationshipType\":\"BUILD_TOOL_OF\",\"relatedSpdxElement\":\"SPDXRef-Artifact\"}}", i)
     }
     strings.push(&b, "]}\n")
     raw := strings.bytes(&b)
@@ -311,7 +317,8 @@ pub struct PackageScan {
 // Prints `os|<ID>|<VERSION_ID>` then one `<kind>|<name>|<version>|<arch>|<epoch>` line per package,
 // then `end|ok` only when the package listing succeeded, so a failed or cut-off scan is detectable.
 // apk is read from its database because `apk info -v` joins name and version ambiguously.
-const PackageScanScript: str = "if [ -r /etc/os-release ]; then . /etc/os-release; echo \"os|${ID:-}|${VERSION_ID:-}\"; fi; { if [ -r /lib/apk/db/installed ]; then awk -F: '/^P:/{p=$2} /^V:/{v=$2} /^A:/{a=$2} /^$/{if(p!=\"\")print \"apk|\" p \"|\" v \"|\" a \"|\"; p=\"\"} END{if(p!=\"\")print \"apk|\" p \"|\" v \"|\" a \"|\"}' /lib/apk/db/installed; elif command -v dpkg-query >/dev/null 2>&1; then dpkg-query -W -f='deb|${Package}|${Version}|${Architecture}|\\n'; elif command -v rpm >/dev/null 2>&1; then rpm -qa --qf 'rpm|%{NAME}|%{VERSION}-%{RELEASE}|%{ARCH}|%{EPOCH}\\n'; fi; } && echo 'end|ok'"
+// dpkg-query filters to `installed` packages only (excluding `config-files` remnants of removed packages).
+const PackageScanScript: str = "if [ -r /etc/os-release ]; then . /etc/os-release; echo \"os|${ID:-}|${VERSION_ID:-}\"; fi; { if [ -r /lib/apk/db/installed ]; then awk -F: '/^P:/{p=$2} /^V:/{v=$2} /^A:/{a=$2} /^$/{if(p!=\"\")print \"apk|\" p \"|\" v \"|\" a \"|\"; p=\"\"; v=\"\"; a=\"\"} END{if(p!=\"\")print \"apk|\" p \"|\" v \"|\" a \"|\"}' /lib/apk/db/installed; elif command -v dpkg-query >/dev/null 2>&1; then dpkg-query -W -f='${db:Status-Status}|deb|${Package}|${Version}|${Architecture}|\\n' | while IFS='|' read -r st rest; do [ \"$st\" = installed ] && printf '%s\\n' \"$rest\"; done; elif command -v rpm >/dev/null 2>&1; then rpm -qa --qf 'rpm|%{NAME}|%{VERSION}-%{RELEASE}|%{ARCH}|%{EPOCH}\\n'; fi; } && echo 'end|ok'"
 
 fn split_bar_into(buf: []str, line: str) []str {
   n: usize = 0
@@ -438,9 +445,9 @@ pub fn os_package_purl(scan: *const PackageScan, p: *const OsPackage) str in reg
 /// output was cut short.
 pub fn scan_live_oci_packages(image_tag: str, platform: str) PackageScan in region {
   if image_tag.len == 0 { return .{ error: "no image to scan" } }
-  cli := detect_oci_builder()
-  if cli.len == 0 { return .{ error: "no OCI builder found in PATH to scan the image" } }
-  full: [11]str
+  cli := detect_oci_runner(detect_oci_builder())
+  if cli.len == 0 { return .{ error: "no OCI container runtime (podman or docker) found in PATH to scan the image" } }
+  full: [14]str
   n: usize = 0
   full[n] = cli
   n += 1
@@ -449,6 +456,12 @@ pub fn scan_live_oci_packages(image_tag: str, platform: str) PackageScan in regi
   full[n] = "--rm"
   n += 1
   full[n] = "--pull=never"
+  n += 1
+  full[n] = "--network=none"
+  n += 1
+  full[n] = "--cap-drop=ALL"
+  n += 1
+  full[n] = "--security-opt=no-new-privileges"
   n += 1
   if platform.len > 0 {
     full[n] = "--platform"
@@ -658,17 +671,30 @@ pub fn check_sbom_policy_ext(sbom_path: str, deny_pkgs: []str, max_components: u
     comps := json.object_get(doc, "components")
     if json.is_array(comps) {
       total = json.count(comps)
-      if max_components > 0 && total > max_components {
-        in out {
-          #push(&vlist, strings.format("SBOM component count {} exceeds policy max_components {}", total, max_components))
-        }
-      }
-      id_b := strings.make_builder(if deny_pkgs.len > 0 { 256 } else { 0 })
+      // Count OS packages first so policy checks match `check_package_policy` when live-scanned
+      // (checking OS packages rather than counting builder stages + OS metadata against the cap).
       item := comps.first
       for item != nil {
         cpurl := json.get<str>(item, "purl") catch ""
         if strings.starts_with(cpurl, "pkg:apk/") || strings.starts_with(cpurl, "pkg:deb/") || strings.starts_with(cpurl, "pkg:rpm/") { os_pkgs += 1 }
-        if deny_pkgs.len > 0 {
+        item = item.next
+      }
+      checked_count := if os_pkgs > 0 { os_pkgs } else { total }
+      if max_components > 0 && checked_count > max_components {
+        in out {
+          #push(&vlist, strings.format("SBOM component count {} exceeds policy max_components {}", checked_count, max_components))
+        }
+      }
+      if deny_pkgs.len > 0 {
+        id_b := strings.make_builder(256)
+        item = comps.first
+        for item != nil {
+          cpurl := json.get<str>(item, "purl") catch ""
+          is_os_pkg := strings.starts_with(cpurl, "pkg:apk/") || strings.starts_with(cpurl, "pkg:deb/") || strings.starts_with(cpurl, "pkg:rpm/")
+          if os_pkgs > 0 && !is_os_pkg {
+            item = item.next
+            continue
+          }
           cname := json.get<str>(item, "name") catch ""
           cver := json.get<str>(item, "version") catch ""
           strings.clear(&id_b)
@@ -685,8 +711,8 @@ pub fn check_sbom_policy_ext(sbom_path: str, deny_pkgs: []str, max_components: u
               }
             }
           }
+          item = item.next
         }
-        item = item.next
       }
     }
   }
@@ -793,6 +819,27 @@ pub struct PruneResult {
   images_pruned: bool,
 }
 
+fn remove_dir_recursive(dir: str) bool in region {
+  entries := fs.list(dir) catch { return false }
+  ok := true
+  for ent in entries {
+    region scratch(block: 8 * 1024) {
+      child := strings.format("{}/{}", dir, ent.name)
+      meta := fs.metadata(child) catch {
+        ok = false
+        continue
+      }
+      if fs.is_directory(meta) {
+        if !remove_dir_recursive(child) { ok = false }
+      } else {
+        fs.remove(child) catch { ok = false }
+      }
+    }
+  }
+  fs.remove_directory(dir) catch { ok = false }
+  return ok
+}
+
 // Cleans temporary scratch files inside `draw_dir` (default `.draw`), trims `history.log` to `keep_history` entries,
 // and optionally runs `<podman|docker> image prune -f --filter label=draw.managed=true`.
 pub fn prune_draw_dir(draw_dir: str, keep_history: usize, prune_images: bool) PruneResult in region {
@@ -802,14 +849,27 @@ pub fn prune_draw_dir(draw_dir: str, keep_history: usize, prune_images: bool) Pr
       entries := fs.list(draw_dir) catch []
       pb := strings.make_builder(draw_dir.len + 64)
       for ent in entries {
-        is_temp := strings.ends_with(ent.name, ".Containerfile") || strings.ends_with(ent.name, ".ignore") || strings.ends_with(ent.name, ".cloud-init.yaml") || strings.ends_with(ent.name, "-provision.sh")
-        if is_temp {
+        is_temp := strings.ends_with(ent.name, ".Containerfile") ||
+          strings.ends_with(ent.name, ".Containerfile.dockerignore") ||
+          strings.ends_with(ent.name, ".ignore") ||
+          strings.ends_with(ent.name, ".cloud-init.yaml") ||
+          strings.ends_with(ent.name, "-provision.sh") ||
+          strings.ends_with(ent.name, "-seed.iso") ||
+          strings.ends_with(ent.name, "-serial.log") ||
+          strings.ends_with(ent.name, ".partial")
+        is_seed_dir := strings.ends_with(ent.name, "-seed")
+        if is_temp || is_seed_dir {
           strings.clear(&pb)
           strings.push(&pb, draw_dir)
           strings.push_byte(&pb, '/')
           strings.push(&pb, ent.name)
+          full_p := strings.text(&pb)
           removed := true
-          _ = fs.remove(strings.text(&pb)) catch { removed = false }
+          if is_seed_dir {
+            removed = remove_dir_recursive(full_p)
+          } else {
+            fs.remove(full_p) catch { removed = false }
+          }
           if removed { res.files_removed += 1 }
         }
       }
@@ -841,7 +901,7 @@ pub fn prune_draw_dir(draw_dir: str, keep_history: usize, prune_images: bool) Pr
     }
   }
   if prune_images {
-    cli := detect_oci_builder()
+    cli := detect_oci_runner(detect_oci_builder())
     if cli.len > 0 {
       no_cap := process.Captured{}
       cap := process.capture(

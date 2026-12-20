@@ -194,20 +194,38 @@ main() {
   esac
 
   if [ "$VERSION" = "latest" ]; then
-    TAG="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n1)"
+    TAG="$(curl -fsSL --proto '=https' --tlsv1.2 "https://api.github.com/repos/$REPO/releases/latest" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n1)"
   else
     TAG="v${VERSION#v}"
   fi
   VER="${TAG#v}"
   [ -n "$VER" ] || { echo "could not find the latest draw release" >&2; exit 1; }
+  if ! printf '%s\n' "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+    echo "invalid release version: $VER (expected MAJOR.MINOR.PATCH)" >&2
+    exit 1
+  fi
+  if [ "$VERSION" = "latest" ] && ! kit_version_ge "$VER" "$MIN_SIGNED"; then
+    echo "refusing latest release v$VER: older than minimum signed release $MIN_SIGNED" >&2
+    exit 1
+  fi
   BASE="https://github.com/$REPO/releases/download/$TAG"
   ASSET="draw-$VER-$LABEL.tar.gz"
 
   TMP="$(mktemp -d)"
   trap 'rm -rf "$TMP"' EXIT
   echo "Downloading draw $TAG ($LABEL)..."
-  curl -fsSL "$BASE/$ASSET" -o "$TMP/$ASSET"
+  curl -fsSL --proto '=https' --tlsv1.2 "$BASE/$ASSET" -o "$TMP/$ASSET"
   kit_verify_release "$TMP" "$BASE" "$REPO" "$TAG" "$MIN_SIGNED" "$ASSET"
+  tar -tzf "$TMP/$ASSET" > "$TMP/tar.list"
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    case "$entry" in
+      /*|..|../*|*/..|*/../*)
+        echo "refusing archive with unsafe path: $entry" >&2
+        exit 1
+        ;;
+    esac
+  done < "$TMP/tar.list"
   tar -xzf "$TMP/$ASSET" -C "$TMP"
   mkdir -p "$BIN_DIR"
   install -m 755 "$TMP/draw-$VER-$LABEL/bin/draw" "$BIN_DIR/draw"

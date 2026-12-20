@@ -9,7 +9,39 @@ use "std/time"
 use core "../core"
 use kit "../deps/kit"
 
+const BuildBoolFlags: []const str = [
+  "--push",
+  "--sign",
+  "--no-cache",
+  "--dry-run",
+  "--allow-unenforced-policy",
+  "--no-tls-verify",
+  "-v",
+  "--verbose",
+]
+
+const BuildValFlags: []const str = [
+  "--arg",
+  "--secret",
+  "--platform",
+  "--cache-from",
+  "--cache-to",
+  "--builder",
+  "--key",
+  "--emit-dcf",
+  "--timeout",
+]
+
 fn cmd_init(args: []const str) i32 in region {
+  if want_help(args) {
+    console.println("usage: draw init [image.dcf] [--target oci|aws_ami|gcp_image|qemu|do_image]")
+    return 0
+  }
+  ferr := validate_flags("init", args, [], ["--target"])
+  if ferr.len > 0 {
+    console.eprintln("error: {}", ferr)
+    return 2
+  }
   out_path := first_positional(args)
   if out_path.len == 0 { out_path = "image.dcf" }
   if fs.exists(out_path) {
@@ -18,6 +50,10 @@ fn cmd_init(args: []const str) i32 in region {
   }
   schema_path := "$draw/recipe"
   tgt := flag_or(args, "--target", "oci")
+  if tgt != "oci" && tgt != "aws_ami" && tgt != "gcp_image" && tgt != "qemu" && tgt != "do_image" {
+    console.eprintln("error: unknown --target '{}' (expected oci, aws_ami, gcp_image, qemu, or do_image)", tgt)
+    return 2
+  }
   body := case tgt {
     "aws_ami" => "// Golden AWS EC2 worker AMI recipe (Podman + desk agent pre-baked)\nname = desk-worker-ami\ntarget = aws_ami\ntags = [\"desk-worker\"]\noutput_dcf = \"./generated/ami.dcf\"\n\nvm {\n  base_image = \"ami-0c55b159cbfafe1f0\"\n  region = us-east-1\n  instance_type = t3.small\n  disk_size = 20GB\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent, version = \"0.1.0\" }\n  { kind = shell, name = tune, inline = [\"sysctl -w net.ipv4.ip_forward=1\"] }\n]\n"
     "gcp_image" => "// Golden GCP Compute worker image recipe (Podman + desk agent pre-baked)\nname = desk-worker-gcp\ntarget = gcp_image\ntags = [\"desk-worker\"]\noutput_dcf = \"./generated/gcp_image.dcf\"\n\nvm {\n  base_image = \"projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64\"\n  project = \"my-gcp-project\"\n  region = us-central1\n  zone = us-central1-a\n  instance_type = e2-small\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent, version = \"0.1.0\" }\n]\n"
@@ -35,13 +71,27 @@ fn cmd_init(args: []const str) i32 in region {
 }
 
 fn cmd_import(args: []const str) i32 in region {
+  if want_help(args) {
+    console.println("usage: draw import <Dockerfile> [-o|--out image.dcf] [--name NAME]")
+    return 0
+  }
+  ferr := validate_flags("import", args, [], ["-o", "--out", "--name"])
+  if ferr.len > 0 {
+    console.eprintln("error: {}", ferr)
+    return 2
+  }
   in_path := first_positional(args)
   if in_path.len == 0 {
-    console.eprintln("usage: draw import <Dockerfile> [-o image.dcf] [--name NAME]")
+    console.eprintln("usage: draw import <Dockerfile> [-o|--out image.dcf] [--name NAME]")
     return 2
   }
   out_path := kit.find_flag(args, "-o")
+  if out_path.len == 0 { out_path = kit.find_flag(args, "--out") }
   rname := flag_or(args, "--name", "imported-app")
+  if !core.is_safe_recipe_name(rname) {
+    console.eprintln("error: invalid --name '{}': only letters, digits, '.', '_' and '-' are allowed (cannot start with '.' or contain '..')", rname)
+    return 2
+  }
   raw := fs.read_text(in_path) catch {
     console.eprintln("error: cannot read '{}'", in_path)
     return 1
@@ -61,6 +111,15 @@ fn cmd_import(args: []const str) i32 in region {
 }
 
 fn cmd_validate(args: []const str) i32 in region {
+  if want_help(args) {
+    console.println("usage: draw validate <image.dcf>")
+    return 0
+  }
+  ferr := validate_flags("validate", args, [], [])
+  if ferr.len > 0 {
+    console.eprintln("error: {}", ferr)
+    return 2
+  }
   path := first_positional(args)
   if path.len == 0 {
     console.eprintln("usage: draw validate <image.dcf>")
@@ -77,9 +136,29 @@ fn cmd_validate(args: []const str) i32 in region {
 }
 
 fn cmd_render(args: []const str) i32 in region {
+  if want_help(args) {
+    console.println("usage: draw render <image.dcf> [build flags] [--no-context-hash]")
+    return 0
+  }
+  render_bools: []const str = [
+    "--push",
+    "--sign",
+    "--no-cache",
+    "--dry-run",
+    "--allow-unenforced-policy",
+    "--no-tls-verify",
+    "--no-context-hash",
+    "-v",
+    "--verbose",
+  ]
+  ferr := validate_flags("render", args, render_bools, BuildValFlags)
+  if ferr.len > 0 {
+    console.eprintln("error: {}", ferr)
+    return 2
+  }
   path := first_positional(args)
   if path.len == 0 {
-    console.eprintln("usage: draw render <image.dcf>")
+    console.eprintln("usage: draw render <image.dcf> [build flags] [--no-context-hash]")
     return 2
   }
   loaded := core.load_recipe_file(path)
@@ -89,7 +168,11 @@ fn cmd_render(args: []const str) i32 in region {
   }
   if loaded.recipe.target == "oci" {
     opts := build_opts_from_args(args)
-    ctx_h := core.hash_context_dir_with_ignores(loaded.recipe.context, effective_emit_path(&loaded.recipe, &opts), loaded.recipe.ignore)
+    ctx_h := if kit.has_flag(args, "--no-context-hash") {
+      "0000000000000000"
+    } else {
+      core.hash_context_dir_with_ignores(loaded.recipe.context, effective_emit_path(&loaded.recipe, &opts), loaded.recipe.ignore)
+    }
     console.print("{}", core.render_containerfile(&loaded.recipe, ctx_h, &opts))
   } else {
     console.print("{}", core.render_vm_provision_script(&loaded.recipe))
@@ -98,6 +181,20 @@ fn cmd_render(args: []const str) i32 in region {
 }
 
 fn cmd_build(args: []const str) i32 in region {
+  if want_help(args) {
+    console.println("usage: draw build <image.dcf> [--arg K=V] [--secret SPEC] [--platform P] [--cache-from C] [--cache-to C] [--builder ssh://...] [--sign] [--key PATH] [--push] [--no-cache] [--no-tls-verify] [--timeout SECS] [--verbose] [--emit-dcf PATH] [--dry-run] [--allow-unenforced-policy]")
+    return 0
+  }
+  ferr := validate_flags("build", args, BuildBoolFlags, BuildValFlags)
+  if ferr.len > 0 {
+    console.eprintln("error: {}", ferr)
+    return 2
+  }
+  terr := validate_build_timeout(args)
+  if terr.len > 0 {
+    console.eprintln("{}", terr)
+    return 2
+  }
   path := first_positional(args)
   if path.len == 0 {
     console.eprintln("usage: draw build <image.dcf> [--arg k=v] [--push] [--no-cache] [--emit-dcf PATH] [--dry-run]")
@@ -144,6 +241,32 @@ fn cmd_build(args: []const str) i32 in region {
 }
 
 fn cmd_bake(args: []const str) i32 in region {
+  if want_help(args) {
+    console.println("usage: draw bake [bake.dcf] [--target NAME]... [build flags]")
+    return 0
+  }
+  bake_vals: []const str = [
+    "--target",
+    "--arg",
+    "--secret",
+    "--platform",
+    "--cache-from",
+    "--cache-to",
+    "--builder",
+    "--key",
+    "--emit-dcf",
+    "--timeout",
+  ]
+  ferr := validate_flags("bake", args, BuildBoolFlags, bake_vals)
+  if ferr.len > 0 {
+    console.eprintln("error: {}", ferr)
+    return 2
+  }
+  terr := validate_build_timeout(args)
+  if terr.len > 0 {
+    console.eprintln("{}", terr)
+    return 2
+  }
   path := first_positional(args)
   if path.len == 0 { path = "bake.dcf" }
   loaded := core.load_bake_file(path)
@@ -174,6 +297,15 @@ fn cmd_bake(args: []const str) i32 in region {
 }
 
 fn cmd_sign(args: []const str) i32 in region {
+  if want_help(args) {
+    console.println("usage: draw sign <image.dcf> [--key PATH] [--push] [--no-tls-verify]")
+    return 0
+  }
+  ferr := validate_flags("sign", args, ["--push", "--no-tls-verify"], ["--key"])
+  if ferr.len > 0 {
+    console.eprintln("error: {}", ferr)
+    return 2
+  }
   path := first_positional(args)
   if path.len == 0 {
     console.eprintln("usage: draw sign <image.dcf> [--key PATH] [--push] [--no-tls-verify]")
@@ -189,7 +321,6 @@ fn cmd_sign(args: []const str) i32 in region {
     console.eprintln("error: draw sign signs OCI images; sign '{}' ({}) with `draw build --sign`", r.name, r.target)
     return 1
   }
-  ctx_h := core.hash_context_dir_with_ignores(r.context, r.output_dcf, r.ignore)
   tag := if r.tags.len > 0 { r.tags[0] } else { strings.format("localhost/{}:latest", r.name) }
   push := kit.has_flag(args, "--push")
   tls_v := r.tls_verify && !kit.has_flag(args, "--no-tls-verify")
@@ -229,6 +360,12 @@ fn cmd_sign(args: []const str) i32 in region {
     }
   }
 
+  // Prefer the context hash stamped onto the built image rather than re-hashing a possibly edited working tree.
+  ctx_h := core.local_image_context_hash(cli, tag)
+  if ctx_h.len == 0 {
+    ctx_h = core.hash_context_dir_with_ignores(r.context, r.output_dcf, r.ignore)
+  }
+
   sbom_path := strings.format(".draw/{}.sbom.json", r.name)
   res := core.BuildResult{
     ok: true,
@@ -241,10 +378,11 @@ fn cmd_sign(args: []const str) i32 in region {
     sbom_path: sbom_path,
     pushed: push,
   }
-  if !fs.exists(sbom_path) {
-    scan := core.scan_live_oci_packages(tag, "")
-    res.sbom_path = core.write_sbom(r, &res, &scan)
-  }
+  // Always regenerate the SPDX SBOM from the image being signed so a stale `.sbom.json` from an
+  // older build is never signed and attached to a newer image digest.
+  scan := core.scan_live_oci_packages(tag, "")
+  res.sbom_path = core.write_sbom(r, &res, &scan)
+
   kpath := flag_or(args, "--key", r.signing_key)
   sig_path := core.sign_build_result(r.name, &res, kpath) catch {
     console.eprintln("error: failed to sign artifact '{}'", r.name)
@@ -285,7 +423,26 @@ fn cmd_sign(args: []const str) i32 in region {
   return 0
 }
 
+fn looks_like_local_file_path(s: str) bool {
+  if strings.starts_with(s, "/") || strings.starts_with(s, "./") || strings.starts_with(s, "../") || strings.starts_with(s, ".draw/") {
+    return true
+  }
+  if strings.ends_with(s, ".json") || strings.ends_with(s, ".sig") || strings.ends_with(s, ".intoto") {
+    return true
+  }
+  return false
+}
+
 fn cmd_verify(args: []const str) i32 in region {
+  if want_help(args) {
+    console.println("usage: draw verify <sig.json|slsa.intoto.json|registry/repo:tag> --pub KEY_PATH_OR_B64 [--provenance] [--skip-sbom] [--no-tls-verify]")
+    return 0
+  }
+  ferr := validate_flags("verify", args, ["--provenance", "--skip-sbom", "--no-tls-verify"], ["--pub"])
+  if ferr.len > 0 {
+    console.eprintln("error: {}", ferr)
+    return 2
+  }
   sig_path := first_positional(args)
   if sig_path.len == 0 {
     console.eprintln("usage: draw verify <sig.json|slsa.intoto.json|registry/repo:tag> --pub KEY_PATH_OR_B64 [--provenance] [--skip-sbom] [--no-tls-verify]")
@@ -302,7 +459,8 @@ fn cmd_verify(args: []const str) i32 in region {
   }
   want_prov := kit.has_flag(args, "--provenance")
   require_sbom := !kit.has_flag(args, "--skip-sbom")
-  vr := if !fs.exists(sig_path) && (strings.contains(sig_path, "/") || strings.contains(sig_path, ":")) {
+  is_remote := !fs.exists(sig_path) && !looks_like_local_file_path(sig_path) && (strings.contains(sig_path, "/") || strings.contains(sig_path, ":"))
+  vr := if is_remote {
     tls_v := !kit.has_flag(args, "--no-tls-verify")
     break if want_prov {
       core.verify_oci_provenance(sig_path, pub_arg, tls_v, require_sbom)
@@ -346,13 +504,87 @@ fn clone_str_slice(items: []const str) []str in region {
   return out
 }
 
+// Stat signature of extra watched files (DCF `extend`/`use` imports + VM `file` provisioner sources).
+fn extra_files_stat_sig(paths: []const str) str in region {
+  if paths.len == 0 { return "" }
+  b := strings.make_builder(paths.len * 64)
+  for p in paths {
+    strings.push(&b, p)
+    m := fs.metadata(p) catch {
+      strings.push(&b, ":missing\n")
+      continue
+    }
+    strings.push_format(&b, ":{}:{}:{}:{}:{}:{}:{}\n", m.size, m.inode, m.device, m.mode, m.modified_seconds, m.modified_nanoseconds, m.changed_seconds)
+  }
+  return core.sha256_short_hex(strings.text(&b))
+}
+
+fn collect_watch_extra_paths(r: *const core.RecipeSpec) []str in region {
+  list: [..]str
+  for p in r.import_paths {
+    if p.len > 0 { #push(&list, #clone(p)) }
+  }
+  for pr in r.provisioners {
+    if pr.kind == "file" && pr.src.len > 0 {
+      #push(&list, #clone(pr.src))
+    }
+  }
+  return list[..]
+}
+
 fn cmd_watch(args: []const str) i32 in region {
+  if want_help(args) {
+    console.println("usage: draw watch <image.dcf> [--interval MS] [build flags] [--once]")
+    return 0
+  }
+  watch_bools: []const str = [
+    "--once",
+    "--push",
+    "--sign",
+    "--no-cache",
+    "--dry-run",
+    "--allow-unenforced-policy",
+    "--no-tls-verify",
+    "-v",
+    "--verbose",
+  ]
+  watch_vals: []const str = [
+    "--interval",
+    "--arg",
+    "--secret",
+    "--platform",
+    "--cache-from",
+    "--cache-to",
+    "--builder",
+    "--key",
+    "--emit-dcf",
+    "--timeout",
+  ]
+  ferr := validate_flags("watch", args, watch_bools, watch_vals)
+  if ferr.len > 0 {
+    console.eprintln("error: {}", ferr)
+    return 2
+  }
+  terr := validate_build_timeout(args)
+  if terr.len > 0 {
+    console.eprintln("{}", terr)
+    return 2
+  }
   path := first_positional(args)
   if path.len == 0 {
     console.eprintln("usage: draw watch <image.dcf> [--interval MS] [--push] [--emit-dcf PATH] [--once]")
     return 2
   }
-  interval_ms := parse.value<i64>(flag_or(args, "--interval", "500")) catch 500
+  iv_raw := kit.find_flag(args, "--interval")
+  interval_ms: i64 = 500
+  if iv_raw.len > 0 {
+    parsed_iv := parse.value<i64>(iv_raw) catch -1
+    if parsed_iv <= 0 {
+      console.eprintln("error: --interval must be a positive integer in milliseconds (got '{}')", iv_raw)
+      return 2
+    }
+    interval_ms = parsed_iv
+  }
   if interval_ms < 100 { interval_ms = 100 }
   once := kit.has_flag(args, "--once")
   opts := build_opts_from_args(args)
@@ -362,9 +594,11 @@ fn cmd_watch(args: []const str) i32 in region {
   last_ctx_hash: str = ""
   last_err: str = ""
   last_stat_sig: str = ""
+  last_extra_sig: str = ""
   cached_context: str = ""
   cached_emit_path: str = ""
   cached_ignore: []str
+  cached_extra_paths: []str
   last_recipe_meta := fs.Metadata{}
   has_valid_recipe := false
   has_recipe_meta := false
@@ -379,15 +613,18 @@ fn cmd_watch(args: []const str) i32 in region {
         break fs.Metadata{}
       }
 
-      // Fast path: when the recipe file's stat metadata and the context's stat-only signature
-      // (mtime/ctime/size/mode/inode/symlink targets/ignore rules) are unchanged, skip recipe
+      // Fast path: when the recipe file's stat metadata, imported `extend`/`use` / VM file
+      // provisioner sources, and the context's stat-only signature are unchanged, skip recipe
       // re-parsing and full SHA-256 content hashing completely.
       if has_valid_recipe && has_recipe_meta && cur_meta_ok && meta_equal(&cur_meta, &last_recipe_meta) {
-        cur_sig := core.context_stat_signature(cached_context, cached_emit_path, cached_ignore)
-        if cur_sig == last_stat_sig {
-          if once { return 0 }
-          time.sleep(interval_ms * time.Millisecond)
-          continue
+        cur_extra := extra_files_stat_sig(cached_extra_paths)
+        if cur_extra == last_extra_sig {
+          cur_sig := core.context_stat_signature(cached_context, cached_emit_path, cached_ignore)
+          if cur_sig == last_stat_sig {
+            if once { return 0 }
+            time.sleep(interval_ms * time.Millisecond)
+            continue
+          }
         }
       }
 
@@ -406,9 +643,11 @@ fn cmd_watch(args: []const str) i32 in region {
             last_err = #clone(loaded.error)
           }
           last_stat_sig = ""
+          last_extra_sig = ""
           cached_context = ""
           cached_emit_path = ""
           cached_ignore = []
+          cached_extra_paths = []
         }
         if once { return 1 }
         time.sleep(interval_ms * time.Millisecond)
@@ -417,8 +656,14 @@ fn cmd_watch(args: []const str) i32 in region {
 
       r := &loaded.recipe
       emit_path := effective_emit_path(r, &opts)
+      extra_paths := collect_watch_extra_paths(r)
+      extra_sig := extra_files_stat_sig(extra_paths)
       stat_sig := core.context_stat_signature(r.context, emit_path, r.ignore)
-      ctx_h := core.hash_context_dir_with_ignores(r.context, emit_path, r.ignore)
+      ctx_h := if r.target == "oci" {
+        core.hash_context_dir_with_ignores(r.context, emit_path, r.ignore)
+      } else {
+        core.sha256_short_hex(core.render_vm_provision_script(r))
+      }
       changed := r.recipe_hash != last_recipe_hash || ctx_h != last_ctx_hash
       if changed {
         if last_recipe_hash.len > 0 {
@@ -459,9 +704,11 @@ fn cmd_watch(args: []const str) i32 in region {
         last_recipe_hash = #clone(r.recipe_hash)
         last_ctx_hash = #clone(ctx_h)
         last_stat_sig = #clone(stat_sig)
+        last_extra_sig = #clone(extra_sig)
         cached_context = #clone(r.context)
         cached_emit_path = #clone(emit_path)
         cached_ignore = clone_str_slice(r.ignore)
+        cached_extra_paths = clone_str_slice(extra_paths)
       }
       last_err = ""
       last_recipe_meta = cur_meta
@@ -476,9 +723,18 @@ fn cmd_watch(args: []const str) i32 in region {
 }
 
 fn cmd_inspect(args: []const str) i32 in region {
+  if want_help(args) {
+    console.println("usage: draw inspect <image.dcf> [build flags]")
+    return 0
+  }
+  ferr := validate_flags("inspect", args, BuildBoolFlags, BuildValFlags)
+  if ferr.len > 0 {
+    console.eprintln("error: {}", ferr)
+    return 2
+  }
   path := first_positional(args)
   if path.len == 0 {
-    console.eprintln("usage: draw inspect <image.dcf>")
+    console.eprintln("usage: draw inspect <image.dcf> [build flags]")
     return 2
   }
   loaded := core.load_recipe_file(path)
@@ -490,20 +746,27 @@ fn cmd_inspect(args: []const str) i32 in region {
   // The same build flags as `draw build` (--arg, --platform, --cache-from, --cache-to, --emit-dcf, ...)
   // give the same cache key, so pass the flags the image was built with.
   opts := build_opts_from_args(args)
-  ctx_h := core.hash_context_dir_with_ignores(r.context, effective_emit_path(r, &opts), r.ignore)
+  emit_p := effective_emit_path(r, &opts)
+  ctx_h := if r.target == "oci" {
+    core.hash_context_dir_with_ignores(r.context, emit_p, r.ignore)
+  } else {
+    core.sha256_short_hex(core.render_vm_provision_script(r))
+  }
   primary_tag := core.effective_tags(r, &opts)[0]
   console.println("Recipe:       {}", r.name)
   console.println("Target:       {}", r.target)
   console.println("Primary Tag:  {}", primary_tag)
   console.println("Recipe Hash:  {}", r.recipe_hash)
   console.println("Context Hash: {}", ctx_h)
-  if r.output_dcf.len > 0 {
-    console.println("Output DCF:   {}", r.output_dcf)
+  if emit_p.len > 0 {
+    console.println("Output DCF:   {}", emit_p)
   }
   if r.target == "oci" {
+    render_h := core.containerfile_render_hash(r, ctx_h, &opts)
+    console.println("Render Hash:  {}", render_h)
     cli := core.detect_oci_builder()
     if cli.len > 0 {
-      cid := core.check_oci_cache(cli, primary_tag, r.recipe_hash, ctx_h, core.containerfile_render_hash(r, ctx_h, &opts))
+      cid := core.check_oci_cache(cli, primary_tag, r.recipe_hash, ctx_h, render_h)
       if cid.len > 0 {
         console.println("Cache Status: HIT ({})", cid)
       } else {
@@ -514,7 +777,16 @@ fn cmd_inspect(args: []const str) i32 in region {
   return 0
 }
 
-fn cmd_history(_args: []const str) i32 in region {
+fn cmd_history(args: []const str) i32 in region {
+  if want_help(args) {
+    console.println("usage: draw history")
+    return 0
+  }
+  ferr := validate_flags("history", args, [], [])
+  if ferr.len > 0 {
+    console.eprintln("error: {}", ferr)
+    return 2
+  }
   raw := fs.read_text(".draw/history.log") catch {
     console.println("No builds recorded.")
     return 0
@@ -528,10 +800,29 @@ fn cmd_history(_args: []const str) i32 in region {
 }
 
 fn cmd_sbom(args: []const str) i32 in region {
+  if want_help(args) {
+    console.println("usage: draw sbom <image.dcf> [-o|--out FILE] [--push] [--no-inspect] [--no-tls-verify] [--deny-pkg PAT]... [--max-components N] [--require-packages]")
+    return 0
+  }
+  ferr := validate_flags("sbom", args, ["--push", "--no-inspect", "--no-tls-verify", "--require-packages"], ["-o", "--out", "--deny-pkg", "--max-components"])
+  if ferr.len > 0 {
+    console.eprintln("error: {}", ferr)
+    return 2
+  }
   path := first_positional(args)
   if path.len == 0 {
-    console.eprintln("usage: draw sbom <image.dcf> [--out FILE] [--push] [--no-inspect] [--no-tls-verify] [--deny-pkg PAT]... [--max-components N] [--require-packages]")
+    console.eprintln("usage: draw sbom <image.dcf> [-o|--out FILE] [--push] [--no-inspect] [--no-tls-verify] [--deny-pkg PAT]... [--max-components N] [--require-packages]")
     return 2
+  }
+  max_c_raw := kit.find_flag(args, "--max-components")
+  max_c: usize = 0
+  if max_c_raw.len > 0 {
+    parsed_mc := parse.value<isize>(max_c_raw) catch -1
+    if parsed_mc < 0 {
+      console.eprintln("error: --max-components must be a non-negative integer (got '{}')", max_c_raw)
+      return 2
+    }
+    max_c = #cast(usize, parsed_mc)
   }
   loaded := core.load_recipe_file(path)
   if !loaded.ok {
@@ -539,18 +830,25 @@ fn cmd_sbom(args: []const str) i32 in region {
     return 1
   }
   r := &loaded.recipe
-  ctx_h := core.hash_context_dir_with_ignores(r.context, r.output_dcf, r.ignore)
   tag := if r.tags.len > 0 { r.tags[0] } else { strings.format("localhost/{}:latest", r.name) }
+  inspect_live := !kit.has_flag(args, "--no-inspect")
+  cli := core.detect_oci_builder()
+  ctx_h := if r.target == "oci" && inspect_live { core.local_image_context_hash(cli, tag) } else { "" }
+  if ctx_h.len == 0 {
+    ctx_h = core.hash_context_dir_with_ignores(r.context, r.output_dcf, r.ignore)
+  }
+  local_dig := if r.target == "oci" && inspect_live { core.resolve_local_image_digest(cli, tag) } else { "" }
   res := core.BuildResult{
     ok: true,
     target: r.target,
     primary_tag: tag,
-    artifact_id: r.recipe_hash,
+    image_digest: local_dig,
+    artifact_id: if local_dig.len > 0 { local_dig } else { r.recipe_hash },
     recipe_hash: r.recipe_hash,
     context_hash: ctx_h,
   }
   out_arg := kit.find_flag(args, "--out")
-  inspect_live := !kit.has_flag(args, "--no-inspect")
+  if out_arg.len == 0 { out_arg = kit.find_flag(args, "-o") }
   sb := core.write_cyclonedx_sbom(r, &res, out_arg, inspect_live)
   if !sb.ok {
     console.eprintln("error: {}", sb.error)
@@ -564,8 +862,6 @@ fn cmd_sbom(args: []const str) i32 in region {
   for d in r.sbom_policy.deny { #push(&deny_list, d) }
   for d in cli_deny { #push(&deny_list, d) }
   deny_pkgs := deny_list[..]
-  max_c_str := flag_or(args, "--max-components", "0")
-  max_c := parse.value<usize>(max_c_str) catch 0
   if max_c == 0 { max_c = r.sbom_policy.max_components }
   require_pkgs := r.sbom_policy.require_packages || kit.has_flag(args, "--require-packages")
   if deny_pkgs.len > 0 || max_c > 0 || require_pkgs {
@@ -585,7 +881,20 @@ fn cmd_sbom(args: []const str) i32 in region {
   }
   if kit.has_flag(args, "--push") {
     tls_v := r.tls_verify && !kit.has_flag(args, "--no-tls-verify")
-    perr := core.push_oci_sbom(tag, core.oci_resolve_manifest_digest(tag, tls_v), sb.path, tls_v)
+    // Bind the pushed SBOM to the digest this machine pushed, refusing if the registry tag moved.
+    pushed_dig := core.local_pushed_digest(cli, tag)
+    if pushed_dig.len == 0 {
+      console.eprintln("error: the local image '{}' has no record of being pushed; push it with `draw build {} --push` first — draw attaches SBOMs to the digest it pushed, never whatever the registry tag points at", tag, path)
+      return 1
+    }
+    sess := core.oci_session_open(tag, "pull,push", tls_v)
+    defer core.oci_session_close(&sess)
+    merr := core.oci_session_tag_mismatch(&sess, tag, pushed_dig)
+    if merr.len > 0 {
+      console.eprintln("error: {}", merr)
+      return 1
+    }
+    perr := core.push_oci_sbom(tag, pushed_dig, sb.path, tls_v)
     if perr.len > 0 {
       console.eprintln("error: failed to push CycloneDX SBOM for '{}': {}", tag, perr)
       return 1
@@ -596,8 +905,25 @@ fn cmd_sbom(args: []const str) i32 in region {
 }
 
 fn cmd_prune(args: []const str) i32 in region {
-  keep_s := flag_or(args, "--keep", "20")
-  keep := parse.value<usize>(keep_s) catch 20
+  if want_help(args) {
+    console.println("usage: draw prune [--keep N] [--images]")
+    return 0
+  }
+  ferr := validate_flags("prune", args, ["--images"], ["--keep"])
+  if ferr.len > 0 {
+    console.eprintln("error: {}", ferr)
+    return 2
+  }
+  keep_raw := kit.find_flag(args, "--keep")
+  keep: usize = 20
+  if keep_raw.len > 0 {
+    parsed_k := parse.value<isize>(keep_raw) catch -1
+    if parsed_k < 0 {
+      console.eprintln("error: --keep must be a non-negative integer (got '{}')", keep_raw)
+      return 2
+    }
+    keep = #cast(usize, parsed_k)
+  }
   prune_imgs := kit.has_flag(args, "--images")
   pr := core.prune_draw_dir(".draw", keep, prune_imgs)
   img_s := if !prune_imgs {
