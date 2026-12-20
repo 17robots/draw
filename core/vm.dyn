@@ -925,9 +925,15 @@ fn aws_console_failure(api: *const AwsApi, inst_id: str) str in region {
   return provision_failure_line(strings.from_bytes(text))
 }
 
+// Throttle `GetConsoleOutput` while an EC2 builder is running: poll console every N running
+// ticks (~12s at the default 2s interval) instead of on every poll tick, plus once when the
+// instance stops or times out.
+const AwsConsolePollEvery: u32 = 6
+
 struct AwsInstanceWait {
   api: *const AwsApi,
   inst_id: str,
+  running_polls: u32,
 }
 
 // Provisioning is finished when the builder has stopped itself (the wrapper powers it off only
@@ -946,6 +952,13 @@ fn aws_instance_step(w: *AwsInstanceWait) PollStep in region {
     if st == "shutting-down" || st == "terminated" {
       return .{ state: PollFailed, detail: strings.format("builder instance {} is {} before provisioning finished", w.inst_id, st) }
     }
+    if st == "running" {
+      w.running_polls += 1
+      if w.running_polls % AwsConsolePollEvery == 0 {
+        fl := aws_console_failure(w.api, w.inst_id)
+        if fl.len > 0 { return .{ state: PollFailed, detail: strings.format("provisioning failed on builder instance {} ({})", w.inst_id, fl) } }
+      }
+    }
     seen = if st.len == 0 {
       "DescribeInstances returned no instance state"
     } else {
@@ -954,8 +967,6 @@ fn aws_instance_step(w: *AwsInstanceWait) PollStep in region {
   } else {
     seen = http_failure_detail("DescribeInstances", &dr)
   }
-  fl := aws_console_failure(w.api, w.inst_id)
-  if fl.len > 0 { return .{ state: PollFailed, detail: strings.format("provisioning failed on builder instance {} ({})", w.inst_id, fl) } }
   return .{ state: PollWaiting, detail: seen }
 }
 
@@ -1048,7 +1059,11 @@ fn bake_aws_ami(recipe: *const RecipeSpec, opts: *const BuildOptions, api_in: *c
   prov := poll_until<AwsInstanceWait>(prov_wait, interval, aws_instance_step, &iw)
   if prov.state != PollDone {
     why := if prov.state == PollTimedOut {
-      strings.format("builder instance {} did not finish provisioning within {} (last: {})", inst_id, describe_wait(prov_wait), prov.detail)
+      fl := aws_console_failure(&api, inst_id)
+      if fl.len > 0 {
+        break strings.format("provisioning failed on builder instance {} ({})", inst_id, fl)
+      }
+      break strings.format("builder instance {} did not finish provisioning within {} (last: {})", inst_id, describe_wait(prov_wait), prov.detail)
     } else {
       prov.detail
     }

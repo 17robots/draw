@@ -244,11 +244,16 @@ fn test_do_image_multipart_upload_and_import_retry_transient_errors() {
     for oe in out_ents {
       testing.expect(!strings.ends_with(oe.name, ".partial"), strings.format("no partial file left behind: {}", oe.name))
     }
-    // Four parts of 8 bytes, part 2 retried after a 503; completion retried after a 200 error document.
+    // Four parts of 8 bytes uploaded in parallel, part 2 retried after a 503; completion retried after a 200 error document.
     testing.expect(contains(run.log, "POST /mock-bucket/draw/worker-") && contains(run.log, ".qcow2?uploads "), "a multipart upload was started")
     testing.expect(run.calls.spaces_puts == 5, "four parts, one of them retried")
     testing.expect(count_of(run.log, "?partNumber=2&uploadId=up%2Fmock%2B1 ") == 2, "the lost part was sent again with the encoded upload id")
-    testing.expect(contains(run.log, "<Part><PartNumber>4</PartNumber><ETag>\"etag-5\"</ETag></Part></CompleteMultipartUpload>"), "the upload is completed with every part's ETag")
+    p1 := strings.find(run.log, "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"etag-") catch 0
+    p2 := strings.find(run.log, "</ETag></Part><Part><PartNumber>2</PartNumber><ETag>\"etag-") catch 0
+    p3 := strings.find(run.log, "</ETag></Part><Part><PartNumber>3</PartNumber><ETag>\"etag-") catch 0
+    p4 := strings.find(run.log, "</ETag></Part><Part><PartNumber>4</PartNumber><ETag>\"etag-") catch 0
+    pend := strings.find(run.log, "</ETag></Part></CompleteMultipartUpload>") catch 0
+    testing.expect(p1 > 0 && p2 > p1 && p3 > p2 && p4 > p3 && pend > p4, "the upload is completed with parts 1..4 in ascending order with every part's ETag")
     testing.expect(run.calls.spaces_completes == 2, "CompleteMultipartUpload was retried after an error document")
     testing.expect(run.calls.spaces_aborts == 0, "a finished upload is not aborted")
     // The import names the presigned URL, region, distribution and tags; it comes after the upload.
@@ -322,8 +327,8 @@ fn test_do_image_persistent_errors_fail_at_the_deadline_and_clean_up() {
 
     // Spaces keeps answering 503: the upload fails at its deadline, is aborted, and nothing is imported.
     run3 := run_do(&sc, "do-upload-down", 900 * time.Millisecond, 8, "", ConsoleOk)
-    testing.expect(strings.starts_with(run3.res.error, "the upload to Spaces did not finish within 900ms (last: Spaces UploadPart 1 HTTP 503"), run3.res.error)
-    testing.expect(run3.calls.spaces_puts >= 3, "the part was retried until the deadline")
+    testing.expect(strings.starts_with(run3.res.error, "the upload to Spaces did not finish within 900ms (last: Spaces UploadPart ") && contains(run3.res.error, " HTTP 503"), run3.res.error)
+    testing.expect(run3.calls.spaces_puts >= 3, "the parts were retried until the deadline")
     testing.expect(run3.calls.spaces_aborts == 1 && run3.calls.spaces_object_deletes == 1, "the multipart upload was aborted and the object deleted")
     testing.expect(run3.calls.do_image_posts == 0, "nothing was imported")
     expect_nothing_left(&run3, "do-upload-down")
@@ -334,10 +339,10 @@ fn test_do_image_upload_or_import_request_failures_clean_up() {
   region {
     sc := scratch_enter("draw-do-test")
     defer scratch_leave(&sc)
-    // A 403 is not retried.
+    // A 403 is not retried; concurrent in-flight workers stop cleanly and the multipart upload is aborted.
     run := run_do(&sc, "do-part-forbidden", 30 * time.Second, 8, "", ConsoleOk)
-    testing.expect(strings.starts_with(run.res.error, "Spaces UploadPart 1 HTTP 403: <Error><Code>AccessDenied</Code></Error>; the uploaded object was deleted and no image was created"), run.res.error)
-    testing.expect(run.calls.spaces_puts == 1 && run.calls.spaces_aborts == 1, "the upload was aborted after one attempt")
+    testing.expect(strings.starts_with(run.res.error, "Spaces UploadPart ") && contains(run.res.error, " HTTP 403: <Error><Code>AccessDenied</Code></Error>; the uploaded object was deleted and no image was created"), run.res.error)
+    testing.expect(run.calls.spaces_puts >= 1 && run.calls.spaces_puts <= SpacesUploadWorkers && run.calls.spaces_aborts == 1, "the upload was aborted without retrying 403")
     testing.expect(run.calls.do_image_posts == 0, "nothing was imported")
     expect_nothing_left(&run, "do-part-forbidden")
 

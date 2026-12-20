@@ -1,0 +1,16 @@
+#target(kernel: linux)
+
+use socket "std/net/socket"
+use watch "std/fs/watch"
+
+// On Linux, `socket.wait` wakes immediately on inotify readability, so idle waits can sleep 5s.
+const WatchIdleWaitMs: i64 = 5000
+
+// Blocks in the kernel until the Linux inotify descriptor is readable or `timeout_ns` elapses.
+// Returns true when events are ready to read (or error/hangup), false on timeout.
+fn watch_wait_readable(w: *const watch.Watcher, timeout_ns: i64) bool {
+  if !w.active { return false }
+  if w.offset < w.used { return true }
+  revents := socket.wait(w.descriptor, socket.PollReadable, timeout_ns) catch 0
+  return revents != 0
+}

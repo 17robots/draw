@@ -1,0 +1,401 @@
+// Unit tests for performance & concurrency optimizations:
+// 1. Stat-validated `.dockerignore`/`.containerignore`/`.drawignore` cache & OS file watcher.
+// 2. Single-container batched `verify` + platform probe + SBOM package scan.
+// 3. Cached SPDX SBOM reuse on cache hits when `--sign` is set (with digest & regular-file checks).
+// 4. Parallel multi-arch `--iidfile` builds + `manifest add` and safe two-wave parallel tag pushes.
+// 5. Throttled AWS `GetConsoleOutput` polling.
+// 6. Parallel multipart DO Spaces upload with >4 parts and deterministic ascending completion order.
+
+use "heap/strings"
+use "std/fs"
+use "std/net/http"
+use "std/process"
+use "std/testing"
+use "std/time"
+
+fn test_ignore_cache_reuses_compiled_rules_and_invalidates_on_change() {
+  region {
+    sc := scratch_enter("draw-ignore-cache-test")
+    defer scratch_leave(&sc)
+    dir := sc.dir
+    write_file_in(dir, ".dockerignore", "*.log\nignored-dir\n")
+    write_file_in(dir, "app.txt", "v1")
+    write_file_in(dir, "sub/mod.txt", "m1")
+    write_file_in(dir, "ignored.log", "noise")
+    write_file_in(dir, "ignored-dir/skip.txt", "skip")
+
+    cache := ContextIgnoreCache{}
+    defer context_ignore_cache_clear(&cache)
+
+    s1 := context_stat_signature_cached(&cache, dir, "", [])
+    testing.expect(cache.recompiles == 1, "first call compiles ignore rules once")
+    testing.expect(s1 == context_stat_signature(dir, "", []), "cached stat signature matches uncached")
+
+    h1 := hash_context_dir_with_ignores_cached(&cache, dir, "", [])
+    testing.expect(cache.recompiles == 1, "context hash reuses cached rules without recompiling")
+    testing.expect(h1 == hash_context_dir_with_ignores(dir, "", []), "cached context hash matches uncached")
+
+    // Repeating idle ticks never recompile rules.
+    for _ in 0..5 {
+      region scratch(block: 4 * 1024) {
+        s_again := context_stat_signature_cached(&cache, dir, "", [])
+        testing.expect(s_again == s1, "repeated idle signature stays identical")
+      }
+    }
+    testing.expect(cache.recompiles == 1, "idle ticks do not recompile ignore rules")
+
+    // Modifying a tracked file updates signature/hash without recompiling ignore rules.
+    write_file_in(dir, "app.txt", "v2-updated")
+    s2 := context_stat_signature_cached(&cache, dir, "", [])
+    testing.expect(s2 != s1, "file edit changes stat signature")
+    testing.expect(cache.recompiles == 1, "normal file edit does not invalidate ignore rule cache")
+
+    // Modifying `.dockerignore` invalidates the cache via stat metadata and updates results.
+    write_file_in(dir, ".dockerignore", "*.log\nignored-dir\nsub\n")
+    s3 := context_stat_signature_cached(&cache, dir, "", [])
+    testing.expect(cache.recompiles == 2, "editing .dockerignore triggers recompile")
+    testing.expect(s3 == context_stat_signature(dir, "", []), "updated cached signature matches uncached")
+    testing.expect(s3 != s2, "new ignore rule changes stat signature")
+
+    // Creating `.containerignore` (higher precedence) invalidates the cache.
+    write_file_in(dir, ".containerignore", "*.tmp\n")
+    s4 := context_stat_signature_cached(&cache, dir, "", [])
+    testing.expect(cache.recompiles == 3, "creating .containerignore triggers recompile")
+    testing.expect(s4 == context_stat_signature(dir, "", []), "containerignore cached signature matches uncached")
+
+    // `context_watch_dirs_cached` collects non-pruned directories and honors `max_dirs` cap.
+    dirs := context_watch_dirs_cached(&cache, dir, "", ["ignored-dir"], 16)
+    testing.expect(dirs.len >= 2, "root and non-ignored subdir collected")
+    has_sub := false
+    has_ignored := false
+    for d in dirs {
+      if strings.ends_with(d, "/sub") { has_sub = true }
+      if strings.ends_with(d, "/ignored-dir") { has_ignored = true }
+    }
+    testing.expect(has_sub && !has_ignored, "watch dir list includes sub/ and prunes ignored-dir/")
+    capped := context_watch_dirs_cached(&cache, dir, "", [], 1)
+    testing.expect(capped.len == 2, "max_dirs=1 stops early at max_dirs+1")
+  }
+}
+
+fn test_os_context_watcher_detects_edits_and_falls_back_cleanly() {
+  region {
+    sc := scratch_enter("draw-os-watch-test")
+    defer scratch_leave(&sc)
+    dir := sc.dir
+    recipe_path := strings.format("{}/image.dcf", dir)
+    write_file_in(dir, "image.dcf", "name = w\nfrom = alpine:3.20\n")
+    write_file_in(dir, "src/main.txt", "hello")
+    write_file_in(dir, ".git/HEAD", "ref: refs/heads/main\n")
+
+    ignore_cache := ContextIgnoreCache{}
+    defer context_ignore_cache_clear(&ignore_cache)
+    cw := context_watcher_init(100)
+    defer context_watcher_close(&cw)
+
+    ok := context_watcher_sync(&cw, &ignore_cache, recipe_path, dir, "", [], [], true)
+    testing.expect(ok && context_watcher_os_active(&cw), "OS file watcher activated for small context")
+    testing.expect(context_watcher_dir_count(&cw) == 2, "watches root and src/ (pruning .git/)")
+
+    // Idle wait times out cleanly without walking the filesystem.
+    _ = context_watcher_drain(&cw)
+    idle_ev := context_watcher_wait(&cw, 30)
+    testing.expect(idle_ev == WatchWaitTimeout, "idle watcher returns timeout when nothing changed")
+
+    // File edit inside watched subdirectory triggers WatchWaitChanged.
+    write_file_in(dir, "src/main.txt", "updated-content")
+    edit_ev := context_watcher_wait(&cw, 500)
+    testing.expect(edit_ev == WatchWaitChanged || edit_ev == WatchWaitRescan, "watcher detects file edit")
+
+    // Creating a new subdirectory triggers WatchWaitRescan so watches can be refreshed.
+    _ = fs.make_directory_all(strings.format("{}/src/nested", dir)) catch {}
+    dir_ev := context_watcher_wait(&cw, 500)
+    testing.expect(dir_ev == WatchWaitRescan, "creating a subdirectory requests watch resync")
+
+    // Exceeding max_os_dirs cleanly falls back to adaptive polling with backoff & reset.
+    cw.max_os_dirs = 1
+    fallback_ok := context_watcher_sync(&cw, &ignore_cache, recipe_path, dir, "", [], [], true)
+    testing.expect(!fallback_ok && !context_watcher_os_active(&cw), "oversized tree falls back to adaptive polling")
+    prev_iv := cw.cur_poll_ms
+    fb_ev := context_watcher_wait(&cw, 10)
+    testing.expect(fb_ev == WatchWaitFallback, "fallback mode returns WatchWaitFallback")
+    testing.expect(cw.cur_poll_ms > prev_iv, "adaptive polling backs off on idle ticks")
+    context_watcher_note_change(&cw)
+    testing.expect(cw.cur_poll_ms == cw.base_interval_ms, "change resets adaptive poll interval to base")
+  }
+}
+
+fn test_batched_inspect_script_and_parser_verify_and_sbom() {
+  region {
+    nonce := "abc123def456"
+    checks: [6]VerifyCheckSpec = [
+      .{ cmd: "echo hello-one", expect: "hello-one", expect_exit: 0 },
+      .{ cmd: "printf 'no-newline'", expect: "no-newline", expect_exit: 0 },
+      .{ cmd: "exit 7", expect: "", expect_exit: 7 },
+      .{ cmd: "cd /tmp && pwd", expect: "/tmp", expect_exit: 0 },
+      .{ cmd: "pwd", expect: "/", expect_exit: 0 },
+      .{ cmd: "echo \"it's ok\" >&2", expect: "it's ok", expect_exit: 0 },
+    ]
+    script := render_batch_inspect_script(nonce, checks[..], false)
+    sh_path := process.find_executable("sh") catch "/bin/sh"
+    cap := process.capture_text(
+      sh_path,
+      [sh_path, "-c", script],
+      .{ environment: inherit_env(), group: true },
+      .{ timeout: 30 * time.Second, output_limit: 256 * 1024, error_limit: 64 * 1024 },
+    ) catch {
+      testing.expect(false, "sh executed batch verify script")
+      return
+    }
+    parsed := parse_batch_inspect_output(nonce, checks[..], false, "localhost/test:v1", cap.output, cap.errors, #cast(i32, cap.exit.code), cap.exit.finished, cap.timed_out)
+    testing.expect(parsed.probed, "probe marker detected")
+    testing.expect(parsed.verify_ok, parsed.verify_err)
+
+    // Exit code mismatch reports exact check index, exit code, and output.
+    fail_checks: [2]VerifyCheckSpec = [
+      .{ cmd: "echo first-ok", expect: "first-ok", expect_exit: 0 },
+      .{ cmd: "echo boom-err >&2; exit 3", expect: "", expect_exit: 0 },
+    ]
+    fscript := render_batch_inspect_script(nonce, fail_checks[..], false)
+    fcap := process.capture_text(
+      sh_path,
+      [sh_path, "-c", fscript],
+      .{ environment: inherit_env(), group: true },
+      .{ timeout: 30 * time.Second, output_limit: 256 * 1024, error_limit: 64 * 1024 },
+    ) catch {
+      testing.expect(false, "sh executed failing batch verify script")
+      return
+    }
+    fparsed := parse_batch_inspect_output(nonce, fail_checks[..], false, "localhost/test:v1", fcap.output, fcap.errors, #cast(i32, fcap.exit.code), fcap.exit.finished, fcap.timed_out)
+    testing.expect(fparsed.probed && !fparsed.verify_ok, "check #2 exit mismatch fails")
+    testing.expect(contains(fparsed.verify_err, "verify check #2") && contains(fparsed.verify_err, "exited 3 (expected 0)") && contains(fparsed.verify_err, "boom-err"), fparsed.verify_err)
+
+    // Expected substring mismatch reports exact check index and actual output.
+    sub_checks: [2]VerifyCheckSpec = [
+      .{ cmd: "echo pass", expect: "pass", expect_exit: 0 },
+      .{ cmd: "echo actual-val", expect: "wanted-val", expect_exit: 0 },
+    ]
+    sscript := render_batch_inspect_script(nonce, sub_checks[..], false)
+    scap := process.capture_text(
+      sh_path,
+      [sh_path, "-c", sscript],
+      .{ environment: inherit_env(), group: true },
+      .{ timeout: 30 * time.Second, output_limit: 256 * 1024, error_limit: 64 * 1024 },
+    ) catch {
+      testing.expect(false, "sh executed substring mismatch script")
+      return
+    }
+    sparsed := parse_batch_inspect_output(nonce, sub_checks[..], false, "localhost/test:v1", scap.output, scap.errors, #cast(i32, scap.exit.code), scap.exit.finished, scap.timed_out)
+    testing.expect(sparsed.probed && !sparsed.verify_ok, "check #2 expect mismatch fails")
+    testing.expect(contains(sparsed.verify_err, "verify check #2") && contains(sparsed.verify_err, "wanted-val") && contains(sparsed.verify_err, "actual-val"), sparsed.verify_err)
+
+    // Combined probe + SBOM + verify checks parsed from one output stream.
+    combo_out := strings.format(
+      "__DRAW_PROBE_{}__\n__DRAW_SBOM_BEGIN_{}__\nos|alpine|3.20.3\napk|musl|1.2.5-r0|x86_64|\nend|ok\n\n__DRAW_SBOM_END_{}__:0\n__DRAW_CHK_BEGIN_{}_0__\nok-from-combo\n\n__DRAW_CHK_END_{}_0__:0\n",
+      nonce, nonce, nonce, nonce, nonce,
+    )
+    one_chk: [1]VerifyCheckSpec = [.{ cmd: "echo ok-from-combo", expect: "ok-from-combo", expect_exit: 0 }]
+    cparsed := parse_batch_inspect_output(nonce, one_chk[..], true, "localhost/test:v1", combo_out, "", 0, true, false)
+    testing.expect(cparsed.probed && cparsed.verify_ok && cparsed.has_scan && cparsed.scan.complete, "combined probe+sbom+verify parsed cleanly")
+    testing.expect(cparsed.scan.os_id == "alpine" && cparsed.scan.packages.len == 1 && cparsed.scan.packages[0].name == "musl", "SBOM scan parsed from batch output")
+
+    // Unrunnable cross-arch container (no probe marker) reports probed=false.
+    no_probe := parse_batch_inspect_output(nonce, one_chk[..], true, "localhost/arm:v1", "", "exec format error", 126, true, false)
+    testing.expect(!no_probe.probed && !no_probe.verify_ok, "missing probe marker detects unrunnable platform")
+
+    // Stub container runtime proves 5 verify checks invoke `run` EXACTLY ONCE.
+    sc := scratch_enter("draw-batch-stub-test")
+    defer scratch_leave(&sc)
+    log_path := strings.format("{}/invocations.log", sc.dir)
+    stub_cli := strings.format("{}/podman", sc.dir)
+    stub_body := strings.format("#!/bin/sh\necho run >> '{}'\nwhile [ $# -gt 1 ]; do shift; done\nexec sh -c \"$1\"\n", log_path)
+    testing.expect(write_stub_tool(stub_cli, stub_body), "stub podman written")
+    five_checks: [5]VerifyCheckSpec = [
+      .{ cmd: "echo c1", expect: "c1", expect_exit: 0 },
+      .{ cmd: "echo c2", expect: "c2", expect_exit: 0 },
+      .{ cmd: "echo c3", expect: "c3", expect_exit: 0 },
+      .{ cmd: "exit 2", expect: "", expect_exit: 2 },
+      .{ cmd: "echo c5", expect: "c5", expect_exit: 0 },
+    ]
+    ver_err: str = ""
+    ok := run_verify_checks(stub_cli, "localhost/fake:v1", "", five_checks[..], &ver_err)
+    testing.expect(ok, ver_err)
+    inv_log := read_text(log_path)
+    testing.expect(count_of(inv_log, "run\n") == 1, strings.format("5 verify checks must boot container once, got: {}", inv_log))
+  }
+}
+
+fn test_cached_sbom_reuse_on_cache_hit_with_signing() {
+  region {
+    sc := scratch_enter("draw-cached-sbom-sign-test")
+    defer scratch_leave(&sc)
+
+    loaded := parse_recipe_source("name = cached-sign-app\nfrom = alpine:3.20\ntags = [\"localhost/cached-sign-app:v1\"]\n", "app.dcf")
+    testing.expect(loaded.ok, loaded.error)
+    r := &loaded.recipe
+    digest := "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    pkgs: [1]OsPackage = [.{ kind: "apk", name: "musl", version: "1.2.5-r0", arch: "x86_64" }]
+    scan := PackageScan{
+      os_id: "alpine",
+      os_version: "3.20.3",
+      packages: pkgs[..],
+      complete: true,
+    }
+    base_res := BuildResult{
+      ok: true,
+      cached: true,
+      target: "oci",
+      primary_tag: "localhost/cached-sign-app:v1",
+      image_digest: digest,
+      artifact_id: digest,
+      recipe_hash: r.recipe_hash,
+      context_hash: "ctx1234567890abc",
+    }
+    first_sha: str = ""
+    sbom_path := write_sbom_as_with_sha(r, r.name, &base_res, &scan, &first_sha)
+    testing.expect(sbom_path.len > 0 && first_sha.len == 64, "initial SBOM written with SHA-256")
+    orig_bytes := read_text(sbom_path)
+
+    // Cache hit WITH `--sign`: reuses the existing SBOM without re-scanning or overwriting it!
+    key_path := strings.format("{}/sign.key", sc.dir)
+    pub_path := strings.format("{}/sign.key.pub", sc.dir)
+    opts := BuildOptions{ force_sign: true, sign_key: key_path }
+    fin := finalize_build(r, &opts, base_res)
+    testing.expect(fin.ok, fin.error)
+    testing.expect(fin.sbom_path == sbom_path, "reused existing SBOM path")
+    testing.expect(read_text(sbom_path) == orig_bytes, "cached SBOM preserved verbatim without rescanning")
+    testing.expect(contains(orig_bytes, "pkg:apk/alpine/musl@1.2.5-r0"), "cached package list preserved")
+    vr := verify_signature_file(fin.signature_path, pub_path, true)
+    testing.expect(vr.ok && vr.sbom_verified, vr.error)
+
+    // Digest change (e.g. pushed manifest digest differs from local id) MUST NOT reuse stale SBOM.
+    other_res := base_res
+    other_res.image_digest = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+    other_sha: str = ""
+    testing.expect(!try_reuse_cached_sbom(sbom_path, &other_res, &other_sha), "digest mismatch rejects cached SBOM")
+
+    // Non-regular file (symlink) MUST NOT be reused as a cached SBOM.
+    sym_path := strings.format("{}/sym.sbom.json", sc.dir)
+    _ = fs.symbolic_link(sbom_path, sym_path) catch {}
+    if fs.exists(sym_path) {
+      testing.expect(!try_reuse_cached_sbom(sym_path, &base_res, &other_sha), "symlink SBOM rejected")
+    }
+  }
+}
+
+fn test_parallel_multi_arch_and_tag_push_waves() {
+  region {
+    sc := scratch_enter("draw-parallel-oci-test")
+    defer scratch_leave(&sc)
+
+    // 1. Tag push wave planning: same-repo aliases wait for wave 1; distinct repos run in wave 1.
+    same_repo: [3]str = ["ghcr.io/org/app:v1", "ghcr.io/org/app:v2", "ghcr.io/org/app:latest"]
+    w_same := plan_tag_push_waves(same_repo[..])
+    testing.expect(w_same.wave1.len == 1 && w_same.wave1[0] == 0, "same-repo wave 1 pushes primary tag first")
+    testing.expect(w_same.wave2.len == 2 && w_same.wave2[0] == 1 && w_same.wave2[1] == 2, "same-repo wave 2 pushes aliases in parallel")
+
+    multi_repo: [3]str = ["ghcr.io/org/app:v1", "docker.io/org/app:v1", "ghcr.io/org/app:latest"]
+    w_multi := plan_tag_push_waves(multi_repo[..])
+    testing.expect(w_multi.wave1.len == 2 && w_multi.wave1[0] == 0 && w_multi.wave1[1] == 1, "distinct repos push in parallel in wave 1")
+    testing.expect(w_multi.wave2.len == 1 && w_multi.wave2[0] == 2, "remaining alias pushes in wave 2")
+
+    // 2. Stub podman verifies parallel multi-arch build (`--iidfile` + sequential `manifest add`) and parallel `push_oci_tags`.
+    log_path := strings.format("{}/podman.log", sc.dir)
+    stub_podman := strings.format("{}/podman", sc.dir)
+    stub_body := strings.format(
+      "#!/bin/sh\necho \"$*\" >> '{}'\ncmd=\"$1\"\nif [ \"$cmd\" = build ]; then\n  iid=\"\"\n  plat=\"\"\n  while [ $# -gt 0 ]; do\n    if [ \"$1\" = --iidfile ]; then iid=\"$2\"; shift; fi\n    if [ \"$1\" = --platform ]; then plat=\"$2\"; shift; fi\n    shift\n  done\n  if [ -n \"$iid\" ]; then printf 'sha256:%s\\n' \"$(echo \"$plat\" | tr '/' '_')\" > \"$iid\"; fi\n  exit 0\nfi\nif [ \"$cmd\" = push ]; then\n  df=\"\"\n  while [ $# -gt 0 ]; do\n    if [ \"$1\" = --digestfile ]; then df=\"$2\"; shift; fi\n    shift\n  done\n  if [ -n \"$df\" ]; then printf 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n' > \"$df\"; fi\n  exit 0\nfi\nif [ \"$cmd\" = image ] && [ \"$2\" = inspect ]; then\n  echo 'sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'\n  exit 0\nfi\nexit 0\n",
+      log_path,
+    )
+    testing.expect(write_stub_tool(stub_podman, stub_body), "stub podman written")
+
+    loaded := parse_recipe_source("name = ma-app\nfrom = alpine:3.20\nplatforms = [\"linux/amd64\", \"linux/arm64\"]\ntags = [\"ghcr.io/org/ma:v1\", \"docker.io/org/ma:v1\", \"ghcr.io/org/ma:latest\"]\n", "ma.dcf")
+    testing.expect(loaded.ok, loaded.error)
+    r := &loaded.recipe
+    opts := BuildOptions{}
+    cf_path := strings.format("{}/ma.Containerfile", sc.dir)
+    _ = fs.write_text(cf_path, "FROM alpine:3.20\n") catch {}
+
+    // Multi-arch build uses `--iidfile` per arch and adds them in deterministic `plats` order.
+    merr := build_podman_multi_arch(stub_podman, cf_path, r, &opts, "ma-app", r.tags[0], r.platforms, inherit_env(), 60)
+    testing.expect(merr.len == 0, merr)
+    plog := read_text(log_path)
+    testing.expect(contains(plog, "--platform linux/amd64") && contains(plog, "--platform linux/arm64"), "both platforms built")
+    testing.expect(contains(plog, "--iidfile"), "parallel multi-arch builds use --iidfile")
+    add1 := strings.find(plog, "manifest add ghcr.io/org/ma:v1 sha256:linux_amd64") catch 0
+    add2 := strings.find(plog, "manifest add ghcr.io/org/ma:v1 sha256:linux_arm64") catch 0
+    testing.expect(add1 > 0 && add2 > add1, "manifest add runs sequentially in deterministic platform order")
+
+    // Tag pushes push all 3 tags and capture primary digest.
+    dig: str = ""
+    perr: str = ""
+    pok := push_oci_tags(stub_podman, r, &opts, "ma-app", r.tags, false, &dig, &perr)
+    testing.expect(pok, perr)
+    testing.expect(dig == "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", dig)
+    plog2 := read_text(log_path)
+    testing.expect(contains(plog2, "push --digestfile") && contains(plog2, "docker.io/org/ma:v1") && contains(plog2, "ghcr.io/org/ma:latest"), "all 3 tags pushed across parallel waves")
+  }
+}
+
+fn test_aws_console_output_throttled_during_polling() {
+  region {
+    sc := scratch_enter("draw-aws-throttle-test")
+    defer scratch_leave(&sc)
+
+    // Happy path: pending -> running -> 503 -> stopped. Only 1 GetConsoleOutput call (on stopped).
+    ok_run := run_cloud("aws_ami", "aws-ok", 5 * time.Second)
+    testing.expect(ok_run.res.ok, ok_run.res.error)
+    testing.expect(ok_run.calls.describe_instances >= 4, "DescribeInstances polled 4+ times")
+    testing.expect(ok_run.calls.console_reads == 1, strings.format("expected 1 console read on stopped, got {}", ok_run.calls.console_reads))
+
+    // Long running wait: GetConsoleOutput is throttled to ~1 per AwsConsolePollEvery ticks (+1 on timeout).
+    slow_run := run_cloud("aws_ami", "aws-still-provisioning", 250 * time.Millisecond)
+    testing.expect(!slow_run.res.ok, "still-provisioning times out")
+    testing.expect(slow_run.calls.describe_instances >= 10, "polled DescribeInstances many times")
+    testing.expect(slow_run.calls.console_reads * 3 < slow_run.calls.describe_instances, strings.format("console_reads ({}) must be heavily throttled vs describe_instances ({})", slow_run.calls.console_reads, slow_run.calls.describe_instances))
+
+    // DescribeInstances errors: never spams GetConsoleOutput on every failed poll tick.
+    err_run := run_cloud("aws_ami", "aws-instance-errors", 150 * time.Millisecond)
+    testing.expect(!err_run.res.ok, "instance errors fail")
+    testing.expect(err_run.calls.console_reads <= 1, strings.format("expected <=1 console read on DescribeInstances errors, got {}", err_run.calls.console_reads))
+  }
+}
+
+fn test_do_spaces_parallel_multipart_many_parts_ordered_completion() {
+  region {
+    sc := scratch_enter("draw-do-many-parts-test")
+    defer scratch_leave(&sc)
+    // 80 bytes split into 10 parts of 8 bytes (> SpacesUploadWorkers=4), verifying workers loop
+    // across multiple parts with seek+hash+PUT and CompleteMultipartUpload orders parts 1..10.
+    disk_path := strings.format("{}/ten-parts.qcow2", sc.dir)
+    _ = fs.write_text(disk_path, "0000000111111112222222233333333444444445555555566666666777777778888888899999999a") catch {}
+
+    m := #alloc(MockCloud)
+    t := mock_start("do-many", m)
+    testing.expect(t != nil, "mock cloud started")
+    if t == nil { return }
+    pool := native_http_pool_init(false, 30, false)
+    defer http.pool_close(&pool)
+    api := SpacesApi{
+      endpoint: strings.format("http://127.0.0.1:{}", m.port),
+      region: "nyc3",
+      bucket: "mock-bucket",
+      access_key: DoMockKey,
+      secret_key: DoMockSecret,
+      pool: &pool,
+    }
+    res := spaces_upload(&api, "draw/ten-parts.qcow2", disk_path, 8, 5 * time.Second, 5 * time.Millisecond)
+    log := mock_stop(m, t)
+    testing.expect(res.error.len == 0, res.error)
+    testing.expect(m.calls.spaces_puts == 10, strings.format("expected 10 part PUTs, got {}", m.calls.spaces_puts))
+    // Verify CompleteMultipartUpload lists parts 1..10 in strictly ascending order.
+    prev_pos: usize = 0
+    for pn in 1..11 {
+      region scratch(block: 4 * 1024) {
+        needle := strings.format("<Part><PartNumber>{}</PartNumber><ETag>\"etag-", pn)
+        pos := strings.find(log, needle) catch 0
+        testing.expect(pos > prev_pos, strings.format("part {} missing or out of order in CompleteMultipartUpload", pn))
+        prev_pos = pos
+      }
+    }
+  }
+}

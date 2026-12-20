@@ -5,7 +5,6 @@ use "core/parse"
 use "heap/strings"
 use "std/console"
 use "std/fs"
-use "std/time"
 use core "../core"
 use kit "../deps/kit"
 
@@ -590,6 +589,11 @@ fn cmd_watch(args: []const str) i32 in region {
   opts := build_opts_from_args(args)
 
   state_mem: region
+  ignore_cache := core.ContextIgnoreCache{}
+  defer core.context_ignore_cache_clear(&ignore_cache)
+  watcher := core.context_watcher_init(interval_ms)
+  defer core.context_watcher_close(&watcher)
+
   last_recipe_hash: str = ""
   last_ctx_hash: str = ""
   last_err: str = ""
@@ -599,12 +603,38 @@ fn cmd_watch(args: []const str) i32 in region {
   cached_emit_path: str = ""
   cached_ignore: []str
   cached_extra_paths: []str
+  cached_is_oci := false
   last_recipe_meta := fs.Metadata{}
   has_valid_recipe := false
   has_recipe_meta := false
+  first_tick := true
+  watcher_synced := false
+  need_resync := false
 
-  console.println("draw watch: watching '{}' and its context (poll {}ms, Ctrl+C to stop)...", path, interval_ms)
+  console.println("draw watch: watching '{}' and its context (interval {}ms, Ctrl+C to stop)...", path, interval_ms)
   for {
+    if !first_tick {
+      if !watcher_synced || need_resync {
+        _ = core.context_watcher_sync(
+          &watcher,
+          &ignore_cache,
+          path,
+          cached_context,
+          cached_emit_path,
+          cached_ignore,
+          cached_extra_paths,
+          has_valid_recipe && cached_is_oci,
+        )
+        _ = core.context_watcher_drain(&watcher)
+        watcher_synced = true
+        need_resync = false
+      }
+      ev := core.context_watcher_wait(&watcher, 0)
+      if ev == core.WatchWaitTimeout { continue }
+      if ev == core.WatchWaitRescan { need_resync = true }
+    }
+    first_tick = false
+
     region tick_mem(block: 64 * 1024) {
       cur_meta := fs.Metadata{}
       cur_meta_ok := true
@@ -614,24 +644,30 @@ fn cmd_watch(args: []const str) i32 in region {
       }
 
       // Fast path: when the recipe file's stat metadata, imported `extend`/`use` / VM file
-      // provisioner sources, and the context's stat-only signature are unchanged, skip recipe
-      // re-parsing and full SHA-256 content hashing completely.
+      // provisioner sources, and the context's stat-only signature (with cached ignore rules)
+      // are unchanged, skip recipe re-parsing and full SHA-256 content hashing completely.
       if has_valid_recipe && has_recipe_meta && cur_meta_ok && meta_equal(&cur_meta, &last_recipe_meta) {
         cur_extra := extra_files_stat_sig(cached_extra_paths)
         if cur_extra == last_extra_sig {
-          cur_sig := core.context_stat_signature(cached_context, cached_emit_path, cached_ignore)
+          cur_sig := if cached_is_oci {
+            core.context_stat_signature_cached(&ignore_cache, cached_context, cached_emit_path, cached_ignore)
+          } else {
+            ""
+          }
           if cur_sig == last_stat_sig {
             if once { return 0 }
-            time.sleep(interval_ms * time.Millisecond)
             continue
           }
         }
       }
+      core.context_watcher_note_change(&watcher)
 
       loaded := core.load_recipe_file(path)
       if !loaded.ok {
         has_valid_recipe = false
         has_recipe_meta = false
+        cached_is_oci = false
+        need_resync = true
         if loaded.error != last_err {
           console.eprintln("draw watch: waiting for valid recipe '{}': {}", path, loaded.error)
           prev_r := #clone(last_recipe_hash)
@@ -650,7 +686,6 @@ fn cmd_watch(args: []const str) i32 in region {
           cached_extra_paths = []
         }
         if once { return 1 }
-        time.sleep(interval_ms * time.Millisecond)
         continue
       }
 
@@ -658,9 +693,14 @@ fn cmd_watch(args: []const str) i32 in region {
       emit_path := effective_emit_path(r, &opts)
       extra_paths := collect_watch_extra_paths(r)
       extra_sig := extra_files_stat_sig(extra_paths)
-      stat_sig := core.context_stat_signature(r.context, emit_path, r.ignore)
-      ctx_h := if r.target == "oci" {
-        core.hash_context_dir_with_ignores(r.context, emit_path, r.ignore)
+      is_oci := r.target == "oci"
+      stat_sig := if is_oci {
+        core.context_stat_signature_cached(&ignore_cache, r.context, emit_path, r.ignore)
+      } else {
+        ""
+      }
+      ctx_h := if is_oci {
+        core.hash_context_dir_with_ignores_cached(&ignore_cache, r.context, emit_path, r.ignore)
       } else {
         core.sha256_short_hex(core.render_vm_provision_script(r))
       }
@@ -672,7 +712,7 @@ fn cmd_watch(args: []const str) i32 in region {
         tick_opts := opts
         tick_opts.precomputed_ctx_hash = ctx_h
         res := core.BuildResult{}
-        if r.target == "oci" {
+        if is_oci {
           res = core.build_oci_recipe(r, &tick_opts)
         } else {
           res = core.build_vm_recipe(r, &tick_opts)
@@ -710,14 +750,15 @@ fn cmd_watch(args: []const str) i32 in region {
         cached_ignore = clone_str_slice(r.ignore)
         cached_extra_paths = clone_str_slice(extra_paths)
       }
+      cached_is_oci = is_oci
       last_err = ""
       last_recipe_meta = cur_meta
       has_recipe_meta = cur_meta_ok
       has_valid_recipe = true
+      need_resync = true
 
       if once { return 0 }
     }
-    time.sleep(interval_ms * time.Millisecond)
   }
   return 0
 }

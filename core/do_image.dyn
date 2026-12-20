@@ -18,17 +18,23 @@
 // and of the presigned URL before it is reported.
 
 use "core/crypto/sha256"
+use atomic "core/sync/atomic"
 use json "heap/encoding/json"
 use "heap/strings"
 use "std/fs"
 use "std/net/http"
 use "std/process"
+use "std/thread/posix"
 use "std/time"
 use kit "../deps/kit"
 
 /// The size of one part of a multipart upload to Spaces when `BuildOptions.upload_part_size` is unset.
 /// A disk no larger than this goes up in a single PUT.
 const DefaultUploadPartSize: u64 = 64 * 1024 * 1024
+
+/// Maximum concurrent part uploads for a multipart Spaces upload (overlaps disk reads,
+/// SHA-256 hashing, and HTTP PUTs across separate keep-alive connections).
+const SpacesUploadWorkers: usize = 4
 
 pub struct DoCredentials {
   token: str,
@@ -277,9 +283,15 @@ struct SpacesPreparedCall {
   url: str,
   payload_hash: str,
   timeout_secs: i64,
+  abort: *atomic.AtomicU32,
 }
 
+const SpacesAbortedSentinel: str = "__draw_spaces_aborted__"
+
 fn spaces_call_step(p: *SpacesPreparedCall) PollStep in region {
+  if p.abort != nil && atomic.load_u32(p.abort, atomic.Acquire) != 0 {
+    return .{ state: PollFailed, detail: SpacesAbortedSentinel }
+  }
   c := p.call
   r := spaces_request_prepared(c.api, c.method, p.path, p.host, p.canon_query, p.url, p.payload_hash, c.body, p.timeout_secs)
   // CompleteMultipartUpload can answer 200 with an error document: that is a failure to retry.
@@ -289,6 +301,9 @@ fn spaces_call_step(p: *SpacesPreparedCall) PollStep in region {
       c.answer = #clone(r.body)
     }
     return .{ state: PollDone }
+  }
+  if p.abort != nil && atomic.load_u32(p.abort, atomic.Acquire) != 0 {
+    return .{ state: PollFailed, detail: SpacesAbortedSentinel }
   }
   if r.ok { return .{ state: PollWaiting, detail: strings.format("{} answered with an error: {}", c.what, strings.trim(r.body)) } }
   hr := HttpResp{ status: r.status, body: r.body, ok: r.ok }
@@ -303,7 +318,20 @@ struct SpacesCallOutcome {
 
 // Runs `c` until it succeeds, fails for good, or `deadline` passes (then the error says it
 // timed out, with the last failure).
-fn spaces_call(c: *SpacesCall, deadline: *const time.Deadline, wait: i64, interval: i64) SpacesCallOutcome in region out {
+fn spaces_call(c: *SpacesCall, deadline: *const time.Deadline, wait: i64, interval: i64) SpacesCallOutcome in region {
+  return spaces_call_abortable(c, deadline, wait, interval, nil)
+}
+
+fn spaces_call_abortable(
+  c: *SpacesCall,
+  deadline: *const time.Deadline,
+  wait: i64,
+  interval: i64,
+  abort: *atomic.AtomicU32,
+) SpacesCallOutcome in region out {
+  if abort != nil && atomic.load_u32(abort, atomic.Acquire) != 0 {
+    return .{ ok: false, error: SpacesAbortedSentinel }
+  }
   region prep(block: 64 * 1024) {
     path := spaces_object_path(c.api, c.key)
     origin := spaces_origin(c.api.endpoint)
@@ -330,6 +358,7 @@ fn spaces_call(c: *SpacesCall, deadline: *const time.Deadline, wait: i64, interv
       url: url,
       payload_hash: sha256_hex(c.body),
       timeout_secs: req_timeout_s,
+      abort: abort,
     }
     in out {
       r := poll_until<SpacesPreparedCall>(left, interval, spaces_call_step, &p)
@@ -395,9 +424,121 @@ struct UploadOutcome {
   cleanup: str,
 }
 
-// Uploads the file at `path` to `key`: one PUT when it fits in a part, else a multipart upload of
-// `part_size` parts. Every request is retried on transient errors until `wait` has passed. A failed
-// multipart upload is aborted.
+struct SpacesPartResult {
+  part_idx: usize,
+  ok: bool,
+  etag: str,
+  error: str,
+}
+
+struct SpacesUploadWorkerOut {
+  mem: region,
+  results: [..]SpacesPartResult,
+}
+
+struct SpacesUploadPool {
+  api: *const SpacesApi,
+  key: str,
+  id_q: str,
+  path: str,
+  size: u64,
+  part_size: u64,
+  total_parts: usize,
+  deadline: time.Deadline,
+  wait: i64,
+  interval: i64,
+  preload_roots: bool,
+  next_part: atomic.AtomicUsize,
+  aborted: atomic.AtomicU32,
+}
+
+struct SpacesUploadWorkerCtx {
+  pool: *SpacesUploadPool,
+  out: *SpacesUploadWorkerOut,
+}
+
+fn spaces_upload_worker(ctx: *SpacesUploadWorkerCtx) {
+  p := ctx.pool
+  out := ctx.out
+  region worker_mem {
+    f := fs.open(p.path) catch {
+      idx := atomic.fetch_add_usize(&p.next_part, 1, atomic.AcqRel)
+      if idx < p.total_parts {
+        in out.mem {
+          #push(&out.results, .{ part_idx: idx, ok: false, error: strings.format("cannot read the flattened disk '{}'", p.path) })
+        }
+      }
+      atomic.store_u32(&p.aborted, 1, atomic.Release)
+      return
+    }
+    defer fs.close(&f)
+
+    worker_http := native_http_pool_init(true, 300, p.preload_roots)
+    defer http.pool_close(&worker_http)
+    local_api := p.api.*
+    local_api.pool = &worker_http
+
+    part_buf := #alloc([]u8, #cast(usize, p.part_size))
+    for {
+      if atomic.load_u32(&p.aborted, atomic.Acquire) != 0 { break }
+      idx := atomic.fetch_add_usize(&p.next_part, 1, atomic.AcqRel)
+      if idx >= p.total_parts { break }
+
+      part_num := #cast(u32, idx + 1)
+      off := idx * p.part_size
+      n := p.size - off
+      if n > p.part_size { n = p.part_size }
+
+      failed := false
+      region part_mem(block: 64 * 1024) {
+        seek_ok := true
+        _ = fs.seek(&f, #cast(isize, off), fs.SeekStart) catch {
+          seek_ok = false
+          break 0
+        }
+        data := if seek_ok { read_into(&f, part_buf[..#cast(usize, n)]) } else { part_buf[..0] }
+        perr: str = ""
+        if !seek_ok || data.len != n {
+          perr = strings.format("cannot read the flattened disk '{}'", p.path)
+        } else {
+          c: SpacesCall
+          c.api = &local_api
+          c.method = "PUT"
+          c.key = p.key
+          c.query = strings.format("partNumber={}&uploadId={}", part_num, p.id_q)
+          c.body = data
+          c.what = strings.format("Spaces UploadPart {}", part_num)
+          part_res := spaces_call_abortable(&c, &p.deadline, p.wait, p.interval, &p.aborted)
+          if !part_res.ok {
+            perr = part_res.error
+          } else if c.etag.len == 0 {
+            perr = strings.format("Spaces UploadPart {} returned no ETag", part_num)
+          } else {
+            in out.mem {
+              #push(&out.results, .{ part_idx: idx, ok: true, etag: #clone(c.etag) })
+            }
+          }
+          #clear(&c.keep)
+        }
+        if perr.len > 0 {
+          in out.mem {
+            #push(&out.results, .{ part_idx: idx, ok: false, error: #clone(perr) })
+          }
+          if perr != SpacesAbortedSentinel {
+            atomic.store_u32(&p.aborted, 1, atomic.Release)
+          }
+          failed = true
+        }
+      }
+      if failed { break }
+    }
+  }
+}
+
+// Uploads the file at `path` to `key`: one PUT when it fits in a part, else a pipelined parallel
+// multipart upload of `part_size` parts across up to `SpacesUploadWorkers` concurrent workers.
+// Every request is retried on transient errors until `wait` has passed. A failed multipart upload
+// stops remaining workers cleanly and aborts the upload.
 fn spaces_upload(api: *const SpacesApi, key: str, path: str, part_size: u64, wait: i64, interval: i64) UploadOutcome in region out {
   info := fs.metadata(path) catch {
     return .{ error: strings.format("cannot read the flattened disk '{}'", path) }
@@ -406,10 +547,10 @@ fn spaces_upload(api: *const SpacesApi, key: str, path: str, part_size: u64, wai
   f := fs.open(path) catch {
     return .{ error: strings.format("cannot read the flattened disk '{}'", path) }
   }
-  defer fs.close(&f)
   deadline := time.deadline_after(wait)
 
   if size <= part_size {
+    defer fs.close(&f)
     region scratch(block: 64 * 1024) {
       data := read_up_to(&f, size)
       if data.len != size {
@@ -427,6 +568,7 @@ fn spaces_upload(api: *const SpacesApi, key: str, path: str, part_size: u64, wai
       }
     }
   }
+  fs.close(&f)
 
   init: SpacesCall
   init.api = api
@@ -443,53 +585,107 @@ fn spaces_upload(api: *const SpacesApi, key: str, path: str, part_size: u64, wai
   id_q := url_encode_form(upload_id)
   abort_q := strings.format("uploadId={}", id_q)
 
-  done := strings.make_builder(256)
+  total_parts := #cast(usize, (size + part_size - 1) / part_size)
+  n_workers := if total_parts < SpacesUploadWorkers { total_parts } else { SpacesUploadWorkers }
+  if n_workers == 0 { n_workers = 1 }
+
+  done := strings.make_builder(64 + total_parts * 80)
   strings.push(&done, "<CompleteMultipartUpload>")
-  region buf_mem {
-    part_buf := #alloc([]u8, #cast(usize, part_size))
-    part: u32 = 1
-    off: u64 = 0
-    for off < size {
-      region part_mem(block: 64 * 1024) {
-        n := size - off
-        if n > part_size { n = part_size }
-        data := read_into(&f, part_buf[..#cast(usize, n)])
-        perr: str = ""
-        if data.len != n {
-          perr = strings.format("cannot read the flattened disk '{}'", path)
-        } else {
-          c: SpacesCall
-          c.api = api
-          c.method = "PUT"
-          c.key = key
-          c.query = strings.format("partNumber={}&uploadId={}", part, id_q)
-          c.body = data
-          c.what = strings.format("Spaces UploadPart {}", part)
-          part_res := spaces_call(&c, &deadline, wait, interval)
-          if !part_res.ok {
-            perr = part_res.error
-          } else if c.etag.len == 0 {
-            perr = strings.format("Spaces UploadPart {} returned no ETag", part)
-          }
-          if perr.len > 0 {
-            in out {
-              return .{ error: #clone(perr), cleanup: spaces_cleanup(api, key, abort_q, "Spaces AbortMultipartUpload", interval) }
-            }
-          }
-          in out {
-            strings.push_format(&done, "<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>", part, xml_escape(c.etag))
+
+  part_err: str = ""
+  region upload_mem {
+    pool_id_q := #clone(id_q)
+    pool := #alloc(SpacesUploadPool)
+    pool.* = .{
+      api: api,
+      key: key,
+      id_q: pool_id_q,
+      path: path,
+      size: size,
+      part_size: part_size,
+      total_parts: total_parts,
+      deadline: deadline,
+      wait: wait,
+      interval: interval,
+      preload_roots: strings.starts_with(api.endpoint, "https://"),
+      next_part: atomic.atomic_usize(0),
+      aborted: atomic.atomic_u32(0),
+    }
+
+    ctxs := #alloc([]SpacesUploadWorkerCtx, n_workers)
+    for w in 0..n_workers {
+      ctxs[w] = .{ pool: pool, out: #alloc(SpacesUploadWorkerOut) }
+    }
+
+    helpers := n_workers - 1
+    threads: [SpacesUploadWorkers]*posix.Thread
+    no_t: *posix.Thread = nil
+    for w in 0..helpers {
+      threads[w] = posix.spawn<SpacesUploadWorkerCtx>(spaces_upload_worker, &ctxs[w + 1], .{ stack_size: 512 * KiB }) catch no_t
+    }
+    // Main thread participates as worker 0 (and handles all parts if thread spawn failed).
+    spaces_upload_worker(&ctxs[0])
+    for w in 0..helpers {
+      if threads[w] != nil {
+        _ = posix.join(threads[w]) catch {}
+      }
+    }
+
+    // Collate worker results into deterministic ascending part order (1..=total_parts).
+    etags := #alloc([]str, total_parts)
+    errs := #alloc([]str, total_parts)
+    ok_flags := #alloc([]bool, total_parts)
+    for i in 0..total_parts {
+      etags[i] = ""
+      errs[i] = ""
+      ok_flags[i] = false
+    }
+    for w in 0..n_workers {
+      wo := ctxs[w].out
+      for r in wo.results {
+        if r.part_idx < total_parts {
+          ok_flags[r.part_idx] = r.ok
+          if r.ok {
+            etags[r.part_idx] = #clone(r.etag)
+          } else {
+            errs[r.part_idx] = #clone(r.error)
           }
         }
-        if perr.len > 0 {
-          in out {
-            return .{ error: #clone(perr), cleanup: spaces_cleanup(api, key, abort_q, "Spaces AbortMultipartUpload", interval) }
-          }
+      }
+      #clear(&wo.mem)
+    }
+
+    fallback_err: str = ""
+    for i in 0..total_parts {
+      if !ok_flags[i] {
+        e := errs[i]
+        if part_err.len == 0 && e.len > 0 && e != SpacesAbortedSentinel {
+          in out { part_err = #clone(e) }
+        } else if fallback_err.len == 0 && e.len > 0 {
+          in out { fallback_err = #clone(e) }
         }
-        off += n
-        part += 1
+      }
+    }
+    if part_err.len == 0 && fallback_err.len > 0 {
+      part_err = fallback_err
+    }
+    if part_err.len == 0 {
+      for i in 0..total_parts {
+        if !ok_flags[i] {
+          in out { part_err = strings.format("Spaces UploadPart {} did not finish", i + 1) }
+          break
+        }
+        in out {
+          strings.push_format(&done, "<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>", i + 1, xml_escape(etags[i]))
+        }
       }
     }
   }
+
+  if part_err.len > 0 {
+    return .{ error: part_err, cleanup: spaces_cleanup(api, key, abort_q, "Spaces AbortMultipartUpload", interval) }
+  }
+
   strings.push(&done, "</CompleteMultipartUpload>")
   fin: SpacesCall
   fin.api = api

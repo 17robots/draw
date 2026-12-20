@@ -1,0 +1,240 @@
+// OS-backed filesystem watcher for `draw watch` (inotify on Linux, FSEvents on macOS,
+// ReadDirectoryChangesW on Windows) with automatic adaptive-polling fallback when a build
+// context exceeds OS watch capacity or OS watching is unavailable.
+
+use "heap/strings"
+use "std/fs"
+use watch "std/fs/watch"
+use "std/time"
+
+pub const WatchWaitTimeout: u8 = 0
+pub const WatchWaitChanged: u8 = 1
+pub const WatchWaitRescan: u8 = 2
+pub const WatchWaitFallback: u8 = 3
+
+// Cap OS directory watches on unlimited platforms (Linux inotify) so a huge monorepo
+// falls back cleanly to adaptive polling instead of exhausting the user's inotify quota.
+const MaxOsWatchDirs: usize = 4096
+
+pub struct ContextWatcher {
+  mem: region,
+  os_active: bool,
+  watcher: watch.Watcher,
+  storage: []u8,
+  dir_count: usize,
+  root_wd: i32,
+  base_interval_ms: i64,
+  cur_poll_ms: i64,
+  // Optional test/caller override for max OS watch directories (0 = OS default).
+  max_os_dirs: usize,
+}
+
+pub fn context_watcher_init(base_interval_ms: i64) ContextWatcher {
+  iv := if base_interval_ms >= 100 { base_interval_ms } else { 100 }
+  return .{
+    root_wd: -1,
+    base_interval_ms: iv,
+    cur_poll_ms: iv,
+  }
+}
+
+pub fn context_watcher_close(cw: *ContextWatcher) {
+  if cw.os_active {
+    watch.close(&cw.watcher)
+    cw.os_active = false
+  }
+  cw.dir_count = 0
+  cw.root_wd = -1
+  #clear(&cw.mem)
+}
+
+pub fn context_watcher_note_change(cw: *ContextWatcher) {
+  cw.cur_poll_ms = cw.base_interval_ms
+}
+
+pub fn context_watcher_os_active(cw: *const ContextWatcher) bool {
+  return cw.os_active
+}
+
+pub fn context_watcher_dir_count(cw: *const ContextWatcher) usize {
+  return cw.dir_count
+}
+
+fn watch_parent_dir(path: str) str {
+  if path.len == 0 { return "." }
+  s := path
+  for s.len > 1 && s[s.len - 1] == '/' { s = s[..s.len - 1] }
+  slash := strings.find_last_byte(s, '/') catch { return "." }
+  if slash == 0 { return "/" }
+  return s[..slash]
+}
+
+fn dir_list_contains(dirs: []const str, target: str) bool {
+  for d in dirs {
+    if d == target { return true }
+  }
+  return false
+}
+
+fn effective_os_watch_limit(cw: *const ContextWatcher) usize {
+  os_cap := if watch.FixedWatchCapacity > 0 { watch.FixedWatchCapacity } else { MaxOsWatchDirs }
+  if cw.max_os_dirs > 0 && cw.max_os_dirs < os_cap { return cw.max_os_dirs }
+  return os_cap
+}
+
+/// Synchronizes OS watches with the recipe file, imported/provisioner `extra_paths`, and (when
+/// `watch_context` is true) all non-ignored directories inside `context_dir`.
+/// Returns true when OS watching is active; false when adaptive polling fallback is active.
+pub fn context_watcher_sync(
+  cw: *ContextWatcher,
+  ignore_cache: *ContextIgnoreCache,
+  recipe_path: str,
+  context_dir: str,
+  emit_path: str,
+  extra_ignores: []const str,
+  extra_paths: []const str,
+  watch_context: bool,
+) bool {
+  context_watcher_close(cw)
+  limit := effective_os_watch_limit(cw)
+  region scratch(block: 64 * 1024) {
+    dirs: [..]str
+    #reserve(&dirs, 16)
+    rdir := watch_parent_dir(recipe_path)
+    if rdir.len > 0 && fs.exists(rdir) && !dir_list_contains(dirs[..], rdir) {
+      #push(&dirs, rdir)
+    }
+    for ep in extra_paths {
+      pdir := watch_parent_dir(ep)
+      if pdir.len > 0 && fs.exists(pdir) && !dir_list_contains(dirs[..], pdir) {
+        #push(&dirs, pdir)
+      }
+    }
+    if watch_context && context_dir.len > 0 && fs.exists(context_dir) {
+      ctx_dirs := context_watch_dirs_cached(ignore_cache, context_dir, emit_path, extra_ignores, limit)
+      for cd in ctx_dirs {
+        if !dir_list_contains(dirs[..], cd) {
+          #push(&dirs, cd)
+          if dirs.len > limit { break }
+        }
+      }
+    }
+    if dirs.len == 0 || dirs.len > limit {
+      cw.os_active = false
+      cw.dir_count = 0
+      return false
+    }
+
+    mask := watch.SupportedEvents & (watch.Modify | watch.CloseWrite | watch.Attributes | watch.Create | watch.Delete | watch.MoveFrom | watch.MoveTo | watch.DeleteSelf | watch.MoveSelf)
+    if mask == 0 {
+      cw.os_active = false
+      return false
+    }
+
+    in cw.mem {
+      cw.storage = #alloc([]u8, 16 * 1024)
+      w := watch.open(cw.storage) catch {
+        cw.os_active = false
+        return false
+      }
+      cw.watcher = w
+    }
+    cw.os_active = true
+    cw.root_wd = -1
+    added: usize = 0
+    for d in dirs[..] {
+      wd := watch.add(&cw.watcher, d, mask) catch {
+        context_watcher_close(cw)
+        return false
+      }
+      if watch_context && d == context_dir {
+        cw.root_wd = wd
+      }
+      added += 1
+    }
+    cw.dir_count = added
+    cw.cur_poll_ms = cw.base_interval_ms
+    return true
+  }
+}
+
+fn is_ignored_root_event_name(name: str) bool {
+  return name == ".draw" || name == ".git" || name == ".desk" || name == ".dam"
+}
+
+/// Drains all currently buffered OS watch events without blocking.
+pub fn context_watcher_drain(cw: *ContextWatcher) u8 {
+  if !cw.os_active { return WatchWaitTimeout }
+  changed := false
+  rescan := false
+  for {
+    ev := watch.next(&cw.watcher) catch {
+      context_watcher_close(cw)
+      return WatchWaitRescan
+    }
+    if cw.watcher.ended { break }
+    if ev.rescan || cw.watcher.rescan_required {
+      rescan = true
+      changed = true
+      watch.acknowledge_rescan(&cw.watcher)
+      continue
+    }
+    name := strings.from_bytes(ev.name)
+    if cw.root_wd >= 0 && ev.watch == cw.root_wd && is_ignored_root_event_name(name) {
+      continue
+    }
+    if (ev.mask & (watch.IsDirectory | watch.DeleteSelf | watch.MoveSelf | watch.Ignored)) != 0 {
+      rescan = true
+    }
+    changed = true
+  }
+  if rescan { return WatchWaitRescan }
+  if changed { return WatchWaitChanged }
+  return WatchWaitTimeout
+}
+
+/// Waits for a filesystem change event up to `wait_ms` milliseconds (blocking in the kernel on
+/// Linux with zero CPU wakeups and zero directory walks while idle). When OS watching is not
+/// active, sleeps for the adaptive polling interval (backing off while idle) and returns
+/// `WatchWaitFallback`.
+pub fn context_watcher_wait(cw: *ContextWatcher, wait_ms: i64) u8 {
+  if !cw.os_active {
+    sleep_ms := cw.cur_poll_ms
+    if wait_ms > 0 && wait_ms < sleep_ms { sleep_ms = wait_ms }
+    if sleep_ms > 0 { time.sleep(sleep_ms * time.Millisecond) }
+    max_ms := cw.base_interval_ms * 8
+    if max_ms < 4000 { max_ms = 4000 }
+    if max_ms > 5000 { max_ms = 5000 }
+    if max_ms < cw.base_interval_ms { max_ms = cw.base_interval_ms }
+    next_ms := cw.cur_poll_ms + (cw.cur_poll_ms / 2)
+    if next_ms <= cw.cur_poll_ms { next_ms = cw.cur_poll_ms + 100 }
+    if next_ms > max_ms { next_ms = max_ms }
+    cw.cur_poll_ms = next_ms
+    return WatchWaitFallback
+  }
+
+  r := context_watcher_drain(cw)
+  if r != WatchWaitTimeout { return r }
+
+  eff_wait_ms := if wait_ms > 0 {
+    wait_ms
+  } else if WatchIdleWaitMs > 0 {
+    if cw.base_interval_ms > WatchIdleWaitMs { cw.base_interval_ms } else { WatchIdleWaitMs }
+  } else {
+    cw.base_interval_ms
+  }
+  wait_ns := eff_wait_ms * time.Millisecond
+  _ = watch_wait_readable(&cw.watcher, wait_ns)
+  r = context_watcher_drain(cw)
+  if r == WatchWaitTimeout { return WatchWaitTimeout }
+
+  // Brief debounce to coalesce multi-syscall editor saves (write temp + rename).
+  coalesce_ms := cw.base_interval_ms / 4
+  if coalesce_ms > 25 { coalesce_ms = 25 }
+  if coalesce_ms > 0 {
+    time.sleep(coalesce_ms * time.Millisecond)
+    r2 := context_watcher_drain(cw)
+    if r2 == WatchWaitRescan { r = WatchWaitRescan }
+  }
+  return r
+}

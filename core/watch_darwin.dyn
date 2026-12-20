@@ -1,0 +1,14 @@
+#target(kernel: darwin)
+
+use watch "std/fs/watch"
+use "std/time"
+
+// 0 means use `base_interval_ms` so FSEvents ring buffer is drained on the requested cadence.
+const WatchIdleWaitMs: i64 = 0
+
+// FSEvents delivers callbacks onto an atomic ring buffer without a pollable descriptor.
+// Sleep up to `timeout_ns` and let the caller drain `watch.next` with zero filesystem walking.
+fn watch_wait_readable(_w: *const watch.Watcher, timeout_ns: i64) bool {
+  if timeout_ns > 0 { time.sleep(timeout_ns) }
+  return false
+}

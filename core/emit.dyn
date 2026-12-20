@@ -789,6 +789,24 @@ pub fn enforce_recipe_sbom_policy(recipe: *const RecipeSpec, image_tag: str, pla
   return enforce_recipe_sbom_policy_with_scan(recipe, image_tag, platform, allow_unenforced, warn, nil, nil)
 }
 
+fn evaluate_recipe_sbom_policy(
+  recipe: *const RecipeSpec,
+  scan: *const PackageScan,
+  allow_unenforced: bool,
+  warn: *str,
+) str in region {
+  if !sbom_policy_active(&recipe.sbom_policy) { return "" }
+  if !scan.complete {
+    msg := strings.format("SBOM policy cannot be enforced: {}", scan.error)
+    if !allow_unenforced { return strings.format("{} (pass --allow-unenforced-policy to build anyway)", msg) }
+    warn.* = join_warning(warn.*, msg)
+    return ""
+  }
+  pol := check_package_policy(scan, &recipe.sbom_policy)
+  if pol.ok { return "" }
+  return strings.format("SBOM policy violated: {}", strings.join(pol.violations, "; "))
+}
+
 fn enforce_recipe_sbom_policy_with_scan(
   recipe: *const RecipeSpec,
   image_tag: str,
@@ -802,15 +820,7 @@ fn enforce_recipe_sbom_policy_with_scan(
   scan := scan_live_oci_packages(image_tag, platform)
   if scan_out != nil { scan_out.* = scan }
   if scanned_out != nil { scanned_out.* = true }
-  if !scan.complete {
-    msg := strings.format("SBOM policy cannot be enforced: {}", scan.error)
-    if !allow_unenforced { return strings.format("{} (pass --allow-unenforced-policy to build anyway)", msg) }
-    warn.* = join_warning(warn.*, msg)
-    return ""
-  }
-  pol := check_package_policy(&scan, &recipe.sbom_policy)
-  if pol.ok { return "" }
-  return strings.format("SBOM policy violated: {}", strings.join(pol.violations, "; "))
+  return evaluate_recipe_sbom_policy(recipe, &scan, allow_unenforced, warn)
 }
 
 pub struct PruneResult {

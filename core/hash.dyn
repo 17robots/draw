@@ -548,12 +548,14 @@ const WalkModeEntries: u8 = 0
 const WalkModePaths: u8 = 1
 const WalkModeHash: u8 = 2
 const WalkModeStatSig: u8 = 3
+const WalkModeDirs: u8 = 4
 
 struct WalkSink {
   mode: u8,
   entries: *[..]ContextEntry,
   paths: *[..]str,
   hasher: *sha256.State,
+  max_dirs: usize,
 }
 
 fn pack_u64_le(dst: []u8, v: u64) {
@@ -658,6 +660,17 @@ fn walk_context_dir(
         // An excluded directory can still hold files a later `!` pattern re-includes,
         // but only when a `!` rule after the matching exclude can actually match beneath it.
         if excluded && (!has_negations || !excluded_dir_may_reinclude(rules, segs)) { continue }
+        if sink.mode == WalkModeDirs {
+          if sink.max_dirs > 0 && sink.paths.len > sink.max_dirs { return }
+          in out {
+            #push(sink.paths, #clone(full))
+          }
+          if sink.max_dirs > 0 && sink.paths.len > sink.max_dirs { return }
+          in out {
+            walk_context_dir(full, rel, rules, has_negations, sink)
+          }
+          continue
+        }
         if !excluded {
           if sink.mode == WalkModeEntries {
             in out {
@@ -676,7 +689,7 @@ fn walk_context_dir(
         in out {
           walk_context_dir(full, rel, rules, has_negations, sink)
         }
-      } else if excluded {
+      } else if sink.mode == WalkModeDirs || excluded {
         continue
       } else if sink.mode == WalkModePaths {
         // Path-only walk for `ssh://` tar file lists: never open files or compute SHA-256.
@@ -780,6 +793,169 @@ pub fn context_send_paths(context_dir: str, exclude_path: str, extra_ignores: []
   return tmp[..]
 }
 
+struct IgnoreFileStat {
+  exists: bool,
+  size: u64,
+  inode: u64,
+  device: u64,
+  mode: u64,
+  modified_seconds: i64,
+  modified_nanoseconds: i64,
+  changed_seconds: i64,
+  changed_nanoseconds: i64,
+}
+
+fn stat_ignore_file(path: str) IgnoreFileStat {
+  m := fs.metadata(path) catch { return .{} }
+  return .{
+    exists: true,
+    size: m.size,
+    inode: m.inode,
+    device: m.device,
+    mode: m.mode,
+    modified_seconds: m.modified_seconds,
+    modified_nanoseconds: m.modified_nanoseconds,
+    changed_seconds: m.changed_seconds,
+    changed_nanoseconds: m.changed_nanoseconds,
+  }
+}
+
+fn ignore_stat_equal(a: *const IgnoreFileStat, b: *const IgnoreFileStat) bool {
+  if a.exists != b.exists { return false }
+  if !a.exists { return true }
+  return a.size == b.size && a.inode == b.inode && a.device == b.device && a.mode == b.mode && a.modified_seconds == b.modified_seconds && a.modified_nanoseconds == b.modified_nanoseconds && a.changed_seconds == b.changed_seconds && a.changed_nanoseconds == b.changed_nanoseconds
+}
+
+fn str_slices_equal(a: []const str, b: []const str) bool {
+  if a.len != b.len { return false }
+  for i in 0..a.len {
+    if a[i] != b[i] { return false }
+  }
+  return true
+}
+
+fn clone_str_list(items: []const str) []str in region {
+  if items.len == 0 { return [] }
+  out := #alloc([]str, items.len)
+  for i in 0..items.len {
+    out[i] = #clone(items[i])
+  }
+  return out
+}
+
+/// Reusable cache of parsed & compiled `.containerignore`/`.dockerignore`/`.drawignore` rules,
+/// validated via stat metadata (mtime, ctime, size, inode, mode) instead of re-reading and
+/// recompiling ignore files on every `draw watch` tick.
+pub struct ContextIgnoreCache {
+  mem: region,
+  valid: bool,
+  context_dir: str,
+  exclude_path: str,
+  cwd: str,
+  extra_ignores: []str,
+  containerignore: IgnoreFileStat,
+  dockerignore: IgnoreFileStat,
+  drawignore: IgnoreFileStat,
+  lines: []str,
+  rules: []IgnoreRule,
+  has_negations: bool,
+  recompiles: u64,
+}
+
+pub fn context_ignore_cache_clear(cache: *ContextIgnoreCache) {
+  #clear(&cache.mem)
+  cache.valid = false
+  cache.context_dir = ""
+  cache.exclude_path = ""
+  cache.cwd = ""
+  cache.extra_ignores = []
+  cache.containerignore = .{}
+  cache.dockerignore = .{}
+  cache.drawignore = .{}
+  cache.lines = []
+  cache.rules = []
+  cache.has_negations = false
+}
+
+fn ensure_ignore_cache(
+  cache: *ContextIgnoreCache,
+  context_dir: str,
+  exclude_path: str,
+  extra_ignores: []const str,
+) {
+  region scratch(block: 8 * 1024) {
+    pb := strings.make_builder(context_dir.len + 20)
+    strings.push(&pb, context_dir)
+    strings.push(&pb, "/.containerignore")
+    ci_stat := stat_ignore_file(strings.text(&pb))
+
+    strings.clear(&pb)
+    strings.push(&pb, context_dir)
+    strings.push(&pb, "/.dockerignore")
+    di_stat := stat_ignore_file(strings.text(&pb))
+
+    strings.clear(&pb)
+    strings.push(&pb, context_dir)
+    strings.push(&pb, "/.drawignore")
+    dr_stat := stat_ignore_file(strings.text(&pb))
+
+    cur_cwd := if exclude_path.len > 0 { process.current_directory() catch "" } else { "" }
+
+    if cache.valid &&
+      cache.context_dir == context_dir &&
+      cache.exclude_path == exclude_path &&
+      cache.cwd == cur_cwd &&
+      str_slices_equal(cache.extra_ignores, extra_ignores) &&
+      ignore_stat_equal(&cache.containerignore, &ci_stat) &&
+      ignore_stat_equal(&cache.dockerignore, &di_stat) &&
+      ignore_stat_equal(&cache.drawignore, &dr_stat) {
+      return
+    }
+
+    // Clone caller inputs into scratch before clearing `cache.mem` in case any slice aliases it.
+    ctx_copy := #clone(context_dir)
+    ex_copy := #clone(exclude_path)
+    extra_copy := clone_str_list(extra_ignores)
+
+    #clear(&cache.mem)
+    in cache.mem {
+      cache.context_dir = #clone(ctx_copy)
+      cache.exclude_path = #clone(ex_copy)
+      cache.cwd = #clone(cur_cwd)
+      cache.extra_ignores = clone_str_list(extra_copy)
+      cache.lines = context_ignore_lines(cache.context_dir, cache.exclude_path, cache.extra_ignores)
+      cache.rules = compile_ignore_rules(cache.lines)
+      cache.has_negations = rules_have_negations(cache.rules)
+      cache.containerignore = ci_stat
+      cache.dockerignore = di_stat
+      cache.drawignore = dr_stat
+      cache.valid = true
+      cache.recompiles += 1
+    }
+  }
+}
+
+/// Computes a deterministic 16-hex SHA-256 digest of everything in `context_dir` the builder receives,
+/// reusing `cache` when ignore files' stat metadata is unchanged.
+pub fn hash_context_dir_with_ignores_cached(
+  cache: *ContextIgnoreCache,
+  context_dir: str,
+  exclude_path: str,
+  extra_ignores: []const str,
+) str in region out {
+  if context_dir.len == 0 || !fs.exists(context_dir) { return "0000000000000000" }
+  ensure_ignore_cache(cache, context_dir, exclude_path, extra_ignores)
+  st := sha256.make()
+  sink := WalkSink{ mode: WalkModeHash, hasher: &st }
+  walk_context_dir(context_dir, "", cache.rules, cache.has_negations, &sink)
+  digest: [32]u8
+  _ = sha256.finish(&st, digest[..])
+  _ = st
+  hex := #alloc([]u8, 16)
+  _ = hex_encode_n(hex, digest[..], 8)
+  return strings.from_bytes(hex)
+}
+
 /// Computes a deterministic 16-hex SHA-256 digest of everything in `context_dir` the builder receives:
 /// all entries except those matched by `context_ignore_lines` (which also excludes `exclude_path`).
 pub fn hash_context_dir_with_ignores(context_dir: str, exclude_path: str, extra_ignores: []const str) str in region out {
@@ -798,6 +974,30 @@ pub fn hash_context_dir_with_ignores(context_dir: str, exclude_path: str, extra_
   hex := #alloc([]u8, 16)
   _ = hex_encode_n(hex, digest[..], 8)
   return strings.from_bytes(hex)
+}
+
+/// Fast stat-only signature of the build context using a stat-validated `ContextIgnoreCache`
+/// so `.dockerignore`/`.containerignore`/`.drawignore` are never re-read or recompiled on idle ticks.
+pub fn context_stat_signature_cached(
+  cache: *ContextIgnoreCache,
+  context_dir: str,
+  exclude_path: str,
+  extra_ignores: []const str,
+) str in region out {
+  if context_dir.len == 0 || !fs.exists(context_dir) { return "0000000000000000" }
+  ensure_ignore_cache(cache, context_dir, exclude_path, extra_ignores)
+  st := sha256.make()
+  for line in cache.lines {
+    sha256_update_str(&st, line)
+    sha256_update_str(&st, "\x00")
+  }
+  sha256_update_str(&st, "\x01")
+  sink := WalkSink{ mode: WalkModeStatSig, hasher: &st }
+  walk_context_dir(context_dir, "", cache.rules, cache.has_negations, &sink)
+  digest: [32]u8
+  _ = sha256.finish(&st, digest[..])
+  _ = st
+  return hex_encode(digest[..])
 }
 
 /// Fast stat-only signature (mtime, ctime, size, mode, inode, symlink target, entry count) of the
@@ -823,6 +1023,27 @@ pub fn context_stat_signature(context_dir: str, exclude_path: str, extra_ignores
   _ = sha256.finish(&st, digest[..])
   _ = st
   return hex_encode(digest[..])
+}
+
+/// Collects `context_dir` and all non-pruned subdirectories beneath it (respecting ignore rules and
+/// `!` negations) for registering OS file watches. Stops early once `max_dirs + 1` directories are
+/// found when `max_dirs > 0`, so oversized trees fall back cleanly without walking everything.
+pub fn context_watch_dirs_cached(
+  cache: *ContextIgnoreCache,
+  context_dir: str,
+  exclude_path: str,
+  extra_ignores: []const str,
+  max_dirs: usize,
+) []str in region out {
+  if context_dir.len == 0 || !fs.exists(context_dir) { return [] }
+  ensure_ignore_cache(cache, context_dir, exclude_path, extra_ignores)
+  tmp: [..]str
+  #push(&tmp, #clone(context_dir))
+  if max_dirs == 0 || tmp.len <= max_dirs {
+    sink := WalkSink{ mode: WalkModeDirs, paths: &tmp, max_dirs: max_dirs }
+    walk_context_dir(context_dir, "", cache.rules, cache.has_negations, &sink)
+  }
+  return tmp[..]
 }
 
 /// Whether `rel` (a path relative to the context root) is excluded by the dockerignore-style `patterns`.
