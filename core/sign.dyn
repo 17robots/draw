@@ -11,8 +11,11 @@ use "std/console"
 use "std/crypto/random"
 use "std/fs"
 use "std/net/http"
+use "std/sync"
 use "std/time"
 use kit "../deps/kit"
+
+signing_key_lock: sync.Locked<bool>
 
 pub struct SigningKeypair {
   private_b64: str,
@@ -93,33 +96,15 @@ pub fn generate_ed25519_keypair() SigningKeypair!io.IoErr in region {
 }
 
 // Loads an existing Ed25519 private key from `key_path`, or generates & saves a new one (plus `<key_path>.pub`).
+// Serialized with a process-wide lock so parallel `draw bake --sign` workers never race on key generation.
 pub fn ensure_signing_key(key_path: str) SigningKeypair!io.IoErr in region {
+  _ = sync.acquire(&signing_key_lock)
+  defer sync.release(&signing_key_lock)
   path := if key_path.len > 0 { key_path } else { ".draw/signing.key" }
   pub_path := strings.format("{}.pub", path)
 
   if fs.exists(path) {
-    raw := try fs.read_text(path)
-    trimmed := strings.trim(raw)
-    seed := base64.decode_str(trimmed) catch { fail .InvalidInput }
-    if seed.len != 32 { fail .InvalidInput }
-    pub_raw: [32]u8
-    ed25519.public_key(pub_raw[..], seed) catch { fail .InvalidInput }
-    pub_b64 := base64.encode_str(pub_raw[..])
-    // `<key>.pub` is derived from the private key: rewrite it when missing or stale so the key
-    // draw reports (and users distribute) is always the one that verifies its signatures.
-    cur_pub := fs.read_text(pub_path) catch ""
-    // A key in a read-only directory still signs: failing to write `.pub` is only a warning.
-    if strings.trim(cur_pub) != pub_b64 {
-      fs.write_text(pub_path, strings.format("{}\n", pub_b64)) catch {
-        console.eprintln("warning: cannot write public key '{}' (the signing key still works; its public key is {})", pub_path, pub_b64)
-      }
-    }
-    return .{
-      private_b64: trimmed,
-      public_b64: pub_b64,
-      key_path: path,
-      pub_path: pub_path,
-    }
+    return try load_existing_signing_key(path, pub_path)
   }
 
   pdir := parent_dir(path)
@@ -127,13 +112,46 @@ pub fn ensure_signing_key(key_path: str) SigningKeypair!io.IoErr in region {
     try fs.make_directory_all(pdir)
   }
   kp := try generate_ed25519_keypair()
-  priv_f := try fs.create_private(path)
+  priv_f := fs.create_private(path) catch {
+    // Another process may have created the key concurrently; load it if present.
+    if fs.exists(path) {
+      return try load_existing_signing_key(path, pub_path)
+    }
+    fail .InvalidInput
+  }
   defer fs.close(&priv_f)
   try io.write_str(fs.writer(&priv_f), strings.format("{}\n", kp.private_b64))
-  try fs.write_text(pub_path, strings.format("{}\n", kp.public_b64))
+  fs.write_text(pub_path, strings.format("{}\n", kp.public_b64)) catch {
+    console.eprintln("warning: cannot write public key '{}' (the signing key still works; its public key is {})", pub_path, kp.public_b64)
+  }
   return .{
     private_b64: kp.private_b64,
     public_b64: kp.public_b64,
+    key_path: path,
+    pub_path: pub_path,
+  }
+}
+
+fn load_existing_signing_key(path: str, pub_path: str) SigningKeypair!io.IoErr in region {
+  raw := try fs.read_text(path)
+  trimmed := strings.trim(raw)
+  seed := base64.decode_str(trimmed) catch { fail .InvalidInput }
+  if seed.len != 32 { fail .InvalidInput }
+  pub_raw: [32]u8
+  ed25519.public_key(pub_raw[..], seed) catch { fail .InvalidInput }
+  pub_b64 := base64.encode_str(pub_raw[..])
+  // `<key>.pub` is derived from the private key: rewrite it when missing or stale so the key
+  // draw reports (and users distribute) is always the one that verifies its signatures.
+  cur_pub := fs.read_text(pub_path) catch ""
+  // A key in a read-only directory still signs: failing to write `.pub` is only a warning.
+  if strings.trim(cur_pub) != pub_b64 {
+    fs.write_text(pub_path, strings.format("{}\n", pub_b64)) catch {
+      console.eprintln("warning: cannot write public key '{}' (the signing key still works; its public key is {})", pub_path, pub_b64)
+    }
+  }
+  return .{
+    private_b64: trimmed,
+    public_b64: pub_b64,
     key_path: path,
     pub_path: pub_path,
   }
@@ -374,25 +392,28 @@ struct RemoteSbom {
 }
 
 // Checks a signed SBOM reference: the file must exist and match `expect_sha`, unless the caller opted
-// out (`require_sbom == false`), in which case it is skipped. The signed path is the signer's; when
-// it is not here and the signature came from a registry (`remote`), the SBOM attached to the image
-// (`.spdx`, else `.sbom`) is checked against `expect_sha` instead. Returns "" when fine.
+// out (`require_sbom == false`), in which case it is skipped. When verifying a remote image (`remote`),
+// always verify the SBOM attached to that image (`.spdx`, else `.sbom`) — never shadow it with an
+// arbitrary or stale local file from the payload's `sbom_path`. Returns "" when fine.
 fn check_signed_sbom(path: str, expect_sha: str, require_sbom: bool, remote: *const RemoteSbom, verified: *bool, skipped: *bool) str in region {
   if path.len == 0 || expect_sha.len == 0 { return "" }
   if !require_sbom {
     skipped.* = true
     return ""
   }
-  if !fs.exists(path) {
-    if remote != nil {
-      rerr := check_remote_sbom(remote, expect_sha)
-      if rerr.len == 0 {
-        verified.* = true
-        return ""
-      }
-      return strings.format("signed payload references SBOM '{}', which is not on this machine, and the SBOM attached to '{}' cannot stand in for it: {} (pass --skip-sbom to verify the signature without it)", path, remote.image_ref, rerr)
+  if remote != nil {
+    rerr := check_remote_sbom(remote, expect_sha)
+    if rerr.len == 0 {
+      verified.* = true
+      return ""
     }
+    return strings.format("SBOM attached to '{}' failed verification: {} (pass --skip-sbom to verify the signature without it)", remote.image_ref, rerr)
+  }
+  meta := fs.metadata(path) catch {
     return strings.format("signed payload references SBOM '{}', which was not found (pass --skip-sbom to verify the signature without it)", path)
+  }
+  if !fs.is_file(meta) {
+    return strings.format("signed payload references SBOM '{}', which is not a regular file (pass --skip-sbom to verify the signature without it)", path)
   }
   actual_sha := sha256_file_hex(path)
   if actual_sha != expect_sha {
@@ -426,23 +447,38 @@ fn verify_slsa_provenance_bytes(raw: []const u8, prov_path: str, pub_key_arg: st
   if !json.is_array(sigs) || json.count(sigs) == 0 {
     return .{ ok: false, error: "DSSE envelope has no signatures" }
   }
-  sig0 := json.at(sigs, 0)
-  sig_b64 := json.get<str>(sig0, "sig") catch ""
-
   use_pub_b64: str = ""
   kerr: str = ""
   pub_bytes := decode_trusted_pub_key(pub_key_arg, &use_pub_b64, &kerr)
   if kerr.len > 0 { return .{ ok: false, error: kerr } }
-  sig_bytes := base64.decode_str(sig_b64) catch {
-    return .{ ok: false, error: "invalid base64 DSSE signature" }
-  }
-  if sig_bytes.len != 64 { return .{ ok: false, error: "invalid Ed25519 signature length" } }
   payload_bytes := base64.decode_str(payload_b64) catch {
     return .{ ok: false, error: "invalid base64 DSSE payload" }
   }
 
   pae := dsse_pae(ptype, payload_bytes)
-  if !ed25519.verify(sig_bytes, pae, pub_bytes) {
+  // Per the DSSE specification, verify if ANY signature in the envelope matches the trusted key.
+  sig_verified := false
+  any_valid_sig_fmt := false
+  sig_item := sigs.first
+  for sig_item != nil {
+    region scratch(block: 4 * 1024) {
+      sig_b64 := json.get<str>(sig_item, "sig") catch ""
+      empty_b: []u8
+      sig_bytes := base64.decode_str(sig_b64) catch empty_b
+      if sig_bytes.len == 64 {
+        any_valid_sig_fmt = true
+        if ed25519.verify(sig_bytes, pae, pub_bytes) {
+          sig_verified = true
+        }
+      }
+    }
+    if sig_verified { break }
+    sig_item = sig_item.next
+  }
+  if !any_valid_sig_fmt {
+    return .{ ok: false, error: "invalid Ed25519 signature in DSSE envelope" }
+  }
+  if !sig_verified {
     return .{ ok: false, error: "DSSE SLSA v1.0 Ed25519 signature verification FAILED (tampered or wrong key)" }
   }
 
@@ -568,6 +604,25 @@ fn verify_signature_bytes(raw: []const u8, sig_path: str, pub_key_arg: str, requ
   sbom_path := json.get<str>(pl, "sbom_path") catch ""
   sbom_sha := json.get<str>(pl, "sbom_sha256") catch ""
 
+  // If the envelope also carries a cleartext `payload` copy, ensure it has not been tampered with
+  // relative to the cryptographically signed `payload_b64`.
+  clear_pl := json.object_get(parsed, "payload")
+  if json.is_object(clear_pl) {
+    keys: [8]str = ["name", "target", "primary_tag", "digest", "artifact_id", "recipe_hash", "context_hash", "sbom_sha256"]
+    for k in keys {
+      sv := json.get<str>(pl, k) catch ""
+      cv := json.get<str>(clear_pl, k) catch ""
+      if sv != cv {
+        return .{ ok: false, error: strings.format("envelope cleartext payload field '{}' does not match signed payload_b64 (tampered)", k) }
+      }
+    }
+    sp := json.get<str>(pl, "sbom_path") catch ""
+    cp := json.get<str>(clear_pl, "sbom_path") catch ""
+    if sp != cp {
+      return .{ ok: false, error: "envelope cleartext payload field 'sbom_path' does not match signed payload_b64 (tampered)" }
+    }
+  }
+
   sbom_ok := false
   sbom_skipped := false
   serr := check_signed_sbom(sbom_path, sbom_sha, require_sbom, remote, &sbom_ok, &sbom_skipped)
@@ -602,41 +657,85 @@ struct OciRefParts {
   ok: bool,
 }
 
+fn looks_like_registry_host(seg: str) bool {
+  if seg == "localhost" { return true }
+  for ch in seg {
+    if ch == '.' || ch == ':' { return true }
+  }
+  return false
+}
+
 pub fn parse_oci_ref(raw: str, tls_verify: bool) OciRefParts in region {
   s := strings.trim(raw)
   if s.len == 0 { return .{ ok: false } }
+  for ch in s {
+    if ch <= 0x20 || ch == 0x7F { return .{ ok: false } }
+  }
   scheme: str = "https"
+  explicit_scheme := false
   if strings.starts_with(s, "http://") {
     scheme = "http"
+    explicit_scheme = true
     s = s[7..]
   } else if strings.starts_with(s, "https://") {
     scheme = "https"
+    explicit_scheme = true
     s = s[8..]
   }
-  slash := s.len
-  for i in 0..s.len {
-    if s[i] == '/' {
-      slash = i
-      break
+  if s.len == 0 || s[0] == '/' { return .{ ok: false } }
+
+  slash := strings.find_byte(s, '/') catch s.len
+  registry: str = ""
+  rest: str = ""
+  if slash >= s.len {
+    // Bare image name without a slash (e.g. `alpine:3.20`) -> Docker Hub `library/` repo.
+    if explicit_scheme { return .{ ok: false } }
+    registry = "registry-1.docker.io"
+    rest = strings.format("library/{}", s)
+  } else if slash == 0 || slash + 1 >= s.len {
+    return .{ ok: false }
+  } else {
+    first := s[..slash]
+    after := s[slash + 1..]
+    if !explicit_scheme && !looks_like_registry_host(first) {
+      // Docker Hub `namespace/repo[:tag]` shorthand (e.g. `myorg/app:v1`).
+      registry = "registry-1.docker.io"
+      rest = s
+    } else if first == "docker.io" || first == "index.docker.io" {
+      registry = "registry-1.docker.io"
+      if !strings.contains(after, "/") {
+        rest = strings.format("library/{}", after)
+      } else {
+        rest = after
+      }
+    } else {
+      registry = first
+      rest = after
     }
   }
-  if slash == 0 || slash + 1 >= s.len { return .{ ok: false } }
-  registry := s[..slash]
-  if !tls_verify && (strings.starts_with(registry, "127.0.0.1") || strings.starts_with(registry, "localhost")) {
+  if !tls_verify && is_loopback_host(registry) {
     scheme = "http"
   }
-  rest := s[slash + 1..]
-  // Strip @sha256:... or :tag
+  // Parse `@sha256:...` digest first (takes precedence over `:tag` in `repo:tag@sha256:...`).
   repo := rest
   tag: str = "latest"
-  for i in 0..rest.len {
-    if rest[i] == '@' || rest[i] == ':' {
-      repo = rest[..i]
-      tag = rest[i + 1..]
-      break
+  at := strings.find_byte(rest, '@') catch rest.len
+  if at < rest.len {
+    lhs := rest[..at]
+    tag = rest[at + 1..]
+    // Strip optional `:tag` before `@digest` in `repo:tag@sha256:...`.
+    last_slash := strings.find_last_byte(lhs, '/') catch 0
+    last_colon := strings.find_last_byte(lhs, ':') catch 0
+    repo = if last_colon > last_slash { lhs[..last_colon] } else { lhs }
+  } else {
+    last_slash := strings.find_last_byte(rest, '/') catch 0
+    last_colon := strings.find_last_byte(rest, ':') catch 0
+    if last_colon > last_slash || (last_slash == 0 && last_colon < rest.len && rest[last_colon] == ':') {
+      repo = rest[..last_colon]
+      tag = rest[last_colon + 1..]
     }
   }
-  if repo.len == 0 { return .{ ok: false } }
+  if repo.len == 0 || tag.len == 0 { return .{ ok: false } }
   // Cosign / OCI-compatible attestation tag (`<tag>.sig`, replacing `:` with `-` for digest refs)
   sig_buf := #alloc([]u8, tag.len + 4)
   for i in 0..tag.len {
@@ -654,17 +753,73 @@ pub fn parse_oci_ref(raw: str, tls_verify: bool) OciRefParts in region {
   }
 }
 
+fn is_auth_delim(c: u8) bool {
+  return c == ' ' || c == '\t' || c == ','
+}
+
 fn extract_auth_param(hdr: str, key: str) str {
-  // Scan for `key="..."` in WWW-Authenticate header
+  // Scan for `key="..."` on a token boundary in a `WWW-Authenticate` header value.
   i: usize = 0
   for i + key.len + 2 < hdr.len {
-    if strings.starts_with(hdr[i..], key) && hdr[i + key.len] == '=' && hdr[i + key.len + 1] == '"' {
+    at_boundary := i == 0 || is_auth_delim(hdr[i - 1])
+    if at_boundary && strings.equal_ascii_fold(hdr[i..i + key.len], key) && hdr[i + key.len] == '=' && hdr[i + key.len + 1] == '"' {
       start := i + key.len + 2
       end := start
       for end < hdr.len && hdr[end] != '"' { end += 1 }
       if end < hdr.len { return hdr[start..end] }
     }
     i += 1
+  }
+  return ""
+}
+
+fn url_encode_oci_param(s: str) str in region {
+  // Percent-encode query delimiters while keeping standard OCI scope chars (`:`, `/`, `,`).
+  needs := false
+  for ch in s {
+    safe := is_url_unreserved(ch) || ch == ':' || ch == '/' || ch == ','
+    if !safe {
+      needs = true
+      break
+    }
+  }
+  if !needs { return s }
+  hex_chars := "0123456789ABCDEF"
+  b := strings.make_builder(s.len + 16)
+  for ch in s {
+    safe := is_url_unreserved(ch) || ch == ':' || ch == '/' || ch == ','
+    if safe {
+      strings.push_byte(&b, ch)
+    } else {
+      strings.push_bytes(&b, ['%', hex_chars[(ch >> 4) & 0x0f], hex_chars[ch & 0x0f]])
+    }
+  }
+  return strings.text(&b)
+}
+
+fn lookup_docker_auth_entry(auths: *const json.Value, registry: str) str in region {
+  candidates: [6]str
+  nc: usize = 0
+  candidates[nc] = registry
+  nc += 1
+  candidates[nc] = strings.format("https://{}", registry)
+  nc += 1
+  if registry == "registry-1.docker.io" || registry == "docker.io" {
+    candidates[nc] = "https://index.docker.io/v1/"
+    nc += 1
+    candidates[nc] = "index.docker.io"
+    nc += 1
+    candidates[nc] = "docker.io"
+    nc += 1
+    candidates[nc] = "https://registry-1.docker.io/v2/"
+    nc += 1
+  }
+  for key in candidates[..nc] {
+    entry := json.object_get(auths, key)
+    if json.is_object(entry) {
+      b64 := json.get<str>(entry, "auth") catch ""
+      if b64.len > 0 { return b64 }
+    }
   }
   return ""
 }
@@ -678,9 +833,19 @@ fn load_docker_basic_auth(registry: str) str in region out {
       cred := strings.format("{}:{}", u, p)
       in out { return base64.encode_str(cred) }
     }
-    // 2. Standard Podman/Docker auth files
-    paths: [3]str
+    // 2. Standard Podman/Docker auth files (honouring REGISTRY_AUTH_FILE and DOCKER_CONFIG)
+    paths: [5]str
     n_paths: usize = 0
+    raf := kit.env_or("REGISTRY_AUTH_FILE", "")
+    if raf.len > 0 {
+      paths[n_paths] = raf
+      n_paths += 1
+    }
+    dcfg := kit.env_or("DOCKER_CONFIG", "")
+    if dcfg.len > 0 {
+      paths[n_paths] = strings.format("{}/config.json", trim_trailing_slash(dcfg))
+      n_paths += 1
+    }
     xdg_rt := kit.env_or("XDG_RUNTIME_DIR", "")
     if xdg_rt.len > 0 {
       paths[n_paths] = strings.format("{}/containers/auth.json", xdg_rt)
@@ -699,19 +864,22 @@ fn load_docker_basic_auth(registry: str) str in region out {
       parsed := json.parse_borrowed(raw) catch { continue }
       auths := json.object_get(parsed, "auths")
       if !json.is_object(auths) { continue }
-      entry := json.object_get(auths, registry)
-      if !json.is_object(entry) {
-        entry = json.object_get(auths, strings.format("https://{}", registry))
-      }
-      if json.is_object(entry) {
-        b64 := json.get<str>(entry, "auth") catch ""
-        if b64.len > 0 {
-          in out { return #clone(b64) }
-        }
+      b64 := lookup_docker_auth_entry(auths, registry)
+      if b64.len > 0 {
+        in out { return #clone(b64) }
       }
     }
   }
   return ""
+}
+
+/// Whether `realm` is safe to receive Basic credentials for `parts`: refuses any TLS downgrade
+/// from an https registry and refuses sending credentials over plain HTTP to non-loopback hosts.
+pub fn realm_allows_credentials(parts: *const OciRefParts, realm: str) bool in region {
+  reg_url := strings.format("{}://{}/", parts.scheme, parts.registry)
+  if is_tls_downgrade(reg_url, realm) { return false }
+  if is_unsafe_plaintext_endpoint(realm) { return false }
+  return true
 }
 
 fn oci_resolve_registry_auth_pooled(pool: *http.ClientPool, parts: *const OciRefParts, actions: str, tls_verify: bool) str in region {
@@ -719,28 +887,34 @@ fn oci_resolve_registry_auth_pooled(pool: *http.ClientPool, parts: *const OciRef
   if env_tok.len > 0 { return strings.format("Bearer {}", env_tok) }
 
   basic_b64 := load_docker_basic_auth(parts.registry)
-  // Probe `/v2/` headers to detect `WWW-Authenticate: Bearer realm="...",service="..."`
+  // Probe `/v2/` WWW-Authenticate header to detect `Bearer realm="...",service="..."`.
   ping_url := strings.format("{}://{}/v2/", parts.scheme, parts.registry)
   presp := native_http_do_pooled(pool, "GET", ping_url, [], [], tls_verify, 15) catch {
     if basic_b64.len > 0 { return strings.format("Basic {}", basic_b64) }
     return ""
   }
-  presp_raw := strings.from_bytes(presp.raw)
-  realm := extract_auth_param(presp_raw, "realm")
+  www_auth := native_header(&presp, "WWW-Authenticate")
+  realm := extract_auth_param(www_auth, "realm")
   if realm.len == 0 {
     if basic_b64.len > 0 { return strings.format("Basic {}", basic_b64) }
     return ""
   }
-  svc := extract_auth_param(presp_raw, "service")
+  reg_url := strings.format("{}://{}/", parts.scheme, parts.registry)
+  if is_tls_downgrade(reg_url, realm) {
+    // Never follow an HTTPS registry's WWW-Authenticate realm over plain HTTP.
+    return ""
+  }
+  svc := extract_auth_param(www_auth, "service")
   scope := strings.format("repository:{}:{}", parts.repo, actions)
+  qsep := if strings.contains(realm, "?") { "&" } else { "?" }
   tok_url := if svc.len > 0 {
-    strings.format("{}?service={}&scope={}", realm, svc, scope)
+    strings.format("{}{}service={}&scope={}", realm, qsep, url_encode_oci_param(svc), url_encode_oci_param(scope))
   } else {
-    strings.format("{}?scope={}", realm, scope)
+    strings.format("{}{}scope={}", realm, qsep, url_encode_oci_param(scope))
   }
   thdr_buf: [1]http.Header
   n_thdrs: usize = 0
-  if basic_b64.len > 0 {
+  if basic_b64.len > 0 && realm_allows_credentials(parts, realm) {
     thdr_buf[0] = .{ name: "Authorization", value: strings.format("Basic {}", basic_b64) }
     n_thdrs = 1
   }
@@ -878,6 +1052,7 @@ pub fn oci_resolve_manifest_digest(image_ref: str, tls_verify: bool) str in regi
 // Rewrites an upload `Location` into a URL on the registry we talk to: relative locations are
 // resolved against it, and an absolute one for the same host that dropped the port gets it back.
 fn upload_location_url(parts: *const OciRefParts, loc: str) str in region {
+  if strings.starts_with(loc, "//") { return strings.format("{}:{}", parts.scheme, loc) }
   if loc.len > 0 && loc[0] == '/' { return strings.format("{}://{}{}", parts.scheme, parts.registry, loc) }
   sep := strings.find(loc, "://") catch loc.len
   if sep >= loc.len { return strings.format("{}://{}/v2/{}/blobs/uploads/{}", parts.scheme, parts.registry, parts.repo, loc) }

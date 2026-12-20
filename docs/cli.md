@@ -5,14 +5,14 @@
 | Command | Description |
 | --- | --- |
 | `draw init [image.dcf] [--target oci\|aws_ami\|gcp_image\|qemu\|do_image]` | Scaffold a starter recipe (`//@schema $draw/recipe`). |
-| `draw import <Dockerfile> [-o image.dcf] [--name NAME]` | Convert a multi-stage Dockerfile into a typed DCF recipe. |
+| `draw import <Dockerfile> [-o\|--out image.dcf] [--name NAME]` | Convert a multi-stage Dockerfile into a typed DCF recipe. |
 | `draw validate <image.dcf>` | Validate DCF schemas, stage graph references, and compute recipe hash. |
-| `draw render <image.dcf>` | Print the compiled Containerfile (for `oci`) or cloud-init provisioning script (for VM targets). |
+| `draw render <image.dcf> [build flags] [--no-context-hash]` | Print the compiled Containerfile (for `oci`) or cloud-init provisioning script (for VM targets). |
 | `draw build <image.dcf> [build flags]` | Build an OCI (single or multi-arch) or golden VM image, emit `output_dcf`, write the SPDX 2.3 SBOM, and optionally sign and push. A build that cannot produce the image exits non-zero and writes no image file or `output_dcf`. |
 | `draw bake [bake.dcf] [--target NAME] [build flags]` | Build multiple recipes in dependency-ordered parallel waves (`--target` is repeatable). |
 | `draw sign <image.dcf> [--key PATH] [--push] [--no-tls-verify]` | Sign the built image's content digest, its SPDX SBOM and DSSE SLSA v1.0 provenance with Ed25519. Fails when the image has no resolvable digest (build it first; with `--push`, push it first). |
 | `draw verify <sig.json\|slsa.intoto.json\|registry/repo:tag> --pub KEY_OR_B64 [--provenance] [--skip-sbom] [--no-tls-verify]` | Verify a signature or DSSE SLSA v1.0 provenance against a trusted key (`--pub`, or `$DRAW_PUB_KEY`) and the signed SBOM. See [what is signed, and how it is verified](oci-images.md#what-is-signed-and-how-it-is-verified). |
-| `draw sbom <image.dcf> [--out FILE] [--push] [--no-tls-verify] [--no-inspect] [--deny-pkg P] [--max-components N] [--require-packages]` | Write a CycloneDX 1.5 SBOM and apply the recipe's `sbom` gate plus the given rules (`--deny-pkg` is repeatable). |
+| `draw sbom <image.dcf> [-o\|--out FILE] [--push] [--no-tls-verify] [--no-inspect] [--deny-pkg P] [--max-components N] [--require-packages]` | Write a CycloneDX 1.5 SBOM and apply the recipe's `sbom` gate plus the given rules (`--deny-pkg` is repeatable). |
 | `draw watch <image.dcf> [--interval MS] [--push] [--emit-dcf PATH] [--once]` | Poll recipe & context hashes and rebuild automatically on change. |
 | `draw inspect <image.dcf> [build flags]` | Show target, primary tag, recipe/context hashes, resolved `Output DCF:`, and OCI cache HIT/MISS status for the given build flags (`--arg`, `--platform`, `--cache-from`, ...). |
 | `draw history` | Show past builds recorded in `.draw/history.log`. |
@@ -32,6 +32,9 @@
 - `--secret id=NAME,src=PATH` — Mount a BuildKit build secret (repeatable).
 - `--push` — Push the built OCI image or multi-arch manifest list to its registry and capture its immutable `IMAGE_DIGEST`.
 - `--no-cache` — Bypass content-addressed and builder layer caches.
+- `--no-tls-verify` — Skip TLS certificate verification when pushing OCI images or attachments.
+- `--timeout SECS` — Override the OCI build timeout (default `600` seconds).
+- `--verbose` (`-v`) — Stream builder stdout/stderr live instead of buffering.
 - `--emit-dcf PATH` — Override the recipe's `output_dcf` destination.
 - `--dry-run` — Validate and compute hashes without executing the build backend. Nothing is built and nothing is written: no image, no `qemu-img`, no `.qcow2`, no cloud builder VM, no Spaces upload or DigitalOcean import, no `output_dcf`, no SBOM, no signature and no history entry, so the handoff file of a real build is never overwritten. The output DCF a build would write (with `ARTIFACT_ID = "dry-run-..."`) is printed to stdout instead; pass `--emit-dcf PATH` to write it to `PATH`. `draw bake --dry-run` does the same for every target.
 - `--allow-unenforced-policy` — Build even when the recipe's `verify` checks or `sbom` policy cannot be enforced (a platform image this host cannot run, `ssh://` builders, docker buildx multi-arch, an incomplete package scan); prints a `warning:` instead of failing.
@@ -42,6 +45,6 @@ VM targets read cloud credentials from the environment only; draw never takes th
 
 | Target | Environment |
 | --- | --- |
-| `aws_ami` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` |
+| `aws_ami` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN` |
 | `gcp_image` | `GCP_ACCESS_TOKEN` |
 | `do_image` | `DIGITALOCEAN_TOKEN`, `SPACES_ACCESS_KEY_ID`, `SPACES_SECRET_ACCESS_KEY` |

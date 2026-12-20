@@ -236,11 +236,14 @@ fn test_do_image_multipart_upload_and_import_retry_transient_errors() {
     testing.expect(run.res.artifact_id == "123456789", run.res.artifact_id)
     testing.expect(run.res.target == "do_image", run.res.target)
     testing.expect(run.res.warning.len == 0, run.res.warning)
-    // The overlay is flattened into a standalone, compressed qcow2.
-    testing.expect(contains(run.qemu_img_log, strings.format("create -f qcow2 -F qcow2 -b {}/base.qcow2 {}.overlay.partial", run.dir, run.out_disk)), run.qemu_img_log)
-    testing.expect(contains(run.qemu_img_log, strings.format("convert -O qcow2 -c {}.overlay.partial {}.partial", run.out_disk, run.out_disk)), run.qemu_img_log)
+    // The overlay is flattened into a standalone, compressed qcow2 (with a per-build suffix so concurrent builds don't collide).
+    testing.expect(contains(run.qemu_img_log, strings.format("create -f qcow2 -F qcow2 -b {}/base.qcow2 {}.", run.dir, run.out_disk)) && contains(run.qemu_img_log, ".overlay.partial"), run.qemu_img_log)
+    testing.expect(contains(run.qemu_img_log, strings.format("convert -O qcow2 -c {}.", run.out_disk)) && contains(run.qemu_img_log, ".overlay.partial ") && contains(run.qemu_img_log, ".partial\n"), run.qemu_img_log)
     testing.expect(read_text(run.out_disk) == DoFlatDisk, "the flattened disk is kept at the output path")
-    testing.expect(!fs.exists(strings.format("{}.overlay.partial", run.out_disk)), "the overlay is removed")
+    out_ents := fs.list(strings.format("{}/out", run.dir)) catch []
+    for oe in out_ents {
+      testing.expect(!strings.ends_with(oe.name, ".partial"), strings.format("no partial file left behind: {}", oe.name))
+    }
     // Four parts of 8 bytes, part 2 retried after a 503; completion retried after a 200 error document.
     testing.expect(contains(run.log, "POST /mock-bucket/draw/worker-") && contains(run.log, ".qcow2?uploads "), "a multipart upload was started")
     testing.expect(run.calls.spaces_puts == 5, "four parts, one of them retried")

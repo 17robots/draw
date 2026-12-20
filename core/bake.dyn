@@ -77,7 +77,8 @@ pub fn load_bake_file(path: str) LoadBakeResult in region out {
 pub fn parse_bake_source(source: str, filename: str) LoadBakeResult in region out {
   region scratch(block: 64 * 1024) {
     problem: dcf.Problem
-    val := dcf.parse_tree(source, &problem) catch {
+    loader := dcf.SchemaLoader{ load: fs_loader_fn, user: nil }
+    val := dcf.parse_tree_with_loader(source, filename, &loader, &problem) catch {
       err := dcf.describe(&problem)
       in out { return .{ ok: false, error: strings.format("{}: {}", filename, err) } }
     }
@@ -273,16 +274,16 @@ struct BakeWavePool {
 /// recipe in parallel never share a Containerfile, signature, SBOM or provenance file.
 pub fn bake_artifact_stem(recipe_name: str, target_name: str) str in region {
   b := strings.make_builder(recipe_name.len + 1 + target_name.len)
-  strings.push(&b, recipe_name)
+  for i in 0..recipe_name.len {
+    c := recipe_name[i]
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+    strings.push_byte(&b, if ok { c } else { '_' })
+  }
   strings.push_byte(&b, '.')
   for i in 0..target_name.len {
     c := target_name[i]
     ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
-    if ok {
-      strings.push_byte(&b, c)
-    } else {
-      strings.push_byte(&b, '_')
-    }
+    strings.push_byte(&b, if ok { c } else { '_' })
   }
   return strings.text(&b)
 }
@@ -337,6 +338,7 @@ fn bake_run_target(ctx: *BakeWorkerCtx) {
       cli_cache_from: c_from,
       cli_cache_to: c_to,
       cli_tags_override: t.tags,
+      remote_builder: ctx.base_opts.remote_builder,
       force_push: push_flag,
       force_sign: ctx.base_opts.force_sign,
       sign_key: ctx.base_opts.sign_key,
@@ -346,6 +348,13 @@ fn bake_run_target(ctx: *BakeWorkerCtx) {
       bake_output_dcf: bake_out,
       allow_unenforced_policy: ctx.base_opts.allow_unenforced_policy,
       artifact_stem: bake_artifact_stem(loaded.recipe.name, t.name),
+      vm_tool_path: ctx.base_opts.vm_tool_path,
+      cloud_poll_interval: ctx.base_opts.cloud_poll_interval,
+      cloud_wait: ctx.base_opts.cloud_wait,
+      upload_part_size: ctx.base_opts.upload_part_size,
+      no_tls_verify: ctx.base_opts.no_tls_verify,
+      build_timeout_secs: ctx.base_opts.build_timeout_secs,
+      verbose: ctx.base_opts.verbose,
     }
 
     if loaded.recipe.target == "oci" {
@@ -371,6 +380,9 @@ pub fn run_bake(bake: *const BakeSpec, selected: []const str, opts: *const Build
 
   total_targets: usize = 0
   for w in plan.waves { total_targets += w.target_indices.len }
+  if opts.emit_dcf_override.len > 0 && total_targets > 1 {
+    return .{ ok: false, error: "cannot use --emit-dcf with multiple bake targets (pass --target NAME to build one target, or set output_dcf per target in bake.dcf)" }
+  }
   all_res := #alloc([]BakeTargetResult, total_targets)
   res_count: usize = 0
 
@@ -419,6 +431,10 @@ pub fn run_bake(bake: *const BakeSpec, selected: []const str, opts: *const Build
         in o.mem {
           r := o.res
           in outer {
+            plats_copy := #alloc([]str, r.platforms.len)
+            for pi in 0..r.platforms.len {
+              plats_copy[pi] = #clone(r.platforms[pi])
+            }
             copied = .{
               ok: r.ok,
               cached: r.cached,
@@ -430,6 +446,7 @@ pub fn run_bake(bake: *const BakeSpec, selected: []const str, opts: *const Build
               artifact_id: #clone(r.artifact_id),
               recipe_hash: #clone(r.recipe_hash),
               context_hash: #clone(r.context_hash),
+              platforms: plats_copy,
               emitted_dcf_path: #clone(r.emitted_dcf_path),
               dry_run_dcf_path: #clone(r.dry_run_dcf_path),
               dry_run_dcf: #clone(r.dry_run_dcf),

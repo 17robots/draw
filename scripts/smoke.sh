@@ -918,4 +918,27 @@ fi
 echo "==> 9. History"
 (cd "$TMP/app" && "$DRAW" history)
 
+echo "==> 10. CLI usability: safe --help, strict flags, --flag=value, and local verify paths"
+HELP_DIR="$TMP/help-check"
+mkdir -p "$HELP_DIR/.draw"
+echo "keep" > "$HELP_DIR/.draw/keep.Containerfile"
+(cd "$HELP_DIR" && "$DRAW" init --help >/dev/null) || fail "draw init --help failed"
+[ ! -f "$HELP_DIR/draw.dcf" ] || fail "draw init --help created draw.dcf"
+(cd "$HELP_DIR" && "$DRAW" prune --help >/dev/null) || fail "draw prune --help failed"
+[ -f "$HELP_DIR/.draw/keep.Containerfile" ] || fail "draw prune --help deleted scratch file"
+(cd "$HELP_DIR" && "$DRAW" bake --help >/dev/null) || fail "draw bake --help failed"
+if "$DRAW" validate --definitely-unknown-flag "$TMP/app/image.dcf" >/dev/null 2>&1; then
+  fail "unknown flag on validate should fail"
+fi
+if "$DRAW" sbom --max-components notanumber "$TMP/app/image.dcf" >/dev/null 2>&1; then
+  fail "non-numeric --max-components should fail"
+fi
+if (cd "$HELP_DIR" && "$DRAW" init --target bogus-target >/dev/null 2>&1); then
+  fail "invalid --target on init should fail"
+fi
+RENDER_EQ=$(cd "$TMP/app" && "$DRAW" render --no-context-hash --arg=SMOKE_ARG=42 image.dcf) || fail "render --arg=K=V failed"
+printf '%s\n' "$RENDER_EQ" | grep 'LABEL draw.context_hash="0000000000000000"' >/dev/null || fail "--no-context-hash did not skip hashing"
+MISSING_VER_OUT=$("$DRAW" verify "$HELP_DIR/does-not-exist.sig.json" --pub "$TMP/ci.key.pub" 2>&1 || true)
+printf '%s\n' "$MISSING_VER_OUT" | grep -E "not found|cannot read" >/dev/null || fail "verify of missing local file misrouted: $MISSING_VER_OUT"
+
 echo "DRAW SMOKE TEST PASSED!"

@@ -171,7 +171,7 @@ verify?: [string min 1 | VerifyCheck]
 
 /// Supply-chain gate over the image's OS packages. `draw build` scans the built image and fails before
 /// pushing or signing when it is violated; `draw sbom` applies it (plus any CLI flags) to the SBOM.
-/// Single-arch local OCI builds only; for multi-arch or remote builds run `draw sbom` after the build.
+/// Enforced on local single-arch and multi-arch Podman OCI builds; remote or unloaded buildx pushes require `--allow-unenforced-policy`.
 sbom?: SbomPolicy
 
 /// VM builder configuration (required when `target = aws_ami | gcp_image | qemu | do_image`).
