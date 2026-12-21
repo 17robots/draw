@@ -11,11 +11,8 @@ use "std/console"
 use "std/crypto/random"
 use "std/fs"
 use "std/net/http"
-use "std/sync"
 use "std/time"
 use kit "../deps/kit"
-
-signing_key_lock: sync.Locked<bool>
 
 pub struct SigningKeypair {
   private_b64: str,
@@ -84,76 +81,121 @@ fn normalize_subject_sha256(digest: str) str in region {
   return d[7..]
 }
 
-pub fn generate_ed25519_keypair() SigningKeypair!io.IoErr in region {
-  seed: [32]u8
-  random.fill(seed[..]) catch { fail .InvalidInput }
-  pub_raw: [32]u8
-  ed25519.public_key(pub_raw[..], seed[..]) catch { fail .InvalidInput }
-  return .{
-    private_b64: base64.encode_str(seed[..]),
-    public_b64: base64.encode_str(pub_raw[..]),
+// Reads a small secret file (private key, registry auth config) directly into the active region
+// with no intermediate non-zeroed scratch buffer, so `zero_on_exit: true` scrubs every byte.
+fn read_secret_file(path: str, max_bytes: usize) []u8!io.IoErr in region {
+  f := try fs.open(path)
+  defer fs.close(&f)
+  meta := try fs.file_metadata(&f)
+  if meta.size > max_bytes { fail .Capacity }
+  cap := if meta.size > 0 { #cast(usize, meta.size) + 1 } else { max_bytes + 1 }
+  buf := #try_alloc([]u8, cap) catch { fail .Capacity }
+  total: usize = 0
+  for total < buf.len {
+    n := try fs.read(&f, buf[total..])
+    if n == 0 { break }
+    total += n
+  }
+  if total > max_bytes { fail .Capacity }
+  return buf[..total]
+}
+
+pub fn generate_ed25519_keypair() SigningKeypair!io.IoErr in region out {
+  sec_buf: [2048]u8
+  region sec(sec_buf[..], label: "draw.sign.keygen", zero_on_exit: true) {
+    seed := #alloc([]u8, 32)
+    random.fill(seed) catch { fail .InvalidInput }
+    pub_raw: [32]u8
+    ed25519.public_key(pub_raw[..], seed) catch { fail .InvalidInput }
+    in out {
+      return .{
+        private_b64: base64.encode_str(seed),
+        public_b64: base64.encode_str(pub_raw[..]),
+      }
+    }
   }
 }
 
-// Loads an existing Ed25519 private key from `key_path`, or generates & saves a new one (plus `<key_path>.pub`).
-// Serialized with a process-wide lock so parallel `draw bake --sign` workers never race on key generation.
-pub fn ensure_signing_key(key_path: str) SigningKeypair!io.IoErr in region {
-  _ = sync.acquire(&signing_key_lock)
-  defer sync.release(&signing_key_lock)
+// Loads an existing Ed25519 private key from `key_path`, or atomically generates & publishes a new
+// one (plus `<key_path>.pub`) via `fs.create_private` + `fs.rename_exclusive` so concurrent
+// `draw bake --sign` workers (and processes) never race or hold a mutex across file I/O.
+pub fn ensure_signing_key(key_path: str) SigningKeypair!io.IoErr in region out {
   path := if key_path.len > 0 { key_path } else { ".draw/signing.key" }
   pub_path := strings.format("{}.pub", path)
 
-  if fs.exists(path) {
-    return try load_existing_signing_key(path, pub_path)
-  }
+  if fs.exists(path) { return try load_existing_signing_key(path, pub_path) }
 
   pdir := parent_dir(path)
   if pdir.len > 0 && pdir != "." {
     try fs.make_directory_all(pdir)
   }
-  kp := try generate_ed25519_keypair()
-  priv_f := fs.create_private(path) catch {
-    // Another process may have created the key concurrently; load it if present.
-    if fs.exists(path) {
-      return try load_existing_signing_key(path, pub_path)
+  region key_sec(label: "draw.sign.key_create", limit: 64 * 1024, zero_on_exit: true) {
+    kp := try generate_ed25519_keypair()
+    tmp_path := strings.format("{}.tmp.{}", path, random_hex(8))
+    priv_f := fs.create_private(tmp_path) catch {
+      if fs.exists(path) {
+        in out { return try load_existing_signing_key(path, pub_path) }
+      }
+      fail .InvalidInput
     }
-    fail .InvalidInput
-  }
-  defer fs.close(&priv_f)
-  try io.write_str(fs.writer(&priv_f), strings.format("{}\n", kp.private_b64))
-  fs.write_text(pub_path, strings.format("{}\n", kp.public_b64)) catch {
-    console.eprintln("warning: cannot write public key '{}' (the signing key still works; its public key is {})", pub_path, kp.public_b64)
-  }
-  return .{
-    private_b64: kp.private_b64,
-    public_b64: kp.public_b64,
-    key_path: path,
-    pub_path: pub_path,
+    write_ok := true
+    io.write_str(fs.writer(&priv_f), strings.format("{}\n", kp.private_b64)) catch { write_ok = false }
+    fs.close(&priv_f)
+    if !write_ok {
+      _ = fs.remove(tmp_path) catch {}
+      fail .InvalidInput
+    }
+    published := true
+    fs.rename_exclusive(tmp_path, path) catch { published = false }
+    if !published {
+      _ = fs.remove(tmp_path) catch {}
+      if fs.exists(path) {
+        in out { return try load_existing_signing_key(path, pub_path) }
+      }
+      fail .InvalidInput
+    }
+    fs.write_text(pub_path, strings.format("{}\n", kp.public_b64)) catch {
+      console.eprintln("warning: cannot write public key '{}' (the signing key still works; its public key is {})", pub_path, kp.public_b64)
+    }
+    in out {
+      return .{
+        private_b64: #clone(kp.private_b64),
+        public_b64: #clone(kp.public_b64),
+        key_path: path,
+        pub_path: pub_path,
+      }
+    }
   }
 }
 
-fn load_existing_signing_key(path: str, pub_path: str) SigningKeypair!io.IoErr in region {
-  raw := try fs.read_text(path)
-  trimmed := strings.trim(raw)
-  seed := base64.decode_str(trimmed) catch { fail .InvalidInput }
-  if seed.len != 32 { fail .InvalidInput }
-  pub_raw: [32]u8
-  ed25519.public_key(pub_raw[..], seed) catch { fail .InvalidInput }
-  pub_b64 := base64.encode_str(pub_raw[..])
-  // `<key>.pub` is derived from the private key: rewrite it when missing or stale so the key
-  // draw reports (and users distribute) is always the one that verifies its signatures.
-  cur_pub := fs.read_text(pub_path) catch ""
-  // A key in a read-only directory still signs: failing to write `.pub` is only a warning.
-  if strings.trim(cur_pub) != pub_b64 {
-    fs.write_text(pub_path, strings.format("{}\n", pub_b64)) catch {
-      console.eprintln("warning: cannot write public key '{}' (the signing key still works; its public key is {})", pub_path, pub_b64)
+fn load_existing_signing_key(path: str, pub_path: str) SigningKeypair!io.IoErr in region out {
+  sec_buf: [8192]u8
+  region sec(sec_buf[..], label: "draw.sign.key_load", zero_on_exit: true) {
+    raw := try read_secret_file(path, 4096)
+    trimmed := strings.trim(strings.from_bytes(raw))
+    if trimmed.len > 64 { fail .InvalidInput }
+    seed := base64.decode_str(trimmed) catch { fail .InvalidInput }
+    if seed.len != 32 { fail .InvalidInput }
+    pub_raw: [32]u8
+    ed25519.public_key(pub_raw[..], seed) catch { fail .InvalidInput }
+    in out {
+      pub_b64 := base64.encode_str(pub_raw[..])
+      // `<key>.pub` is derived from the private key: rewrite it when missing or stale so the key
+      // draw reports (and users distribute) is always the one that verifies its signatures.
+      cur_pub := fs.read_text_bounded(pub_path, 4096) catch ""
+      // A key in a read-only directory still signs: failing to write `.pub` is only a warning.
+      if strings.trim(cur_pub) != pub_b64 {
+        fs.write_text(pub_path, strings.format("{}\n", pub_b64)) catch {
+          console.eprintln("warning: cannot write public key '{}' (the signing key still works; its public key is {})", pub_path, pub_b64)
+        }
+      }
+      return .{
+        private_b64: #clone(trimmed),
+        public_b64: pub_b64,
+        key_path: path,
+        pub_path: pub_path,
+      }
     }
-  }
-  return .{
-    private_b64: trimmed,
-    public_b64: pub_b64,
-    key_path: path,
-    pub_path: pub_path,
   }
 }
 
@@ -199,11 +241,7 @@ fn sign_build_result_with_digest(
 ) str!io.IoErr in region out {
   _ = fs.make_directory_all(".draw") catch {}
   out_path := strings.format(".draw/{}.sig.json", stem)
-  region scratch(block: 64 * 1024) {
-    kp := try ensure_signing_key(key_path)
-    seed := base64.decode_str(kp.private_b64) catch { fail .InvalidInput }
-    if seed.len != 32 { fail .InvalidInput }
-
+  region scratch(label: "draw.sign.attest", limit: 1 * MiB, block: 64 * 1024) {
     sbom_sha := if pre_sbom_sha.len > 0 { pre_sbom_sha } else { sha256_file_hex(res.sbom_path) }
     // Sign the image's content digest only; without one there is nothing to attest to.
     digest := if pre_digest.len > 0 { pre_digest } else { signed_subject_digest(res) }
@@ -241,13 +279,21 @@ fn sign_build_result_with_digest(
     payload := strings.text(&pb)
 
     sig_raw: [64]u8
-    ed25519.sign(sig_raw[..], payload, seed) catch { fail .InvalidInput }
+    pub_b64: str = ""
+    region key_sec(label: "draw.sign.key", limit: 64 * 1024, zero_on_exit: true) {
+      kp := try ensure_signing_key(key_path)
+      seed := base64.decode_str(kp.private_b64) catch { fail .InvalidInput }
+      if seed.len != 32 { fail .InvalidInput }
+      ed25519.sign(sig_raw[..], payload, seed) catch { fail .InvalidInput }
+      _ = try write_slsa_provenance_with(recipe_name, stem, res, &kp, digest, sbom_sha)
+      in scratch { pub_b64 = #clone(kp.public_b64) }
+    }
     sig_b64 := base64.encode_str(sig_raw[..])
     payload_b64 := base64.encode_str(payload)
 
     eb := strings.make_builder(payload.len + payload_b64.len + 256)
     strings.push(&eb, "{\"algorithm\":\"ed25519\",\"payload_type\":\"application/vnd.draw.attestation+json\",\"public_key\":")
-    push_json_str(&eb, kp.public_b64)
+    push_json_str(&eb, pub_b64)
     strings.push(&eb, ",\"signature\":")
     push_json_str(&eb, sig_b64)
     strings.push(&eb, ",\"payload_b64\":")
@@ -256,7 +302,6 @@ fn sign_build_result_with_digest(
     strings.push(&eb, payload)
     strings.push(&eb, "}\n")
     try fs.write_text(out_path, strings.text(&eb))
-    _ = try write_slsa_provenance_with(recipe_name, stem, res, &kp, digest, sbom_sha)
   }
   return out_path
 }
@@ -277,9 +322,7 @@ fn write_slsa_provenance_with(
 ) str!io.IoErr in region out {
   _ = fs.make_directory_all(".draw") catch {}
   out_path := strings.format(".draw/{}.slsa.intoto.json", stem)
-  region scratch(block: 64 * 1024) {
-    seed := base64.decode_str(kp.private_b64) catch { fail .InvalidInput }
-    if seed.len != 32 { fail .InvalidInput }
+  region scratch(label: "draw.sign.slsa", limit: 1 * MiB, block: 64 * 1024) {
     pub_raw := base64.decode_str(kp.public_b64) catch { fail .InvalidInput }
     key_id := strings.format("sha256:{}", sha256_hex(pub_raw))
 
@@ -325,7 +368,13 @@ fn write_slsa_provenance_with(
 
     pae := dsse_pae(DsseInTotoType, stmt)
     sig_raw: [64]u8
-    ed25519.sign(sig_raw[..], pae, seed) catch { fail .InvalidInput }
+    sec_buf: [2048]u8
+    region key_sec(sec_buf[..], label: "draw.sign.slsa_key", zero_on_exit: true) {
+      if kp.private_b64.len > 64 { fail .InvalidInput }
+      seed := base64.decode_str(kp.private_b64) catch { fail .InvalidInput }
+      if seed.len != 32 { fail .InvalidInput }
+      ed25519.sign(sig_raw[..], pae, seed) catch { fail .InvalidInput }
+    }
     sig_b64 := base64.encode_str(sig_raw[..])
     payload_b64 := base64.encode_str(stmt)
 
@@ -356,7 +405,7 @@ fn decode_trusted_pub_key(pub_key_arg: str, b64_out: *str, err_out: *str) []u8 i
   use_b64: str = ""
   pub_bytes: []u8
   if fs.exists(arg) {
-    pk_raw := fs.read_text(arg) catch {
+    pk_raw := fs.read_text_bounded(arg, 4096) catch {
       err_out.* = strings.format("cannot read public key '{}'", arg)
       return empty
     }
@@ -433,7 +482,7 @@ pub fn verify_slsa_provenance_file(prov_path: str, pub_key_arg: str, require_sbo
   return verify_slsa_provenance_bytes(raw, prov_path, pub_key_arg, require_sbom, nil)
 }
 
-fn verify_slsa_provenance_bytes(raw: []const u8, prov_path: str, pub_key_arg: str, require_sbom: bool, remote: *const RemoteSbom) VerifyResult in region {
+fn verify_slsa_provenance_bytes(raw: []const u8, prov_path: str, pub_key_arg: str, require_sbom: bool, remote: *const RemoteSbom) VerifyResult in region out {
   parsed := json.parse_borrowed_bytes(raw) catch {
     return .{ ok: false, error: strings.format("invalid JSON in provenance file '{}'", prov_path) }
   }
@@ -461,7 +510,7 @@ fn verify_slsa_provenance_bytes(raw: []const u8, prov_path: str, pub_key_arg: st
   any_valid_sig_fmt := false
   sig_item := sigs.first
   for sig_item != nil {
-    region scratch(block: 4 * 1024) {
+    region scratch(from: &out, label: "draw.sign.dsse_sig") {
       sig_b64 := json.get<str>(sig_item, "sig") catch ""
       empty_b: []u8
       sig_bytes := base64.decode_str(sig_b64) catch empty_b
@@ -825,7 +874,7 @@ fn lookup_docker_auth_entry(auths: *const json.Value, registry: str) str in regi
 }
 
 fn load_docker_basic_auth(registry: str) str in region out {
-  region scratch(block: 64 * 1024) {
+  region auth_sec(label: "draw.oci.auth_load", limit: 512 * 1024, zero_on_exit: true) {
     // 1. Explicit env vars: REGISTRY_USER + REGISTRY_PASSWORD
     u := kit.env_or("REGISTRY_USER", "")
     p := kit.env_or("REGISTRY_PASSWORD", "")
@@ -860,8 +909,8 @@ fn load_docker_basic_auth(registry: str) str in region out {
     }
     for fp in paths[..n_paths] {
       if !fs.exists(fp) { continue }
-      raw := fs.read_text(fp) catch { continue }
-      parsed := json.parse_borrowed(raw) catch { continue }
+      raw_bytes := read_secret_file(fp, 256 * 1024) catch { continue }
+      parsed := json.parse_borrowed_bytes(raw_bytes) catch { continue }
       auths := json.object_get(parsed, "auths")
       if !json.is_object(auths) { continue }
       b64 := lookup_docker_auth_entry(auths, registry)
@@ -882,55 +931,69 @@ pub fn realm_allows_credentials(parts: *const OciRefParts, realm: str) bool in r
   return true
 }
 
-fn oci_resolve_registry_auth_pooled(pool: *http.ClientPool, parts: *const OciRefParts, actions: str, tls_verify: bool) str in region {
-  env_tok := kit.env_or("REGISTRY_TOKEN", "")
-  if env_tok.len > 0 { return strings.format("Bearer {}", env_tok) }
+fn oci_resolve_registry_auth_pooled(pool: *http.ClientPool, parts: *const OciRefParts, actions: str, tls_verify: bool) str in region out {
+  region auth_sec(label: "draw.oci.auth_exchange", limit: 512 * 1024, zero_on_exit: true) {
+    env_tok := kit.env_or("REGISTRY_TOKEN", "")
+    if env_tok.len > 0 {
+      in out { return strings.format("Bearer {}", env_tok) }
+    }
 
-  basic_b64 := load_docker_basic_auth(parts.registry)
-  // Probe `/v2/` WWW-Authenticate header to detect `Bearer realm="...",service="..."`.
-  ping_url := strings.format("{}://{}/v2/", parts.scheme, parts.registry)
-  presp := native_http_do_pooled(pool, "GET", ping_url, [], [], tls_verify, 15) catch {
-    if basic_b64.len > 0 { return strings.format("Basic {}", basic_b64) }
-    return ""
-  }
-  www_auth := native_header(&presp, "WWW-Authenticate")
-  realm := extract_auth_param(www_auth, "realm")
-  if realm.len == 0 {
-    if basic_b64.len > 0 { return strings.format("Basic {}", basic_b64) }
-    return ""
-  }
-  reg_url := strings.format("{}://{}/", parts.scheme, parts.registry)
-  if is_tls_downgrade(reg_url, realm) {
-    // Never follow an HTTPS registry's WWW-Authenticate realm over plain HTTP.
-    return ""
-  }
-  svc := extract_auth_param(www_auth, "service")
-  scope := strings.format("repository:{}:{}", parts.repo, actions)
-  qsep := if strings.contains(realm, "?") { "&" } else { "?" }
-  tok_url := if svc.len > 0 {
-    strings.format("{}{}service={}&scope={}", realm, qsep, url_encode_oci_param(svc), url_encode_oci_param(scope))
-  } else {
-    strings.format("{}{}scope={}", realm, qsep, url_encode_oci_param(scope))
-  }
-  thdr_buf: [1]http.Header
-  n_thdrs: usize = 0
-  if basic_b64.len > 0 && realm_allows_credentials(parts, realm) {
-    thdr_buf[0] = .{ name: "Authorization", value: strings.format("Basic {}", basic_b64) }
-    n_thdrs = 1
-  }
-  tresp := native_http_do_pooled(pool, "GET", tok_url, thdr_buf[..n_thdrs], [], tls_verify, 15) catch {
-    if basic_b64.len > 0 { return strings.format("Basic {}", basic_b64) }
-    return ""
-  }
-  if tresp.ok {
-    tp := json.parse_borrowed_bytes(tresp.body) catch nil
-    if tp != nil {
-      tok := json.get<str>(tp, "token") catch ""
-      if tok.len == 0 { tok = json.get<str>(tp, "access_token") catch "" }
-      if tok.len > 0 { return strings.format("Bearer {}", tok) }
+    basic_b64 := load_docker_basic_auth(parts.registry)
+    // Probe `/v2/` WWW-Authenticate header to detect `Bearer realm="...",service="..."`.
+    ping_url := strings.format("{}://{}/v2/", parts.scheme, parts.registry)
+    presp := native_http_do_pooled(pool, "GET", ping_url, [], [], tls_verify, 15) catch {
+      if basic_b64.len > 0 {
+        in out { return strings.format("Basic {}", basic_b64) }
+      }
+      return ""
+    }
+    www_auth := native_header(&presp, "WWW-Authenticate")
+    realm := extract_auth_param(www_auth, "realm")
+    if realm.len == 0 {
+      if basic_b64.len > 0 {
+        in out { return strings.format("Basic {}", basic_b64) }
+      }
+      return ""
+    }
+    reg_url := strings.format("{}://{}/", parts.scheme, parts.registry)
+    if is_tls_downgrade(reg_url, realm) {
+      // Never follow an HTTPS registry's WWW-Authenticate realm over plain HTTP.
+      return ""
+    }
+    svc := extract_auth_param(www_auth, "service")
+    scope := strings.format("repository:{}:{}", parts.repo, actions)
+    qsep := if strings.contains(realm, "?") { "&" } else { "?" }
+    tok_url := if svc.len > 0 {
+      strings.format("{}{}service={}&scope={}", realm, qsep, url_encode_oci_param(svc), url_encode_oci_param(scope))
+    } else {
+      strings.format("{}{}scope={}", realm, qsep, url_encode_oci_param(scope))
+    }
+    thdr_buf: [1]http.Header
+    n_thdrs: usize = 0
+    if basic_b64.len > 0 && realm_allows_credentials(parts, realm) {
+      thdr_buf[0] = .{ name: "Authorization", value: strings.format("Basic {}", basic_b64) }
+      n_thdrs = 1
+    }
+    tresp := native_http_do_pooled(pool, "GET", tok_url, thdr_buf[..n_thdrs], [], tls_verify, 15) catch {
+      if basic_b64.len > 0 {
+        in out { return strings.format("Basic {}", basic_b64) }
+      }
+      return ""
+    }
+    if tresp.ok {
+      tp := json.parse_borrowed_bytes(tresp.body) catch nil
+      if tp != nil {
+        tok := json.get<str>(tp, "token") catch ""
+        if tok.len == 0 { tok = json.get<str>(tp, "access_token") catch "" }
+        if tok.len > 0 {
+          in out { return strings.format("Bearer {}", tok) }
+        }
+      }
+    }
+    if basic_b64.len > 0 {
+      in out { return strings.format("Basic {}", basic_b64) }
     }
   }
-  if basic_b64.len > 0 { return strings.format("Basic {}", basic_b64) }
   return ""
 }
 
@@ -947,6 +1010,7 @@ pub fn oci_resolve_registry_auth(parts: *const OciRefParts, actions: str, tls_ve
 pub nocopy struct OciRegistrySession {
   parts: OciRefParts,
   tls_verify: bool,
+  auth_mem: region = region(label: "draw.oci.session_auth", limit: 64 * 1024, zero_on_exit: true),
   auth_hdr: str,
   empty_cfg_pushed: bool,
   pool: http.ClientPool,
@@ -961,13 +1025,17 @@ pub fn oci_session_open(image_ref: str, actions: str, tls_verify: bool) OciRegis
     pool: native_http_pool_init(tls_verify, 60, preload),
   }
   if sess.parts.ok {
-    sess.auth_hdr = oci_resolve_registry_auth_pooled(&sess.pool, &sess.parts, actions, tls_verify)
+    in sess.auth_mem {
+      sess.auth_hdr = oci_resolve_registry_auth_pooled(&sess.pool, &sess.parts, actions, tls_verify)
+    }
   }
   return #take(&sess)
 }
 
 pub fn oci_session_close(sess: *OciRegistrySession) {
   http.pool_close(&sess.pool)
+  sess.auth_hdr = ""
+  #clear(&sess.auth_mem)
 }
 
 fn oci_http_pooled(pool: *http.ClientPool, method: str, url: str, content_type: str, body: []const u8, tls_verify: bool, accept: str, auth_hdr: str) NativeHttpResp!io.IoErr in region {
@@ -1137,7 +1205,7 @@ const EmptyConfigSha256: str = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e83
 // token, HTTP connection pool, and skipping re-uploading `{}` empty config when already pushed).
 fn push_oci_artifact_session(sess: *OciRegistrySession, image_ref: str, image_digest: str, data_path: str, max_size: usize, suffix: str, artifact_type: str, layer_type: str) str in region out {
   if !sess.parts.ok { return strings.format("invalid OCI image reference '{}'", image_ref) }
-  region scratch(block: 64 * 1024) {
+  region scratch(label: "draw.oci.push_artifact", limit: max_size + 4 * MiB, block: 64 * 1024) {
     data := fs.read_all(data_path, max_size) catch {
       in out { return strings.format("cannot read '{}'", data_path) }
     }
@@ -1296,20 +1364,26 @@ fn check_remote_sbom(remote: *const RemoteSbom, expect_sha: str) str in region {
   return check_remote_sbom_session(&sess, remote.digest, expect_sha)
 }
 
-fn check_remote_sbom_session(sess: *OciRegistrySession, digest: str, expect_sha: str) str in region {
+fn check_remote_sbom_session(sess: *OciRegistrySession, digest: str, expect_sha: str) str in region out {
   found_other := ""
   last_err: str = ""
   suffixes: [2]str = ["spdx", "sbom"]
   for suffix in suffixes {
     for t in attachment_tags(&sess.parts, digest, suffix) {
-      a := oci_fetch_attachment_pooled(&sess.pool, &sess.parts, t, sess.auth_hdr, sess.tls_verify)
-      if !a.ok {
-        if last_err.len == 0 { last_err = a.error }
-        continue
+      region fetch_mem(label: "draw.oci.fetch_sbom", limit: 32 * MiB, block: 64 * 1024) {
+        a := oci_fetch_attachment_pooled(&sess.pool, &sess.parts, t, sess.auth_hdr, sess.tls_verify)
+        if !a.ok {
+          if last_err.len == 0 {
+            in out { last_err = #clone(a.error) }
+          }
+          continue
+        }
+        got := sha256_hex(a.body)
+        if got == expect_sha { return "" }
+        if found_other.len == 0 {
+          in out { found_other = strings.format("attachment '{}' has SHA-256 {}, not the signed {}", t, got, expect_sha) }
+        }
       }
-      got := sha256_hex(a.body)
-      if got == expect_sha { return "" }
-      if found_other.len == 0 { found_other = strings.format("attachment '{}' has SHA-256 {}, not the signed {}", t, got, expect_sha) }
     }
   }
   if found_other.len > 0 { return found_other }

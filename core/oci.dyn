@@ -185,7 +185,7 @@ fn write_podman_ignore_file(recipe: *const RecipeSpec, opts: *const BuildOptions
   _ = fs.make_directory_all(".draw") catch {}
   ig_path := strings.format(".draw/{}.ignore", build_stem(recipe, opts))
   wrote_ig := true
-  region scratch(block: 64 * 1024) {
+  region scratch(label: "draw.oci.ignorefile", limit: 4 * MiB, block: 64 * 1024) {
     ig_text := strings.format("{}\n", strings.join(context_ignore_lines(recipe.context, emit_path, recipe.ignore), "\n"))
     fs.write_text(ig_path, ig_text) catch { wrote_ig = false }
   }
@@ -282,7 +282,7 @@ fn build_oci_command_args_ex(
   _ = fs.make_directory_all(".draw") catch {}
   if is_docker {
     // BuildKit reads `<Dockerfile>.dockerignore` next to the Dockerfile in place of the context's.
-    region scratch(block: 64 * 1024) {
+    region scratch(label: "draw.oci.dockerignore", limit: 4 * MiB, block: 64 * 1024) {
       ig_text := strings.format("{}\n", strings.join(context_ignore_lines(recipe.context, emit_path, recipe.ignore), "\n"))
       _ = fs.write_text(strings.format("{}.dockerignore", cf_path), ig_text) catch {}
     }
@@ -458,7 +458,7 @@ pub fn render_containerfile(recipe: *const RecipeSpec, ctx_hash: str, opts: *con
 /// The `draw.render_hash` label value `render_containerfile` stamps for these inputs.
 pub fn containerfile_render_hash(recipe: *const RecipeSpec, ctx_hash: str, opts: *const BuildOptions) str in region out {
   hbuf: [16]u8
-  region scratch(block: 64 * 1024) {
+  region scratch(from: &out, label: "draw.oci.render_hash") {
     b := strings.make_builder(512 + recipe.stages.len * 384)
     push_containerfile_body(&b, recipe, ctx_hash)
     _ = render_hash_into(hbuf[..], strings.text(&b), recipe, opts)
@@ -711,7 +711,7 @@ pub fn detect_oci_builder() str in region out {
     return strings.from_bytes(res)
   }
 
-  region scratch(block: 64 * 1024) {
+  region scratch(label: "draw.oci.detect_builder", limit: 64 * 1024, block: 16 * 1024) {
     found := process.find_executable("podman") catch ""
     if found.len == 0 { found = process.find_executable("docker") catch "" }
     if found.len == 0 { found = process.find_executable("buildah") catch "" }
@@ -821,7 +821,7 @@ pub fn detect_oci_runner(cli: str) str in region {
   return process.find_executable("docker") catch ""
 }
 
-fn oci_inspect_field(cli: str, tag: str, format: str) str in region {
+fn oci_inspect_field(cli: str, tag: str, format: str) str in region out {
   if cli.len == 0 || tag.len == 0 { return "" }
   args: [6]str
   n: usize = 0
@@ -849,16 +849,20 @@ fn oci_inspect_field(cli: str, tag: str, format: str) str in region {
   for i in 0..n { full[i] = args[i] }
   full[n] = tag
   n += 1
-  cap := process.capture_text(
-    cli,
-    full[..n],
-    .{ environment: inherit_env(), group: true },
-    .{ timeout: 10 * time.Second, output_limit: 64 * 1024, error_limit: 4096 },
-  ) catch {
-    return ""
+  region scratch(label: "draw.oci.inspect", limit: 256 * 1024, block: 16 * 1024) {
+    cap := process.capture_text(
+      cli,
+      full[..n],
+      .{ environment: inherit_env(), group: true },
+      .{ timeout: 10 * time.Second, output_limit: 64 * 1024, error_limit: 4096 },
+    ) catch {
+      return ""
+    }
+    if !cap.exit.finished || cap.exit.code != 0 { return "" }
+    trimmed := strings.trim(cap.output)
+    if trimmed.len == 0 { return "" }
+    in out { return #clone(trimmed) }
   }
-  if !cap.exit.finished || cap.exit.code != 0 { return "" }
-  return strings.trim(cap.output)
 }
 
 fn oci_inspect_labels(cli: str, tag: str) str in region {
@@ -912,7 +916,7 @@ pub fn check_oci_cache(cli: str, tag: str, recipe_hash: str, ctx_hash: str, rend
 
 fn oci_tag_local(cli: str, src_tag: str, dst_tag: str) {
   if cli.len == 0 || src_tag.len == 0 || dst_tag.len == 0 || src_tag == dst_tag { return }
-  region scratch(block: 16 * 1024) {
+  region scratch(label: "draw.oci.tag", limit: 128 * 1024, block: 16 * 1024) {
     empty_cap := process.Captured{}
     _ = process.capture(
       cli,
@@ -924,8 +928,9 @@ fn oci_tag_local(cli: str, src_tag: str, dst_tag: str) {
 }
 
 // Runs a subprocess, either streaming live stdout/stderr when `verbose` is true or capturing
-// up to 8 MiB stdout / 4 MiB stderr when quiet.
-fn run_build_subprocess(cli: str, args: []const str, env: []const str, timeout_s: i64, verbose: bool, err_out: *str) bool in region {
+// up to 8 MiB stdout / 4 MiB stderr inside an isolated scratch region when quiet so successful
+// builds retain zero capture bytes in `out`.
+fn run_build_subprocess(cli: str, args: []const str, env: []const str, timeout_s: i64, verbose: bool, err_out: *str) bool in region out {
   timeout_ns := timeout_s * time.Second
   if verbose {
     child := process.spawn(cli, args, .{ environment: env, group: true }) catch {
@@ -954,24 +959,26 @@ fn run_build_subprocess(cli: str, args: []const str, env: []const str, timeout_s
       time.sleep(50 * time.Millisecond)
     }
   }
-  cap := process.capture_text(
-    cli,
-    args,
-    .{ environment: env, group: true },
-    .{ timeout: timeout_ns, output_limit: 8 * MiB, error_limit: 4 * MiB },
-  ) catch {
-    err_out.* = "failed to invoke OCI build tool"
-    return false
-  }
-  if cap.timed_out {
-    err_out.* = strings.format("timed out after {}s", timeout_s)
-    return false
-  }
-  if !cap.exit.finished || cap.exit.code != 0 {
-    err_raw := strings.trim(cap.errors)
-    err := if err_raw.len > 0 { err_raw } else { strings.trim(cap.output) }
-    err_out.* = err
-    return false
+  region scratch(label: "draw.oci.build_proc", limit: 16 * MiB, block: 64 * 1024) {
+    cap := process.capture_text(
+      cli,
+      args,
+      .{ environment: env, group: true },
+      .{ timeout: timeout_ns, output_limit: 8 * MiB, error_limit: 4 * MiB },
+    ) catch {
+      in out { err_out.* = "failed to invoke OCI build tool" }
+      return false
+    }
+    if cap.timed_out {
+      in out { err_out.* = strings.format("timed out after {}s", timeout_s) }
+      return false
+    }
+    if !cap.exit.finished || cap.exit.code != 0 {
+      err_raw := strings.trim(cap.errors)
+      err := if err_raw.len > 0 { err_raw } else { strings.trim(cap.output) }
+      in out { err_out.* = #clone(err) }
+      return false
+    }
   }
   return true
 }
@@ -1069,16 +1076,20 @@ pub fn record_push(tag: str, image_id: str, digest: str) in region {
 /// The registry manifest digest the local image `tag` was pushed as: draw's push record when it is
 /// for the image `tag` names now, else (docker) its `RepoDigests` entry. "" when there is no local
 /// image or no evidence of what it was pushed as.
-pub fn local_pushed_digest(cli: str, tag: str) str in region {
+pub fn local_pushed_digest(cli: str, tag: str) str in region out {
   id := local_image_id(cli, tag)
   if id.len == 0 { return "" }
-  rec := strings.trim(fs.read_text(push_record_path(tag)) catch "")
-  sp := strings.find_byte(rec, ' ') catch rec.len
-  if sp < rec.len && rec[..sp] == id {
-    rest := rec[sp + 1..]
-    sp2 := strings.find_byte(rest, ' ') catch rest.len
-    d := normalize_image_digest(rest[..sp2])
-    if d.len > 0 { return d }
+  region scratch(label: "draw.oci.push_rec", limit: 128 * 1024, block: 16 * 1024) {
+    rec := strings.trim(fs.read_text_bounded(push_record_path(tag), 64 * 1024) catch "")
+    sp := strings.find_byte(rec, ' ') catch rec.len
+    if sp < rec.len && rec[..sp] == id {
+      rest := rec[sp + 1..]
+      sp2 := strings.find_byte(rest, ' ') catch rest.len
+      in out {
+        d := normalize_image_digest(rest[..sp2])
+        if d.len > 0 { return d }
+      }
+    }
   }
   if !strings.ends_with(cli, "podman") && !is_buildah_cli(cli) { return docker_repo_digest(cli, tag) }
   return ""
@@ -1169,7 +1180,8 @@ fn trim_cr(s: str) str {
 }
 
 // Parses framed output produced by `render_batch_inspect_script` into probe status, per-check
-// verify pass/fail diagnostics, and optional `PackageScan`.
+// verify pass/fail diagnostics, and optional `PackageScan`. Every returned string is owned in `out`
+// (never borrowing `output` or `errors`), so callers can reclaim large capture buffers immediately.
 fn parse_batch_inspect_output(
   nonce: str,
   checks: []const VerifyCheckSpec,
@@ -1185,70 +1197,77 @@ fn parse_batch_inspect_output(
     launched: true,
     timed_out: timed_out,
     exit_code: exit_code,
-    stderr_text: strings.trim(errors),
+    stderr_text: clone_nonempty(strings.trim(errors)),
     verify_ok: true,
   }
-  probe_line := strings.format("__DRAW_PROBE_{}__", nonce)
-  probe_pos := strings.find(output, probe_line) catch {
-    res.probed = false
-    if timed_out || !finished {
-      if checks.len > 0 {
-        res.verify_ok = false
-        res.verify_err = strings.format("verify check #1 timed out: {}", checks[0].cmd)
-      }
-      if want_sbom {
-        res.has_scan = true
-        res.scan = .{ error: strings.format("package scan in '{}' timed out", image_tag) }
+  cursor: usize = 0
+  region marker_mem(from: &out, label: "draw.oci.batch_parse") {
+    probe_line := strings.format("__DRAW_PROBE_{}__", nonce)
+    probe_pos := strings.find(output, probe_line) catch {
+      res.probed = false
+      in out {
+        if timed_out || !finished {
+          if checks.len > 0 {
+            res.verify_ok = false
+            res.verify_err = strings.format("verify check #1 timed out: {}", checks[0].cmd)
+          }
+          if want_sbom {
+            res.has_scan = true
+            res.scan = .{ error: strings.format("package scan in '{}' timed out", image_tag) }
+          }
+          return res
+        }
+        if checks.len > 0 {
+          res.verify_ok = false
+          res.verify_err = strings.format("verify check #1 ('{}') failed to run in container (exit {}): {}", checks[0].cmd, exit_code, strings.trim(errors))
+        }
+        if want_sbom {
+          res.has_scan = true
+          res.scan = .{ error: strings.format("package scan in '{}' failed (exit {}): {}", image_tag, exit_code, strings.trim(errors)) }
+        }
       }
       return res
     }
-    if checks.len > 0 {
-      res.verify_ok = false
-      res.verify_err = strings.format("verify check #1 ('{}') failed to run in container (exit {}): {}", checks[0].cmd, exit_code, strings.trim(errors))
-    }
+    res.probed = true
+    cursor = find_line_end(output, probe_pos)
+    if cursor < output.len { cursor += 1 }
+
     if want_sbom {
       res.has_scan = true
-      res.scan = .{ error: strings.format("package scan in '{}' failed (exit {}): {}", image_tag, exit_code, strings.trim(errors)) }
-    }
-    return res
-  }
-  res.probed = true
-  cursor := find_line_end(output, probe_pos)
-  if cursor < output.len { cursor += 1 }
-
-  if want_sbom {
-    res.has_scan = true
-    sbom_begin := strings.format("__DRAW_SBOM_BEGIN_{}__", nonce)
-    sbom_end := strings.format("\n__DRAW_SBOM_END_{}__:", nonce)
-    bpos_rel := strings.find(output[cursor..], sbom_begin) catch {
-      res.scan = .{ error: strings.format("package scan in '{}' produced no output", image_tag) }
-      break output.len
-    }
-    if bpos_rel < output.len {
-      bline_end := find_line_end(output, cursor + bpos_rel)
-      body_start := if bline_end < output.len { bline_end + 1 } else { bline_end }
-      epos_rel := strings.find(output[body_start..], sbom_end) catch {
-        res.scan = .{ error: "package scan output ended early (truncated or the package manager failed)" }
+      sbom_begin := strings.format("__DRAW_SBOM_BEGIN_{}__", nonce)
+      sbom_end := strings.format("\n__DRAW_SBOM_END_{}__:", nonce)
+      bpos_rel := strings.find(output[cursor..], sbom_begin) catch {
+        in out { res.scan = .{ error: strings.format("package scan in '{}' produced no output", image_tag) } }
         break output.len
       }
-      if epos_rel < output.len {
-        body := output[body_start..body_start + epos_rel]
-        rc_start := body_start + epos_rel + sbom_end.len
-        rc_end := find_line_end(output, rc_start)
-        sbom_rc := parse.value<i32>(trim_cr(output[rc_start..rc_end])) catch -1
-        if sbom_rc != 0 {
-          res.scan = .{ error: strings.format("package scan in '{}' failed (exit {}): {}", image_tag, sbom_rc, strings.trim(errors)) }
-        } else {
-          res.scan = parse_package_scan(body)
+      if bpos_rel < output.len {
+        bline_end := find_line_end(output, cursor + bpos_rel)
+        body_start := if bline_end < output.len { bline_end + 1 } else { bline_end }
+        epos_rel := strings.find(output[body_start..], sbom_end) catch {
+          res.scan = .{ error: "package scan output ended early (truncated or the package manager failed)" }
+          break output.len
         }
-        cursor = if rc_end < output.len { rc_end + 1 } else { rc_end }
+        if epos_rel < output.len {
+          body := output[body_start..body_start + epos_rel]
+          rc_start := body_start + epos_rel + sbom_end.len
+          rc_end := find_line_end(output, rc_start)
+          sbom_rc := parse.value<i32>(trim_cr(output[rc_start..rc_end])) catch -1
+          in out {
+            if sbom_rc != 0 {
+              res.scan = .{ error: strings.format("package scan in '{}' failed (exit {}): {}", image_tag, sbom_rc, strings.trim(errors)) }
+            } else {
+              res.scan = parse_package_scan(body)
+            }
+          }
+          cursor = if rc_end < output.len { rc_end + 1 } else { rc_end }
+        }
       }
     }
   }
 
   for i in 0..checks.len {
     c := &checks[i]
-    region chk_mem(block: 4 * 1024) {
+    region chk_mem(from: &out, label: "draw.oci.verify_chk") {
       chk_begin := strings.format("__DRAW_CHK_BEGIN_{}_{}__", nonce, i)
       chk_end := strings.format("\n__DRAW_CHK_END_{}_{}__:", nonce, i)
       bpos_rel := strings.find(output[cursor..], chk_begin) catch {
@@ -1301,92 +1320,103 @@ fn parse_batch_inspect_output(
 }
 
 // Executes platform probe + optional SBOM scan + all verify checks in a SINGLE container boot.
+// Subprocess capture (up to 64 MiB for SBOM scans) lives strictly in `scratch` and is released
+// immediately after parsing the compact result into `out`.
 fn run_image_inspection_batch(
   cli: str,
   image_tag: str,
   platform: str,
   checks: []const VerifyCheckSpec,
   want_sbom: bool,
-) ImageBatchResult in region {
-  runner := detect_oci_runner(cli)
-  if runner.len == 0 {
-    return .{
-      runner_missing: true,
-      verify_ok: false,
-      verify_err: "verify checks require podman or docker in PATH (buildah cannot run image containers directly)",
-      has_scan: want_sbom,
-      scan: .{ error: "no OCI container runtime (podman or docker) found in PATH to scan the image" },
-    }
-  }
-  nonce := random_hex(12)
-  script := render_batch_inspect_script(nonce, checks, want_sbom)
-
-  full: [14]str
-  n: usize = 0
-  full[n] = runner
-  n += 1
-  full[n] = "run"
-  n += 1
-  full[n] = "--rm"
-  n += 1
-  full[n] = "--pull=never"
-  n += 1
-  // When only probing/scanning (no user verify checks), keep strict sandbox flags.
-  if checks.len == 0 {
-    full[n] = "--network=none"
-    n += 1
-    full[n] = "--cap-drop=ALL"
-    n += 1
-    full[n] = "--security-opt=no-new-privileges"
-    n += 1
-  }
-  if platform.len > 0 {
-    full[n] = "--platform"
-    n += 1
-    full[n] = platform
-    n += 1
-  }
-  full[n] = "--entrypoint"
-  n += 1
-  full[n] = "sh"
-  n += 1
-  full[n] = image_tag
-  n += 1
-  full[n] = "-c"
-  n += 1
-  full[n] = script
-  n += 1
-
-  n_checks := if checks.len > 0 { checks.len } else { 1 }
-  timeout_s: i64 = #cast(i64, n_checks) * 60
-  if want_sbom { timeout_s += 60 }
-  if timeout_s < 60 { timeout_s = 60 }
-  if timeout_s > 600 { timeout_s = 600 }
-
+) ImageBatchResult in region out {
   out_limit: usize = if want_sbom { 64 * MiB } else { checks.len * 256 * 1024 + 64 * 1024 }
   if out_limit < 512 * 1024 { out_limit = 512 * 1024 }
+  scratch_limit := out_limit + 8 * MiB
 
-  cap := process.capture_text(
-    runner,
-    full[..n],
-    .{ environment: inherit_env(), group: true },
-    .{ timeout: timeout_s * time.Second, output_limit: out_limit, error_limit: 256 * 1024 },
-  ) catch {
-    err := if checks.len > 0 {
-      strings.format("verify check #1 failed to launch container for '{}'", checks[0].cmd)
-    } else {
-      strings.format("failed to launch inspection container for '{}'", image_tag)
+  region scratch(label: "draw.oci.inspect_batch", limit: scratch_limit, block: 64 * 1024) {
+    runner := detect_oci_runner(cli)
+    if runner.len == 0 {
+      in out {
+        return .{
+          runner_missing: true,
+          verify_ok: false,
+          verify_err: "verify checks require podman or docker in PATH (buildah cannot run image containers directly)",
+          has_scan: want_sbom,
+          scan: .{ error: "no OCI container runtime (podman or docker) found in PATH to scan the image" },
+        }
+      }
     }
-    return .{
-      launched: false,
-      verify_ok: false,
-      verify_err: err,
-      has_scan: want_sbom,
-      scan: .{ error: strings.format("failed to run a package scan in '{}'", image_tag) },
+    nonce := random_hex(12)
+    script := render_batch_inspect_script(nonce, checks, want_sbom)
+
+    full: [14]str
+    n: usize = 0
+    full[n] = runner
+    n += 1
+    full[n] = "run"
+    n += 1
+    full[n] = "--rm"
+    n += 1
+    full[n] = "--pull=never"
+    n += 1
+    // When only probing/scanning (no user verify checks), keep strict sandbox flags.
+    if checks.len == 0 {
+      full[n] = "--network=none"
+      n += 1
+      full[n] = "--cap-drop=ALL"
+      n += 1
+      full[n] = "--security-opt=no-new-privileges"
+      n += 1
+    }
+    if platform.len > 0 {
+      full[n] = "--platform"
+      n += 1
+      full[n] = platform
+      n += 1
+    }
+    full[n] = "--entrypoint"
+    n += 1
+    full[n] = "sh"
+    n += 1
+    full[n] = image_tag
+    n += 1
+    full[n] = "-c"
+    n += 1
+    full[n] = script
+    n += 1
+
+    n_checks := if checks.len > 0 { checks.len } else { 1 }
+    timeout_s: i64 = #cast(i64, n_checks) * 60
+    if want_sbom { timeout_s += 60 }
+    if timeout_s < 60 { timeout_s = 60 }
+    if timeout_s > 600 { timeout_s = 600 }
+
+    cap := process.capture_text(
+      runner,
+      full[..n],
+      .{ environment: inherit_env(), group: true },
+      .{ timeout: timeout_s * time.Second, output_limit: out_limit, error_limit: 256 * 1024 },
+    ) catch {
+      in out {
+        err := if checks.len > 0 {
+          strings.format("verify check #1 failed to launch container for '{}'", checks[0].cmd)
+        } else {
+          strings.format("failed to launch inspection container for '{}'", image_tag)
+        }
+        return .{
+          launched: false,
+          verify_ok: false,
+          verify_err: err,
+          has_scan: want_sbom,
+          scan: .{ error: strings.format("failed to run a package scan in '{}'", image_tag) },
+        }
+      }
+    }
+
+    in out {
+      return parse_batch_inspect_output(nonce, checks, want_sbom, image_tag, cap.output, cap.errors, #cast(i32, cap.exit.code), cap.exit.finished, cap.timed_out)
     }
   }
-
-  return parse_batch_inspect_output(nonce, checks, want_sbom, image_tag, cap.output, cap.errors, #cast(i32, cap.exit.code), cap.exit.finished, cap.timed_out)
 }
 
 // Runs the recipe's `verify` checks and `sbom` gate against the built image, once per platform
@@ -1407,15 +1437,13 @@ fn enforce_image_gates_ex(
   warn: *str,
   scan_out: *PackageScan,
   scanned_out: *bool,
-) str in region {
+) str in region out {
   if !recipe_has_gates(recipe) { return "" }
   has_sbom_pol := sbom_policy_active(&recipe.sbom_policy)
   if !multi {
     want_sbom := has_sbom_pol || scan_out != nil
     batch := run_image_inspection_batch(cli, tag, "", recipe.verify, want_sbom)
-    if recipe.verify.len > 0 && !batch.verify_ok {
-      return batch.verify_err
-    }
+    if recipe.verify.len > 0 && !batch.verify_ok { return batch.verify_err }
     if want_sbom {
       if scan_out != nil { scan_out.* = batch.scan }
       if scanned_out != nil { scanned_out.* = true }
@@ -1426,25 +1454,38 @@ fn enforce_image_gates_ex(
     return ""
   }
   for p in plats {
-    need_scan := has_sbom_pol || (scan_out != nil && scanned_out != nil && !scanned_out.*)
-    batch := run_image_inspection_batch(cli, tag, p, recipe.verify, need_scan)
-    if !batch.probed {
-      msg := strings.format("cannot run the {} image on this host, so the recipe's verify checks / sbom policy cannot be enforced for it (install qemu-user binfmt support, or pass --allow-unenforced-policy)", p)
-      if !opts.allow_unenforced_policy { return msg }
-      warn.* = join_warning(warn.*, strings.format("verify checks and sbom policy skipped for {}", p))
-      continue
-    }
-    if recipe.verify.len > 0 && !batch.verify_ok {
-      return strings.format("[{}] {}", p, batch.verify_err)
-    }
-    if need_scan {
-      if scan_out != nil && scanned_out != nil && !scanned_out.* {
-        scan_out.* = batch.scan
-        scanned_out.* = true
+    region plat_mem(label: "draw.oci.gate_plat", limit: 32 * MiB, block: 64 * 1024) {
+      need_scan := has_sbom_pol || (scan_out != nil && scanned_out != nil && !scanned_out.*)
+      batch := run_image_inspection_batch(cli, tag, p, recipe.verify, need_scan)
+      if !batch.probed {
+        if !opts.allow_unenforced_policy {
+          in out {
+            return strings.format("cannot run the {} image on this host, so the recipe's verify checks / sbom policy cannot be enforced for it (install qemu-user binfmt support, or pass --allow-unenforced-policy)", p)
+          }
+        }
+        in out {
+          warn.* = join_warning(warn.*, strings.format("verify checks and sbom policy skipped for {}", p))
+        }
+        continue
       }
-      if has_sbom_pol {
-        gate := evaluate_recipe_sbom_policy(recipe, &batch.scan, opts.allow_unenforced_policy, warn)
-        if gate.len > 0 { return strings.format("[{}] {}", p, gate) }
+      if recipe.verify.len > 0 && !batch.verify_ok {
+        in out { return strings.format("[{}] {}", p, batch.verify_err) }
+      }
+      if need_scan {
+        if scan_out != nil && scanned_out != nil && !scanned_out.* {
+          in out { scan_out.* = clone_package_scan(&batch.scan) }
+          scanned_out.* = true
+        }
+        if has_sbom_pol {
+          pwarn: str = ""
+          gate := evaluate_recipe_sbom_policy(recipe, &batch.scan, opts.allow_unenforced_policy, &pwarn)
+          if pwarn.len > 0 {
+            in out { warn.* = join_warning(warn.*, pwarn) }
+          }
+          if gate.len > 0 {
+            in out { return strings.format("[{}] {}", p, gate) }
+          }
+        }
       }
     }
   }
@@ -1460,7 +1501,7 @@ struct ArchBuildResult {
 }
 
 struct ArchBuildWorkerOut {
-  mem: region,
+  mem: region = region(label: "draw.oci.arch_out", limit: 16 * MiB),
   results: [..]ArchBuildResult,
 }
 
@@ -1488,7 +1529,7 @@ fn arch_build_worker(ctx: *ArchBuildWorkerCtx) {
   for {
     idx := atomic.fetch_add_usize(&p.next, 1, atomic.AcqRel)
     if idx >= p.plats.len { break }
-    region scratch(block: 64 * 1024) {
+    region scratch(label: "draw.oci.arch_step", limit: 32 * MiB, block: 64 * 1024) {
       bargs := build_oci_command_args_ex(p.cli, p.cf_path, p.recipe, p.opts, p.plats[idx], "", p.iid_files[idx], p.ignore_file)
       berr: str = ""
       ok := run_build_subprocess(p.cli, bargs, p.build_env, p.timeout_s, false, &berr)
@@ -1535,7 +1576,7 @@ fn build_podman_multi_arch(
       return strings.format("manifest create failed: {}", strings.trim(mk_cap.errors))
     }
     for p in plats {
-      region scratch(block: 64 * 1024) {
+      region scratch(label: "draw.oci.arch_step", limit: 32 * MiB, block: 64 * 1024) {
         bargs := build_oci_command_args_ex(cli, cf_path, recipe, opts, p, primary_tag, "", ig_path)
         berr: str = ""
         if !run_build_subprocess(cli, bargs, build_env, timeout_s, opts.verbose, &berr) {
@@ -1560,12 +1601,14 @@ fn build_podman_multi_arch(
   }
   defer {
     for f in iid_files {
-      if f.len > 0 { _ = fs.remove(f) catch {} }
+      if f.len > 0 {
+        _ = fs.remove(f) catch {}
+      }
     }
   }
 
   build_err: str = ""
-  region wave_mem {
+  region wave_mem(label: "draw.oci.multi_arch", limit: 16 * MiB, block: 64 * 1024) {
     pool := #alloc(ArchBuildPool)
     pool.* = .{
       cli: cli,
@@ -1580,9 +1623,14 @@ fn build_podman_multi_arch(
       next: atomic.atomic_usize(0),
     }
     n_workers := if plats.len < MaxMultiArchWorkers { plats.len } else { MaxMultiArchWorkers }
+    outs: [..]ArchBuildWorkerOut
+    #reserve(&outs, n_workers)
+    for _ in 0..n_workers {
+      #push(&outs, .{})
+    }
     ctxs := #alloc([]ArchBuildWorkerCtx, n_workers)
     for w in 0..n_workers {
-      ctxs[w] = .{ pool: pool, out: #alloc(ArchBuildWorkerOut) }
+      ctxs[w] = .{ pool: pool, out: &outs[w] }
     }
     helpers := n_workers - 1
     threads: [MaxMultiArchWorkers]*posix.Thread
@@ -1592,7 +1640,9 @@ fn build_podman_multi_arch(
     }
     arch_build_worker(&ctxs[0])
     for w in 0..helpers {
-      if threads[w] != nil { _ = posix.join(threads[w]) catch {} }
+      if threads[w] != nil {
+        _ = posix.join(threads[w]) catch {}
+      }
     }
 
     ok_flags := #alloc([]bool, plats.len)
@@ -1623,39 +1673,43 @@ fn build_podman_multi_arch(
   if build_err.len > 0 { return build_err }
 
   // Assemble the OCI manifest list sequentially in deterministic `plats` order.
-  empty_cap := process.Captured{}
-  _ = process.capture(
-    cli,
-    [cli, "manifest", "rm", primary_tag],
-    .{ environment: build_env, group: true },
-    .{ timeout: 30 * time.Second, output_limit: 4096, error_limit: 4096 },
-  ) catch empty_cap
-  mk_cap := process.capture_text(
-    cli,
-    [cli, "manifest", "create", primary_tag],
-    .{ environment: build_env, group: true },
-    .{ timeout: 30 * time.Second, output_limit: 4096, error_limit: 8192 },
-  ) catch {
-    return "failed to create OCI manifest list"
-  }
-  if !mk_cap.exit.finished || mk_cap.exit.code != 0 {
-    return strings.format("manifest create failed: {}", strings.trim(mk_cap.errors))
+  region man_mem(label: "draw.oci.manifest", limit: 256 * 1024, block: 16 * 1024) {
+    empty_cap := process.Captured{}
+    _ = process.capture(
+      cli,
+      [cli, "manifest", "rm", primary_tag],
+      .{ environment: build_env, group: true },
+      .{ timeout: 30 * time.Second, output_limit: 4096, error_limit: 4096 },
+    ) catch empty_cap
+    mk_cap := process.capture_text(
+      cli,
+      [cli, "manifest", "create", primary_tag],
+      .{ environment: build_env, group: true },
+      .{ timeout: 30 * time.Second, output_limit: 4096, error_limit: 8192 },
+    ) catch {
+      in out { return "failed to create OCI manifest list" }
+    }
+    if !mk_cap.exit.finished || mk_cap.exit.code != 0 {
+      in out { return strings.format("manifest create failed: {}", strings.trim(mk_cap.errors)) }
+    }
   }
   for i in 0..plats.len {
-    iid := strings.trim(fs.read_text(iid_files[i]) catch "")
-    if iid.len == 0 {
-      return strings.format("OCI multi-arch build ({}) produced no image ID", plats[i])
-    }
-    add_cap := process.capture_text(
-      cli,
-      [cli, "manifest", "add", primary_tag, iid],
-      .{ environment: build_env, group: true },
-      .{ timeout: 60 * time.Second, output_limit: 4096, error_limit: 8192 },
-    ) catch {
-      return strings.format("manifest add ({}) failed to invoke {}", plats[i], cli)
-    }
-    if !add_cap.exit.finished || add_cap.exit.code != 0 {
-      return strings.format("manifest add ({}) failed: {}", plats[i], strings.trim(add_cap.errors))
+    region add_mem(label: "draw.oci.manifest_add", limit: 256 * 1024, block: 16 * 1024) {
+      iid := strings.trim(fs.read_text_bounded(iid_files[i], 4096) catch "")
+      if iid.len == 0 {
+        in out { return strings.format("OCI multi-arch build ({}) produced no image ID", plats[i]) }
+      }
+      add_cap := process.capture_text(
+        cli,
+        [cli, "manifest", "add", primary_tag, iid],
+        .{ environment: build_env, group: true },
+        .{ timeout: 60 * time.Second, output_limit: 4096, error_limit: 8192 },
+      ) catch {
+        in out { return strings.format("manifest add ({}) failed to invoke {}", plats[i], cli) }
+      }
+      if !add_cap.exit.finished || add_cap.exit.code != 0 {
+        in out { return strings.format("manifest add ({}) failed: {}", plats[i], strings.trim(add_cap.errors)) }
+      }
     }
   }
   return ""
@@ -1806,9 +1860,7 @@ pub fn build_oci_recipe(recipe: *const RecipeSpec, opts_in: *const BuildOptions)
     // Podman / Buildah native OCI manifest list build across all target platforms (built in parallel,
     // then assembled into the manifest list sequentially in deterministic platform order).
     merr := build_podman_multi_arch(cli, cf_path, recipe, opts, stem, primary_tag, plats, build_env, timeout_s)
-    if merr.len > 0 {
-      return .{ ok: false, error: merr }
-    }
+    if merr.len > 0 { return .{ ok: false, error: merr } }
     if !(recipe.push || opts.force_push) {
       for ti in 1..tags.len {
         oci_tag_local(cli, primary_tag, tags[ti])
@@ -1855,8 +1907,13 @@ pub fn build_oci_recipe(recipe: *const RecipeSpec, opts_in: *const BuildOptions)
   }
   if already_pushed {
     // The digest buildx pushed; if it did not say, there is nothing trustworthy to sign.
-    meta := fs.read_text(opts.buildx_metadata_file) catch ""
-    res.image_digest = buildx_metadata_digest(meta)
+    region meta_mem(label: "draw.oci.buildx_meta", limit: 2 * MiB, block: 16 * 1024) {
+      meta := fs.read_text_bounded(opts.buildx_metadata_file, 1 * MiB) catch ""
+      dig := buildx_metadata_digest(meta)
+      if dig.len > 0 {
+        in out { res.image_digest = #clone(dig) }
+      }
+    }
     res.digest_pullable = res.image_digest.len > 0
     if res.image_digest.len > 0 { res.artifact_id = res.image_digest }
   } else if recipe.push || opts.force_push {
@@ -1897,27 +1954,22 @@ struct TagPushWaves {
 // - wave1: first tag of each distinct repository (uploads blobs in parallel across distinct repos
 //   without duplicating layer uploads within the same repository);
 // - wave2: remaining alias tags in already-pushed repositories (fast parallel manifest pushes).
-fn plan_tag_push_waves(tags: []const str) TagPushWaves in region {
+fn plan_tag_push_waves(tags: []const str) TagPushWaves in region out {
   w1: [..]usize
   w2: [..]usize
-  seen: [..]str
   #reserve(&w1, tags.len)
   #reserve(&w2, tags.len)
-  #reserve(&seen, tags.len)
-  for ti in 0..tags.len {
-    repo := image_ref_repo(tags[ti])
-    dup := false
-    for r in seen {
-      if r == repo {
-        dup = true
-        break
+  region scratch(from: &out, label: "draw.oci.push_plan") {
+    seen: map[str]bool
+    #reserve(&seen, tags.len)
+    for ti in 0..tags.len {
+      repo := image_ref_repo(tags[ti])
+      if repo in seen {
+        in out { #push(&w2, ti) }
+      } else {
+        seen[repo] = true
+        in out { #push(&w1, ti) }
       }
-    }
-    if dup {
-      #push(&w2, ti)
-    } else {
-      #push(&seen, repo)
-      #push(&w1, ti)
     }
   }
   return .{ wave1: w1[..], wave2: w2[..] }
@@ -1935,64 +1987,67 @@ fn push_one_oci_tag(
   env: []const str,
   digest_out: *str,
   err_out: *str,
-) bool in region {
-  digest_file := if want_digest && is_podman_like {
-    private_temp_file(strings.format("{}.push-digest", stem), "")
-  } else {
-    ""
-  }
-  pargs: [8]str
-  n: usize = 0
-  pargs[n] = cli
-  n += 1
-  if is_manifest {
-    pargs[n] = "manifest"
-    n += 1
-    pargs[n] = "push"
-    n += 1
-  } else {
-    pargs[n] = "push"
-    n += 1
-  }
-  if !tls_v && is_podman_like {
-    pargs[n] = "--tls-verify=false"
-    n += 1
-  }
-  if digest_file.len > 0 {
-    pargs[n] = "--digestfile"
-    n += 1
-    pargs[n] = digest_file
-    n += 1
-  }
-  if is_manifest {
-    pargs[n] = primary_tag
-    n += 1
-    pargs[n] = strings.format("docker://{}", tag)
-    n += 1
-  } else {
-    pargs[n] = tag
-    n += 1
-  }
-  pcap := process.capture_text(
-    cli,
-    pargs[..n],
-    .{ environment: env, group: true },
-    .{ timeout: 300 * time.Second, output_limit: 512 * 1024, error_limit: 512 * 1024 },
-  ) catch {
-    if digest_file.len > 0 {
-      _ = fs.remove(digest_file) catch {}
+) bool in region out {
+  region scratch(label: "draw.oci.push_proc", limit: 2 * MiB, block: 64 * 1024) {
+    digest_file := if want_digest && is_podman_like {
+      private_temp_file(strings.format("{}.push-digest", stem), "")
+    } else {
+      ""
     }
-    err_out.* = strings.format("failed to invoke push for '{}'", tag)
-    return false
-  }
-  if digest_file.len > 0 {
-    raw := fs.read_text(digest_file) catch ""
-    _ = fs.remove(digest_file) catch {}
-    digest_out.* = normalize_image_digest(strings.trim(raw))
-  }
-  if !pcap.exit.finished || pcap.exit.code != 0 {
-    err_out.* = strings.format("push '{}' failed: {}", tag, strings.trim(pcap.errors))
-    return false
+    defer {
+      if digest_file.len > 0 {
+        _ = fs.remove(digest_file) catch {}
+      }
+    }
+    pargs: [8]str
+    n: usize = 0
+    pargs[n] = cli
+    n += 1
+    if is_manifest {
+      pargs[n] = "manifest"
+      n += 1
+      pargs[n] = "push"
+      n += 1
+    } else {
+      pargs[n] = "push"
+      n += 1
+    }
+    if !tls_v && is_podman_like {
+      pargs[n] = "--tls-verify=false"
+      n += 1
+    }
+    if digest_file.len > 0 {
+      pargs[n] = "--digestfile"
+      n += 1
+      pargs[n] = digest_file
+      n += 1
+    }
+    if is_manifest {
+      pargs[n] = primary_tag
+      n += 1
+      pargs[n] = strings.format("docker://{}", tag)
+      n += 1
+    } else {
+      pargs[n] = tag
+      n += 1
+    }
+    pcap := process.capture_text(
+      cli,
+      pargs[..n],
+      .{ environment: env, group: true },
+      .{ timeout: 300 * time.Second, output_limit: 512 * 1024, error_limit: 512 * 1024 },
+    ) catch {
+      in out { err_out.* = strings.format("failed to invoke push for '{}'", tag) }
+      return false
+    }
+    if digest_file.len > 0 {
+      raw := fs.read_text_bounded(digest_file, 4096) catch ""
+      in out { digest_out.* = normalize_image_digest(strings.trim(raw)) }
+    }
+    if !pcap.exit.finished || pcap.exit.code != 0 {
+      in out { err_out.* = strings.format("push '{}' failed: {}", tag, strings.trim(pcap.errors)) }
+      return false
+    }
   }
   if want_digest && !is_podman_like { digest_out.* = docker_repo_digest(cli, tag) }
   return true
@@ -2006,7 +2061,7 @@ struct TagPushResult {
 }
 
 struct TagPushWorkerOut {
-  mem: region,
+  mem: region = region(label: "draw.oci.push_out", limit: 4 * MiB),
   results: [..]TagPushResult,
 }
 
@@ -2034,7 +2089,7 @@ fn tag_push_worker(ctx: *TagPushWorkerCtx) {
     k := atomic.fetch_add_usize(&p.next, 1, atomic.AcqRel)
     if k >= p.indices.len { break }
     ti := p.indices[k]
-    region scratch(block: 64 * 1024) {
+    region scratch(label: "draw.oci.push_step", limit: 4 * MiB, block: 64 * 1024) {
       dig: str = ""
       perr: str = ""
       ok := push_one_oci_tag(p.cli, p.tags[0], p.tags[ti], p.is_manifest, p.is_podman_like, p.tls_v, ti == 0, p.stem, p.env, &dig, &perr)
@@ -2074,7 +2129,7 @@ fn run_tag_push_wave(
   }
 
   ok_all := true
-  region wave_mem {
+  region wave_mem(label: "draw.oci.push_wave", limit: 4 * MiB, block: 64 * 1024) {
     pool := #alloc(TagPushPool)
     pool.* = .{
       cli: cli,
@@ -2088,9 +2143,14 @@ fn run_tag_push_wave(
       next: atomic.atomic_usize(0),
     }
     n_workers := if indices.len < MaxTagPushWorkers { indices.len } else { MaxTagPushWorkers }
+    outs: [..]TagPushWorkerOut
+    #reserve(&outs, n_workers)
+    for _ in 0..n_workers {
+      #push(&outs, .{})
+    }
     ctxs := #alloc([]TagPushWorkerCtx, n_workers)
     for w in 0..n_workers {
-      ctxs[w] = .{ pool: pool, out: #alloc(TagPushWorkerOut) }
+      ctxs[w] = .{ pool: pool, out: &outs[w] }
     }
     helpers := n_workers - 1
     threads: [MaxTagPushWorkers]*posix.Thread
@@ -2100,7 +2160,9 @@ fn run_tag_push_wave(
     }
     tag_push_worker(&ctxs[0])
     for w in 0..helpers {
-      if threads[w] != nil { _ = posix.join(threads[w]) catch {} }
+      if threads[w] != nil {
+        _ = posix.join(threads[w]) catch {}
+      }
     }
 
     best_err_idx := tags.len
@@ -2181,7 +2243,7 @@ pub fn finalize_build(recipe: *const RecipeSpec, opts: *const BuildOptions, res_
 fn try_reuse_cached_sbom(sbom_path: str, res: *const BuildResult, sha_out: *str) bool in region out {
   meta := fs.link_metadata(sbom_path) catch { return false }
   if !fs.is_file(meta) || fs.is_symbolic_link(meta) { return false }
-  region scratch(block: 64 * 1024) {
+  region scratch(label: "draw.oci.sbom_reuse", limit: 80 * MiB, block: 64 * 1024) {
     raw := fs.read_all(sbom_path, 64 * MiB) catch { return false }
     if raw.len == 0 { return false }
     doc := json.parse_borrowed(strings.from_bytes(raw)) catch { return false }

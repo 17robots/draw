@@ -17,7 +17,7 @@ pub const WatchWaitFallback: u8 = 3
 const MaxOsWatchDirs: usize = 4096
 
 pub struct ContextWatcher {
-  mem: region,
+  mem: region = region(label: "draw.watcher", limit: 256 * 1024),
   os_active: bool,
   watcher: watch.Watcher,
   storage: []u8,
@@ -69,13 +69,6 @@ fn watch_parent_dir(path: str) str {
   return s[..slash]
 }
 
-fn dir_list_contains(dirs: []const str, target: str) bool {
-  for d in dirs {
-    if d == target { return true }
-  }
-  return false
-}
-
 fn effective_os_watch_limit(cw: *const ContextWatcher) usize {
   os_cap := if watch.FixedWatchCapacity > 0 { watch.FixedWatchCapacity } else { MaxOsWatchDirs }
   if cw.max_os_dirs > 0 && cw.max_os_dirs < os_cap { return cw.max_os_dirs }
@@ -97,23 +90,30 @@ pub fn context_watcher_sync(
 ) bool {
   context_watcher_close(cw)
   limit := effective_os_watch_limit(cw)
-  region scratch(block: 64 * 1024) {
+  region scratch(label: "draw.watch.sync", limit: 8 * MiB, block: 64 * 1024) {
     dirs: [..]str
+    seen: map[str]bool
     #reserve(&dirs, 16)
+    #reserve(&seen, 16)
     rdir := watch_parent_dir(recipe_path)
-    if rdir.len > 0 && fs.exists(rdir) && !dir_list_contains(dirs[..], rdir) {
+    if rdir.len > 0 && fs.exists(rdir) && !(rdir in seen) {
+      seen[rdir] = true
       #push(&dirs, rdir)
     }
     for ep in extra_paths {
       pdir := watch_parent_dir(ep)
-      if pdir.len > 0 && fs.exists(pdir) && !dir_list_contains(dirs[..], pdir) {
+      if pdir.len > 0 && fs.exists(pdir) && !(pdir in seen) {
+        seen[pdir] = true
         #push(&dirs, pdir)
       }
     }
     if watch_context && context_dir.len > 0 && fs.exists(context_dir) {
       ctx_dirs := context_watch_dirs_cached(ignore_cache, context_dir, emit_path, extra_ignores, limit)
+      #reserve(&dirs, dirs.len + ctx_dirs.len)
+      #reserve(&seen, dirs.len + ctx_dirs.len)
       for cd in ctx_dirs {
-        if !dir_list_contains(dirs[..], cd) {
+        if !(cd in seen) {
+          seen[cd] = true
           #push(&dirs, cd)
           if dirs.len > limit { break }
         }
@@ -180,9 +180,7 @@ pub fn context_watcher_drain(cw: *ContextWatcher) u8 {
       continue
     }
     name := strings.from_bytes(ev.name)
-    if cw.root_wd >= 0 && ev.watch == cw.root_wd && is_ignored_root_event_name(name) {
-      continue
-    }
+    if cw.root_wd >= 0 && ev.watch == cw.root_wd && is_ignored_root_event_name(name) { continue }
     if (ev.mask & (watch.IsDirectory | watch.DeleteSelf | watch.MoveSelf | watch.Ignored)) != 0 {
       rescan = true
     }

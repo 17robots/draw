@@ -141,7 +141,7 @@ fn push_dcf_key(b: *strings.Builder, key: str) in region {
 // Converts a Dockerfile / Containerfile into a clean, multi-stage `image.dcf` recipe.
 pub fn convert_dockerfile_to_dcf(df_src: str, recipe_name: str, schema_path: str) str in region outer {
   out := strings.make_builder(df_src.len * 2 + 256)
-  region scratch(block: 64 * 1024) {
+  region scratch(label: "draw.import.dockerfile", limit: 16 * MiB, block: 64 * 1024) {
     // 1. Join backslash-continued lines (ignoring comment lines inside continuations and flushing EOF).
     lines: [..]str
     #reserve(&lines, 32)

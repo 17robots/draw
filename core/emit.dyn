@@ -103,7 +103,7 @@ pub fn emit_artifact_dcf(path: str, res: *const BuildResult) !io.IoErr {
   if pdir.len > 0 && pdir != "." {
     try fs.make_directory_all(pdir)
   }
-  region scratch(block: 64 * 1024) {
+  region scratch(label: "draw.emit.dcf", limit: 1 * MiB, block: 16 * 1024) {
     try fs.write_text(path, render_artifact_dcf(res))
   }
 }
@@ -165,7 +165,7 @@ fn write_sbom_as_with_sha(recipe: *const RecipeSpec, stem: str, res: *const Buil
   dt := time.date_time(time.realtime_now(), 0)
   digest := if res.image_digest.len > 0 { res.image_digest } else { res.artifact_id }
 
-  region scratch(block: 64 * 1024) {
+  region scratch(label: "draw.emit.spdx", limit: 32 * MiB, block: 64 * 1024) {
     b := strings.make_builder(1024 + scan.packages.len * 320)
     strings.push(&b, "{\"spdxVersion\":\"SPDX-2.3\",\"dataLicense\":\"CC0-1.0\",\"SPDXID\":\"SPDXRef-DOCUMENT\",\"name\":")
     push_json_str(&b, recipe.name)
@@ -261,7 +261,7 @@ pub fn record_build_history(recipe: *const RecipeSpec, res: *const BuildResult) 
   _ = fs.make_directory_all(".draw") catch {}
   hist_path := ".draw/history.log"
   cached_s := if res.cached { "cached" } else { "built" }
-  region scratch(block: 64 * 1024) {
+  region scratch(label: "draw.emit.history", limit: 64 * 1024, block: 16 * 1024) {
     line := strings.format(
       "{}  name={}  target={}  status={}  tag={}  id={}  recipe={}  ctx={}\n",
       now_unix_secs(),
@@ -335,7 +335,33 @@ fn split_bar_into(buf: []str, line: str) []str {
   return buf[..n]
 }
 
-/// Parses the output of `PackageScanScript`.
+fn clone_package_scan(scan: *const PackageScan) PackageScan in region {
+  pkgs: []OsPackage
+  if scan.packages.len > 0 {
+    arr := #alloc([]OsPackage, scan.packages.len)
+    for i in 0..scan.packages.len {
+      p := &scan.packages[i]
+      arr[i] = .{
+        kind: clone_nonempty(p.kind),
+        name: clone_nonempty(p.name),
+        version: clone_nonempty(p.version),
+        arch: clone_nonempty(p.arch),
+        epoch: clone_nonempty(p.epoch),
+      }
+    }
+    pkgs = arr
+  }
+  return .{
+    os_id: clone_nonempty(scan.os_id),
+    os_version: clone_nonempty(scan.os_version),
+    packages: pkgs,
+    complete: scan.complete,
+    error: clone_nonempty(scan.error),
+  }
+}
+
+/// Parses the output of `PackageScanScript` into a self-contained `PackageScan` owned by the
+/// active region (never borrowing `output`, so large subprocess capture buffers can be freed).
 pub fn parse_package_scan(output: str) PackageScan in region {
   scan := PackageScan{}
   line_count: usize = 0
@@ -356,8 +382,8 @@ pub fn parse_package_scan(output: str) PackageScan in region {
     if line.len == 0 { continue }
     f := split_bar_into(field_buf[..], line)
     if f.len >= 3 && f[0] == "os" {
-      scan.os_id = f[1]
-      scan.os_version = f[2]
+      scan.os_id = clone_nonempty(f[1])
+      scan.os_version = clone_nonempty(f[2])
       continue
     }
     if f.len == 2 && f[0] == "end" && f[1] == "ok" {
@@ -365,9 +391,17 @@ pub fn parse_package_scan(output: str) PackageScan in region {
       continue
     }
     if f.len < 4 || f[1].len == 0 { continue }
-    if f[0] != "apk" && f[0] != "deb" && f[0] != "rpm" { continue }
-    epoch := if f.len >= 5 && f[4].len > 0 && f[4] != "(none)" { f[4] } else { "" }
-    #push(&pkgs, .{ kind: f[0], name: f[1], version: f[2], arch: f[3], epoch: epoch })
+    kind := if f[0] == "apk" {
+      "apk"
+    } else if f[0] == "deb" {
+      "deb"
+    } else if f[0] == "rpm" {
+      "rpm"
+    } else {
+      continue
+    }
+    epoch := if f.len >= 5 && f[4].len > 0 && f[4] != "(none)" { clone_nonempty(f[4]) } else { "" }
+    #push(&pkgs, .{ kind: kind, name: clone_nonempty(f[1]), version: clone_nonempty(f[2]), arch: clone_nonempty(f[3]), epoch: epoch })
   }
   scan.packages = pkgs[..]
   if !scan.complete { scan.error = "package scan output ended early (truncated or the package manager failed)" }
@@ -443,54 +477,59 @@ pub fn os_package_purl(scan: *const PackageScan, p: *const OsPackage) str in reg
 /// by running a shell in it. The scan is incomplete (`complete == false`, `error` set) when no
 /// builder is available, the image cannot run here or has no shell (distroless, scratch), or the
 /// output was cut short.
-pub fn scan_live_oci_packages(image_tag: str, platform: str) PackageScan in region {
+pub fn scan_live_oci_packages(image_tag: str, platform: str) PackageScan in region out {
   if image_tag.len == 0 { return .{ error: "no image to scan" } }
-  cli := detect_oci_runner(detect_oci_builder())
-  if cli.len == 0 { return .{ error: "no OCI container runtime (podman or docker) found in PATH to scan the image" } }
-  full: [14]str
-  n: usize = 0
-  full[n] = cli
-  n += 1
-  full[n] = "run"
-  n += 1
-  full[n] = "--rm"
-  n += 1
-  full[n] = "--pull=never"
-  n += 1
-  full[n] = "--network=none"
-  n += 1
-  full[n] = "--cap-drop=ALL"
-  n += 1
-  full[n] = "--security-opt=no-new-privileges"
-  n += 1
-  if platform.len > 0 {
-    full[n] = "--platform"
+  region scratch(label: "draw.oci.pkg_scan", limit: 80 * MiB, block: 64 * 1024) {
+    cli := detect_oci_runner(detect_oci_builder())
+    if cli.len == 0 {
+      in out { return .{ error: "no OCI container runtime (podman or docker) found in PATH to scan the image" } }
+    }
+    full: [14]str
+    n: usize = 0
+    full[n] = cli
     n += 1
-    full[n] = platform
+    full[n] = "run"
     n += 1
+    full[n] = "--rm"
+    n += 1
+    full[n] = "--pull=never"
+    n += 1
+    full[n] = "--network=none"
+    n += 1
+    full[n] = "--cap-drop=ALL"
+    n += 1
+    full[n] = "--security-opt=no-new-privileges"
+    n += 1
+    if platform.len > 0 {
+      full[n] = "--platform"
+      n += 1
+      full[n] = platform
+      n += 1
+    }
+    full[n] = "--entrypoint"
+    n += 1
+    full[n] = "sh"
+    n += 1
+    full[n] = image_tag
+    n += 1
+    full[n] = "-c"
+    n += 1
+    full[n] = PackageScanScript
+    n += 1
+    cap := process.capture_text(
+      cli,
+      full[..n],
+      .{ environment: inherit_env(), group: true },
+      .{ timeout: 120 * time.Second, output_limit: 64 * MiB, error_limit: 16 * 1024 },
+    ) catch {
+      in out { return .{ error: strings.format("failed to run a package scan in '{}'", image_tag) } }
+    }
+    if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
+      err_s := strings.trim(cap.errors)
+      in out { return .{ error: strings.format("package scan in '{}' failed (exit {}): {}", image_tag, cap.exit.code, err_s) } }
+    }
+    in out { return parse_package_scan(cap.output) }
   }
-  full[n] = "--entrypoint"
-  n += 1
-  full[n] = "sh"
-  n += 1
-  full[n] = image_tag
-  n += 1
-  full[n] = "-c"
-  n += 1
-  full[n] = PackageScanScript
-  n += 1
-  cap := process.capture_text(
-    cli,
-    full[..n],
-    .{ environment: inherit_env(), group: true },
-    .{ timeout: 120 * time.Second, output_limit: 64 * MiB, error_limit: 16 * 1024 },
-  ) catch {
-    return .{ error: strings.format("failed to run a package scan in '{}'", image_tag) }
-  }
-  if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
-    return .{ error: strings.format("package scan in '{}' failed (exit {}): {}", image_tag, cap.exit.code, strings.trim(cap.errors)) }
-  }
-  return parse_package_scan(cap.output)
 }
 
 // Appends the OS component and one component per package; returns the new component count.
@@ -510,7 +549,7 @@ pub fn append_os_components(b: *strings.Builder, scan: *const PackageScan, count
     n += 1
   }
   if scan.packages.len > 0 {
-    region scratch(block: 64 * 1024) {
+    region scratch(from: &out, label: "draw.emit.purl") {
       purl_b := strings.make_builder(128)
       for i in 0..scan.packages.len {
         p := &scan.packages[i]
@@ -559,7 +598,7 @@ pub fn write_cyclonedx_sbom(
   sha: str = ""
   wrote := true
 
-  region scratch(block: 64 * 1024) {
+  region scratch(label: "draw.emit.cdx", limit: 32 * MiB, block: 64 * 1024) {
     scan := PackageScan{}
     has_scan := false
     if inspect_live && recipe.target == "oci" {
@@ -655,8 +694,8 @@ pub fn check_sbom_policy_ext(sbom_path: str, deny_pkgs: []str, max_components: u
   vlist: [..]str
   total: usize = 0
   os_pkgs: usize = 0
-  region scratch(block: 64 * 1024) {
-    raw := fs.read_text(sbom_path) catch {
+  region scratch(label: "draw.emit.sbom_policy", limit: 64 * MiB, block: 64 * 1024) {
+    raw := fs.read_text_bounded(sbom_path, 64 * MiB) catch {
       in out {
         #push(&vlist, strings.format("cannot read SBOM '{}'", sbom_path))
         return .{ ok: false, violations: vlist[..] }
@@ -737,7 +776,7 @@ pub fn check_package_policy(scan: *const PackageScan, policy: *const SbomPolicyS
     #push(&vlist, strings.format("image has {} packages, more than policy max_components {}", total, policy.max_components))
   }
   if policy.deny.len > 0 && scan.packages.len > 0 {
-    region scratch(block: 64 * 1024) {
+    region scratch(from: &out, label: "draw.emit.pkg_policy") {
       id_b := strings.make_builder(256)
       for i in 0..scan.packages.len {
         p := &scan.packages[i]
@@ -833,7 +872,7 @@ fn remove_dir_recursive(dir: str) bool in region {
   entries := fs.list(dir) catch { return false }
   ok := true
   for ent in entries {
-    region scratch(block: 8 * 1024) {
+    region scratch(label: "draw.prune.rm", limit: 1 * MiB, block: 8 * 1024) {
       child := strings.format("{}/{}", dir, ent.name)
       meta := fs.metadata(child) catch {
         ok = false
@@ -852,10 +891,10 @@ fn remove_dir_recursive(dir: str) bool in region {
 
 // Cleans temporary scratch files inside `draw_dir` (default `.draw`), trims `history.log` to `keep_history` entries,
 // and optionally runs `<podman|docker> image prune -f --filter label=draw.managed=true`.
-pub fn prune_draw_dir(draw_dir: str, keep_history: usize, prune_images: bool) PruneResult in region {
+pub fn prune_draw_dir(draw_dir: str, keep_history: usize, prune_images: bool) PruneResult {
   res := PruneResult{}
   if fs.exists(draw_dir) {
-    region scratch(block: 64 * 1024) {
+    region scratch(label: "draw.prune.dir", limit: 32 * MiB, block: 64 * 1024) {
       entries := fs.list(draw_dir) catch []
       pb := strings.make_builder(draw_dir.len + 64)
       for ent in entries {
@@ -888,7 +927,7 @@ pub fn prune_draw_dir(draw_dir: str, keep_history: usize, prune_images: bool) Pr
       strings.push(&pb, "/history.log")
       hist_path := strings.text(&pb)
       if fs.exists(hist_path) {
-        raw := fs.read_text(hist_path) catch ""
+        raw := fs.read_text_bounded(hist_path, 16 * MiB) catch ""
         lines: [..]str
         pos: usize = 0
         for pos < raw.len {
@@ -911,16 +950,18 @@ pub fn prune_draw_dir(draw_dir: str, keep_history: usize, prune_images: bool) Pr
     }
   }
   if prune_images {
-    cli := detect_oci_runner(detect_oci_builder())
-    if cli.len > 0 {
-      no_cap := process.Captured{}
-      cap := process.capture(
-        cli,
-        [cli, "image", "prune", "-f", "--filter", "label=draw.managed=true"],
-        .{ environment: inherit_env(), group: true },
-        .{ timeout: 60 * time.Second, output_limit: 64 * 1024, error_limit: 16 * 1024 },
-      ) catch no_cap
-      if cap.exit.finished && cap.exit.code == 0 { res.images_pruned = true }
+    region prune_img(label: "draw.prune.images", limit: 256 * 1024, block: 16 * 1024) {
+      cli := detect_oci_runner(detect_oci_builder())
+      if cli.len > 0 {
+        no_cap := process.Captured{}
+        cap := process.capture(
+          cli,
+          [cli, "image", "prune", "-f", "--filter", "label=draw.managed=true"],
+          .{ environment: inherit_env(), group: true },
+          .{ timeout: 60 * time.Second, output_limit: 64 * 1024, error_limit: 16 * 1024 },
+        ) catch no_cap
+        if cap.exit.finished && cap.exit.code == 0 { res.images_pruned = true }
+      }
     }
   }
   return res

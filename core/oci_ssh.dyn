@@ -227,92 +227,98 @@ fn build_oci_remote_ssh(
 ) BuildResult in region out {
   primary_tag := tags[0]
   parsed_ssh := parse_ssh_builder_uri(opts.remote_builder)
-  if !parsed_ssh.ok {
-    return .{ ok: false, error: parsed_ssh.error }
-  }
+  if !parsed_ssh.ok { return .{ ok: false, error: parsed_ssh.error } }
   host_spec := parsed_ssh.host
   ssh_port := parsed_ssh.port
 
-  send_paths := context_send_paths(recipe.context, emit_path, recipe.ignore)
-  list_rel: str = ""
-  list_path: str = ""
-  if send_paths.len > 0 {
-    list_rel = private_temp_file(strings.format("{}.context-list", build_stem(recipe, opts)), "")
-    if list_rel.len == 0 { return .{ ok: false, error: "cannot create the build context file list in .draw/" } }
-    fs.write_text(list_rel, tar_file_list(send_paths)) catch {
-      _ = fs.remove(list_rel) catch {}
-      return .{ ok: false, error: strings.format("cannot write the build context file list '{}'", list_rel) }
-    }
-    region cwd_mem(block: 64 * 1024) {
+  pushed_digest: str = ""
+  ssh_err: str = ""
+  region scratch(label: "draw.oci.ssh_build", limit: 24 * MiB, block: 64 * 1024) {
+    send_paths := context_send_paths(recipe.context, emit_path, recipe.ignore)
+    list_rel: str = ""
+    list_path: str = ""
+    if send_paths.len > 0 {
+      list_rel = private_temp_file(strings.format("{}.context-list", build_stem(recipe, opts)), "")
+      if list_rel.len == 0 {
+        in out { return .{ ok: false, error: "cannot create the build context file list in .draw/" } }
+      }
+      fs.write_text(list_rel, tar_file_list(send_paths)) catch {
+        _ = fs.remove(list_rel) catch {}
+        in out { return .{ ok: false, error: strings.format("cannot write the build context file list '{}'", list_rel) } }
+      }
       cwd := process.current_directory() catch ""
-      in out {
-        list_path = strings.format("{}/{}", cwd, list_rel)
+      list_path = strings.format("{}/{}", cwd, list_rel)
+    }
+    defer {
+      if list_rel.len > 0 {
+        _ = fs.remove(list_rel) catch {}
+      }
+    }
+
+    rdir := strings.format("/tmp/draw-remote-{}-{}", recipe.recipe_hash, random_hex(8))
+    port_arg := if ssh_port.len > 0 { strings.format(" -p {}", ssh_port) } else { "" }
+
+    // Build every remote command separately and single-quote it for the local shell so local `/bin/sh`
+    // never expands `$()`, backticks, or quotes from tags, platforms, args, or paths.
+    prep_remote := if send_paths.len > 0 {
+      strings.format("umask 077 && mkdir -p '{}' && tar -xf - -C '{}'", sh_escape_sq(rdir), sh_escape_sq(rdir))
+    } else {
+      strings.format("umask 077 && mkdir -p '{}'", sh_escape_sq(rdir))
+    }
+    cf_remote := strings.format("cat > '{}/Containerfile'", sh_escape_sq(rdir))
+    build_remote := render_remote_ssh_build_script(rdir, recipe, opts, tags, plats)
+
+    cmd_b := strings.make_builder(1024)
+    if send_paths.len > 0 {
+      strings.push(&cmd_b, "tar -cf - --no-recursion --null -C ")
+      push_sh_sq(&cmd_b, recipe.context)
+      strings.push(&cmd_b, " -T ")
+      push_sh_sq(&cmd_b, list_path)
+      strings.push(&cmd_b, " | ")
+    }
+    strings.push(&cmd_b, "ssh")
+    strings.push(&cmd_b, port_arg)
+    strings.push(&cmd_b, " -o BatchMode=yes ")
+    push_sh_sq(&cmd_b, host_spec)
+    strings.push_byte(&cmd_b, ' ')
+    push_sh_sq(&cmd_b, prep_remote)
+    strings.push(&cmd_b, " && ssh")
+    strings.push(&cmd_b, port_arg)
+    strings.push(&cmd_b, " -o BatchMode=yes ")
+    push_sh_sq(&cmd_b, host_spec)
+    strings.push_byte(&cmd_b, ' ')
+    push_sh_sq(&cmd_b, cf_remote)
+    strings.push(&cmd_b, " < ")
+    push_sh_sq(&cmd_b, cf_path)
+    strings.push(&cmd_b, " && ssh")
+    strings.push(&cmd_b, port_arg)
+    strings.push(&cmd_b, " -o BatchMode=yes ")
+    push_sh_sq(&cmd_b, host_spec)
+    strings.push_byte(&cmd_b, ' ')
+    push_sh_sq(&cmd_b, build_remote)
+    shell_cmd := strings.text(&cmd_b)
+
+    timeout_s := effective_build_timeout_secs(opts)
+    cap := process.capture_text(
+      "/bin/sh",
+      ["/bin/sh", "-c", shell_cmd],
+      .{ environment: inherit_env_for_opts(opts), group: true },
+      .{ timeout: timeout_s * time.Second, output_limit: 8 * MiB, error_limit: 4 * MiB },
+    ) catch {
+      in out { return .{ ok: false, error: "failed to invoke remote SSH builder" } }
+    }
+    if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
+      err_raw := strings.trim(cap.errors)
+      err := if err_raw.len > 0 { err_raw } else { strings.trim(cap.output) }
+      in out { ssh_err = strings.format("remote SSH build on '{}' failed: {}", host_spec, err) }
+    } else if recipe.push || opts.force_push {
+      dig := parse_remote_pushed_digest(cap.output, primary_tag)
+      if dig.len > 0 {
+        in out { pushed_digest = #clone(dig) }
       }
     }
   }
-  defer {
-    if list_rel.len > 0 {
-      _ = fs.remove(list_rel) catch {}
-    }
-  }
-
-  rdir := strings.format("/tmp/draw-remote-{}-{}", recipe.recipe_hash, random_hex(8))
-  port_arg := if ssh_port.len > 0 { strings.format(" -p {}", ssh_port) } else { "" }
-
-  // Build every remote command separately and single-quote it for the local shell so local `/bin/sh`
-  // never expands `$()`, backticks, or quotes from tags, platforms, args, or paths.
-  prep_remote := if send_paths.len > 0 {
-    strings.format("umask 077 && mkdir -p '{}' && tar -xf - -C '{}'", sh_escape_sq(rdir), sh_escape_sq(rdir))
-  } else {
-    strings.format("umask 077 && mkdir -p '{}'", sh_escape_sq(rdir))
-  }
-  cf_remote := strings.format("cat > '{}/Containerfile'", sh_escape_sq(rdir))
-  build_remote := render_remote_ssh_build_script(rdir, recipe, opts, tags, plats)
-
-  cmd_b := strings.make_builder(1024)
-  if send_paths.len > 0 {
-    strings.push(&cmd_b, "tar -cf - --no-recursion --null -C ")
-    push_sh_sq(&cmd_b, recipe.context)
-    strings.push(&cmd_b, " -T ")
-    push_sh_sq(&cmd_b, list_path)
-    strings.push(&cmd_b, " | ")
-  }
-  strings.push(&cmd_b, "ssh")
-  strings.push(&cmd_b, port_arg)
-  strings.push(&cmd_b, " -o BatchMode=yes ")
-  push_sh_sq(&cmd_b, host_spec)
-  strings.push_byte(&cmd_b, ' ')
-  push_sh_sq(&cmd_b, prep_remote)
-  strings.push(&cmd_b, " && ssh")
-  strings.push(&cmd_b, port_arg)
-  strings.push(&cmd_b, " -o BatchMode=yes ")
-  push_sh_sq(&cmd_b, host_spec)
-  strings.push_byte(&cmd_b, ' ')
-  push_sh_sq(&cmd_b, cf_remote)
-  strings.push(&cmd_b, " < ")
-  push_sh_sq(&cmd_b, cf_path)
-  strings.push(&cmd_b, " && ssh")
-  strings.push(&cmd_b, port_arg)
-  strings.push(&cmd_b, " -o BatchMode=yes ")
-  push_sh_sq(&cmd_b, host_spec)
-  strings.push_byte(&cmd_b, ' ')
-  push_sh_sq(&cmd_b, build_remote)
-  shell_cmd := strings.text(&cmd_b)
-
-  timeout_s := effective_build_timeout_secs(opts)
-  cap := process.capture_text(
-    "/bin/sh",
-    ["/bin/sh", "-c", shell_cmd],
-    .{ environment: inherit_env_for_opts(opts), group: true },
-    .{ timeout: timeout_s * time.Second, output_limit: 8 * MiB, error_limit: 4 * MiB },
-  ) catch {
-    return .{ ok: false, error: "failed to invoke remote SSH builder" }
-  }
-  if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
-    err_raw := strings.trim(cap.errors)
-    err := if err_raw.len > 0 { err_raw } else { strings.trim(cap.output) }
-    return .{ ok: false, error: strings.format("remote SSH build on '{}' failed: {}", host_spec, err) }
-  }
+  if ssh_err.len > 0 { return .{ ok: false, error: ssh_err } }
   res := BuildResult{
     ok: true,
     cached: false,
@@ -323,11 +329,8 @@ fn build_oci_remote_ssh(
     recipe_hash: recipe.recipe_hash,
     context_hash: ctx_hash,
     platforms: plats,
-  }
-  // The image only exists on the remote host: its digest is the one the remote push reported.
-  if res.pushed {
-    res.image_digest = parse_remote_pushed_digest(cap.output, primary_tag)
-    res.digest_pullable = res.image_digest.len > 0
+    image_digest: pushed_digest,
+    digest_pullable: pushed_digest.len > 0,
   }
   return finalize_build(recipe, opts, res)
 }

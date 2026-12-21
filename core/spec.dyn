@@ -215,7 +215,7 @@ struct ImportRecorder {
 
 fn fs_loader_fn(user: rawptr, base_path: str, import_path: str) dcf.SchemaLoadResult in region {
   resolved := join_path(dir_of(base_path), import_path)
-  data := fs.read_text(resolved) catch {
+  data := fs.read_text_bounded(resolved, 4 * MiB) catch {
     return .{
       ok: false,
       resolved_path: resolved,
@@ -255,11 +255,18 @@ fn embedded_schema_loader_fn(_user: rawptr, _base_path: str, import_path: str) d
   }
 }
 
-pub fn load_recipe_file(path: str) LoadRecipeResult in region {
-  src := fs.read_text(path) catch {
-    return .{ ok: false, error: strings.format("cannot read recipe '{}'", path) }
+pub fn load_recipe_file(path: str) LoadRecipeResult in region out {
+  res := LoadRecipeResult{}
+  region scratch(label: "draw.spec.read", limit: 8 * MiB, block: 64 * 1024) {
+    src := fs.read_text_bounded(path, 4 * MiB) catch {
+      in out {
+        return .{ ok: false, error: strings.format("cannot read recipe '{}'", path) }
+      }
+    }
+    in out {
+      res = parse_recipe_source(src, path)
+    }
   }
-  res := parse_recipe_source(src, path)
   if res.ok {
     base := dir_of(path)
     if base != "." {
@@ -278,43 +285,52 @@ pub fn load_recipe_file(path: str) LoadRecipeResult in region {
   return res
 }
 
-pub fn parse_recipe_source(source: str, virtual_path: str) LoadRecipeResult in region {
-  problem: dcf.Problem
-  rec := ImportRecorder{}
-  loader := dcf.SchemaLoader{ load: fs_loader_fn, user: #cast(rawptr, &rec) }
-  raw := dcf.parse_tree_with_loader(source, virtual_path, &loader, &problem) catch {
-    return .{ ok: false, error: dcf.describe(&problem) }
-  }
-  raw_vm := dcf.get(raw, "vm")
-  has_explicit_disk := false
-  if dcf.kind(raw_vm) == .Table {
-    dk := dcf.kind(dcf.get(raw_vm, "disk_size"))
-    has_explicit_disk = dk == .Size || dk == .Integer
-  }
-
-  sp: dcf.Problem
-  emb := dcf.SchemaLoader{ load: embedded_schema_loader_fn, user: nil }
-  schema := dcf.schema_with_loader(schemas.RecipeSchemaSrc, "embedded/recipe.schema.dcf", &emb, &sp) catch {
-    return .{ ok: false, error: strings.format("internal schema error: {}", dcf.describe(&sp)) }
-  }
-  problems := dcf.check_all(raw, schema)
-  if problems.len > 0 {
-    eb := strings.make_builder(problems.len * 64)
-    for i in 0..problems.len {
-      if i > 0 { strings.push_byte(&eb, '\n') }
-      strings.push(&eb, dcf.describe(&problems[i]))
+pub fn parse_recipe_source(source: str, virtual_path: str) LoadRecipeResult in region out {
+  region scratch(label: "draw.spec.parse", limit: 32 * MiB, block: 64 * 1024) {
+    problem: dcf.Problem
+    rec := ImportRecorder{}
+    loader := dcf.SchemaLoader{ load: fs_loader_fn, user: #cast(rawptr, &rec) }
+    raw := dcf.parse_tree_with_loader(source, virtual_path, &loader, &problem) catch {
+      err := dcf.describe(&problem)
+      in out { return .{ ok: false, error: #clone(err) } }
     }
-    return .{ ok: false, error: strings.text(&eb) }
+    raw_vm := dcf.get(raw, "vm")
+    has_explicit_disk := false
+    if dcf.kind(raw_vm) == .Table {
+      dk := dcf.kind(dcf.get(raw_vm, "disk_size"))
+      has_explicit_disk = dk == .Size || dk == .Integer
+    }
+
+    sp: dcf.Problem
+    emb := dcf.SchemaLoader{ load: embedded_schema_loader_fn, user: nil }
+    schema := dcf.schema_with_loader(schemas.RecipeSchemaSrc, "embedded/recipe.schema.dcf", &emb, &sp) catch {
+      err := dcf.describe(&sp)
+      in out { return .{ ok: false, error: strings.format("internal schema error: {}", err) } }
+    }
+    problems := dcf.check_all(raw, schema)
+    if problems.len > 0 {
+      in out {
+        eb := strings.make_builder(problems.len * 64)
+        for i in 0..problems.len {
+          if i > 0 { strings.push_byte(&eb, '\n') }
+          strings.push(&eb, dcf.describe(&problems[i]))
+        }
+        return .{ ok: false, error: strings.text(&eb) }
+      }
+    }
+    resolved := dcf.resolve(raw, schema, &problem) catch {
+      err := dcf.describe(&problem)
+      in out { return .{ ok: false, error: #clone(err) } }
+    }
+    in out {
+      res := decode_recipe(resolved)
+      if res.ok {
+        res.recipe.vm.disk_size_explicit = has_explicit_disk
+        res.recipe.import_paths = clone_str_list(rec.paths[..])
+      }
+      return res
+    }
   }
-  resolved := dcf.resolve(raw, schema, &problem) catch {
-    return .{ ok: false, error: dcf.describe(&problem) }
-  }
-  out := decode_recipe(resolved)
-  if out.ok {
-    out.recipe.vm.disk_size_explicit = has_explicit_disk
-    out.recipe.import_paths = rec.paths[..]
-  }
-  return out
 }
 
 fn clone_nonempty(s: str) str in region {

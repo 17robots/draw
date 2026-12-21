@@ -62,8 +62,8 @@ pub struct BakeRunResult {
 }
 
 pub fn load_bake_file(path: str) LoadBakeResult in region out {
-  region scratch(block: 64 * 1024) {
-    src := fs.read_text(path) catch {
+  region scratch(label: "draw.bake.read", limit: 8 * MiB, block: 64 * 1024) {
+    src := fs.read_text_bounded(path, 4 * MiB) catch {
       in out {
         return .{ ok: false, error: strings.format("cannot read bake file '{}'", path) }
       }
@@ -75,7 +75,7 @@ pub fn load_bake_file(path: str) LoadBakeResult in region out {
 }
 
 pub fn parse_bake_source(source: str, filename: str) LoadBakeResult in region out {
-  region scratch(block: 64 * 1024) {
+  region scratch(label: "draw.bake.parse", limit: 16 * MiB, block: 64 * 1024) {
     problem: dcf.Problem
     loader := dcf.SchemaLoader{ load: fs_loader_fn, user: nil }
     val := dcf.parse_tree_with_loader(source, filename, &loader, &problem) catch {
@@ -173,8 +173,9 @@ fn mark_bake_needed(bake: *const BakeSpec, name_idx: *const map[str]usize, idx: 
 pub fn plan_bake_waves(bake: *const BakeSpec, selected: []const str) BakePlan in region out {
   n := bake.targets.len
   waves: [..]BakeWave
-  region scratch(block: 64 * 1024) {
+  region scratch(from: &out, label: "draw.bake.plan") {
     name_idx: map[str]usize
+    #reserve(&name_idx, n)
     for i in 0..n {
       if !(bake.targets[i].name in name_idx) {
         name_idx[bake.targets[i].name] = i
@@ -254,7 +255,7 @@ pub fn plan_bake_waves(bake: *const BakeSpec, selected: []const str) BakePlan in
 const MaxBakeWorkers: usize = 8
 
 struct BakeWorkerOut {
-  mem: region,
+  mem: region = region(label: "draw.bake.worker", limit: 256 * MiB),
   res: BuildResult,
 }
 
@@ -389,8 +390,13 @@ pub fn run_bake(bake: *const BakeSpec, selected: []const str, opts: *const Build
   for w in plan.waves {
     wave_ok := true
     wave_err: str = ""
-    region wave_mem {
+    region wave_mem(label: "draw.bake.wave", limit: 16 * MiB, block: 64 * 1024) {
       wn := w.target_indices.len
+      outs: [..]BakeWorkerOut
+      #reserve(&outs, wn)
+      for _ in 0..wn {
+        #push(&outs, .{})
+      }
       ctxs := #alloc([]BakeWorkerCtx, wn)
       for i in 0..wn {
         tidx := w.target_indices[i]
@@ -398,7 +404,7 @@ pub fn run_bake(bake: *const BakeSpec, selected: []const str, opts: *const Build
           bake: bake,
           target: &bake.targets[tidx],
           base_opts: opts,
-          out: #alloc(BakeWorkerOut),
+          out: &outs[i],
         }
       }
 

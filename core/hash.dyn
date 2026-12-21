@@ -378,7 +378,7 @@ fn escape_glob(s: str) str in region {
 
 fn read_pattern_file(path: str, list: *[..]str) bool in region {
   if !fs.exists(path) { return false }
-  raw := fs.read_text(path) catch ""
+  raw := fs.read_text_bounded(path, 1 * MiB) catch ""
   pos: usize = 0
   for pos < raw.len {
     nl := pos
@@ -466,9 +466,7 @@ pub fn context_relative_exclude(context_dir: str, exclude_path: str) str in regi
     prefix := if i == 0 { "/" } else { ex_abs[..i] }
     if i + 1 >= ex_abs.len { continue }
     m := fs.metadata(prefix) catch { continue }
-    if m.device == ctx_meta.device && m.inode == ctx_meta.inode {
-      return ex_abs[i + 1..]
-    }
+    if m.device == ctx_meta.device && m.inode == ctx_meta.inode { return ex_abs[i + 1..] }
   }
   return ""
 }
@@ -490,13 +488,13 @@ pub fn context_ignore_lines(context_dir: str, exclude_path: str, extra: []const 
   return list[..]
 }
 
-/// The full SHA-256 hex digest of the file at `path`, read in 64 KiB chunks (so a multi-GB disk
+/// The full SHA-256 hex digest of the file at `path`, read in 32 KiB chunks (so a multi-GB disk
 /// image is fine); "" when it cannot be read.
 pub fn sha256_file_stream_hex(path: str) str in region {
   f := fs.open(path) catch { return "" }
   defer fs.close(&f)
   st := sha256.make()
-  buf: [65536]u8
+  buf: [32768]u8
   for {
     n := fs.read(&f, buf[..]) catch { return "" }
     if n == 0 { break }
@@ -514,7 +512,7 @@ fn sha256_file_short_hex_buf(out: []u8, path: str) usize {
   f := fs.open(path) catch { return 0 }
   defer fs.close(&f)
   st := sha256.make()
-  buf: [65536]u8
+  buf: [32768]u8
   for {
     n := fs.read(&f, buf[..]) catch { return 0 }
     if n == 0 { break }
@@ -591,7 +589,7 @@ fn walk_context_dir(
   has_negations: bool,
   sink: *WalkSink,
 ) in region out {
-  region dir_mem(block: 64 * 1024) {
+  region dir_mem(label: "draw.hash.dir", limit: 4 * MiB, block: 64 * 1024) {
     entries := fs.list(dir_path) catch {
       if sink.mode == WalkModeEntries {
         in out {
@@ -768,7 +766,7 @@ fn rules_have_negations(rules: []const IgnoreRule) bool {
 pub fn context_entries(context_dir: str, exclude_path: str, extra_ignores: []const str) []ContextEntry in region out {
   if context_dir.len == 0 || !fs.exists(context_dir) { return [] }
   tmp: [..]ContextEntry
-  region scratch(block: 64 * 1024) {
+  region scratch(label: "draw.hash.ignore", limit: 4 * MiB, block: 64 * 1024) {
     rules := compile_ignore_rules(context_ignore_lines(context_dir, exclude_path, extra_ignores))
     sink := WalkSink{ mode: WalkModeEntries, entries: &tmp }
     in out {
@@ -783,7 +781,7 @@ pub fn context_entries(context_dir: str, exclude_path: str, extra_ignores: []con
 pub fn context_send_paths(context_dir: str, exclude_path: str, extra_ignores: []const str) []str in region out {
   if context_dir.len == 0 || !fs.exists(context_dir) { return [] }
   tmp: [..]str
-  region scratch(block: 64 * 1024) {
+  region scratch(label: "draw.hash.ignore", limit: 4 * MiB, block: 64 * 1024) {
     rules := compile_ignore_rules(context_ignore_lines(context_dir, exclude_path, extra_ignores))
     sink := WalkSink{ mode: WalkModePaths, paths: &tmp }
     in out {
@@ -847,7 +845,7 @@ fn clone_str_list(items: []const str) []str in region {
 /// validated via stat metadata (mtime, ctime, size, inode, mode) instead of re-reading and
 /// recompiling ignore files on every `draw watch` tick.
 pub struct ContextIgnoreCache {
-  mem: region,
+  mem: region = region(label: "draw.ignore_cache", limit: 16 * MiB),
   valid: bool,
   context_dir: str,
   exclude_path: str,
@@ -883,7 +881,7 @@ fn ensure_ignore_cache(
   exclude_path: str,
   extra_ignores: []const str,
 ) {
-  region scratch(block: 8 * 1024) {
+  region scratch(label: "draw.hash.cache_stat", limit: 1 * MiB, block: 8 * 1024) {
     pb := strings.make_builder(context_dir.len + 20)
     strings.push(&pb, context_dir)
     strings.push(&pb, "/.containerignore")
@@ -961,7 +959,7 @@ pub fn hash_context_dir_with_ignores_cached(
 pub fn hash_context_dir_with_ignores(context_dir: str, exclude_path: str, extra_ignores: []const str) str in region out {
   if context_dir.len == 0 || !fs.exists(context_dir) { return "0000000000000000" }
   st := sha256.make()
-  region scratch(block: 64 * 1024) {
+  region scratch(label: "draw.hash.ignore", limit: 4 * MiB, block: 64 * 1024) {
     rules := compile_ignore_rules(context_ignore_lines(context_dir, exclude_path, extra_ignores))
     sink := WalkSink{ mode: WalkModeHash, hasher: &st }
     in out {
@@ -1006,7 +1004,7 @@ pub fn context_stat_signature_cached(
 pub fn context_stat_signature(context_dir: str, exclude_path: str, extra_ignores: []const str) str in region out {
   if context_dir.len == 0 || !fs.exists(context_dir) { return "0000000000000000" }
   st := sha256.make()
-  region scratch(block: 64 * 1024) {
+  region scratch(label: "draw.hash.ignore", limit: 4 * MiB, block: 64 * 1024) {
     lines := context_ignore_lines(context_dir, exclude_path, extra_ignores)
     for line in lines {
       sha256_update_str(&st, line)
@@ -1048,7 +1046,7 @@ pub fn context_watch_dirs_cached(
 
 /// Whether `rel` (a path relative to the context root) is excluded by the dockerignore-style `patterns`.
 pub fn context_path_ignored(patterns: []const str, rel: str) bool {
-  region scratch(block: 64 * 1024) {
+  region scratch(label: "draw.hash.path_ignored", limit: 1 * MiB, block: 16 * 1024) {
     seg_buf: [64]str
     return is_excluded(compile_ignore_rules(patterns), split_segments_buf(normalize_rel_path(rel), seg_buf[..]))
   }

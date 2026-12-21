@@ -116,7 +116,7 @@ pub fn render_vm_provision_script(recipe: *const RecipeSpec) str in region out {
       }
       "desk_agent" => {
         ver := if p.version.len > 0 { p.version } else { "latest" }
-        region scratch(block: 4 * 1024) {
+        region scratch(from: &out, label: "draw.vm.desk_agent") {
           q_ver := sh_escape_sq(ver)
           in out {
             strings.push_format(&b, "# Pre-bake desk agent ({}) + systemd unit template\n", ver)
@@ -131,7 +131,7 @@ pub fn render_vm_provision_script(recipe: *const RecipeSpec) str in region out {
       }
       "file" => {
         if p.src.len > 0 && p.dst.len > 0 {
-          region scratch(block: 64 * 1024) {
+          region scratch(label: "draw.vm.inline_file", limit: 4 * MiB, block: 64 * 1024) {
             raw := fs.read_all(p.src, 1 * MiB) catch []
             b64 := base64.encode_str(raw)
             q_dst := sh_escape_sq(p.dst)
@@ -255,27 +255,24 @@ fn sigv4_scope(t: *const AmzTime, region: str, service: str) str in region {
 }
 
 // The hex SigV4 signature for precomputed `scope` and `canon_req_sha256` (64-char hex).
-fn sigv4_signature_hashed(t: *const AmzTime, region: str, service: str, secret_key: str, scope: str, canon_req_sha256: str) str in region {
-  sts := strings.format("AWS4-HMAC-SHA256\n{}\n{}\n{}", t.amz_date, scope, canon_req_sha256)
-  k_date: [32]u8
-  if secret_key.len <= 124 {
-    k_buf: [128]u8
-    _ = slice.copy(k_buf[0..4], "AWS4")
-    _ = slice.copy(k_buf[4..4 + secret_key.len], secret_key)
-    _ = hmac.sha256(k_date[..], k_buf[..4 + secret_key.len], t.date_stamp)
-  } else {
+// Derived HMAC signing keys live in a T5 stack-backed `zero_on_exit: true` region.
+fn sigv4_signature_hashed(t: *const AmzTime, region: str, service: str, secret_key: str, scope: str, canon_req_sha256: str) str in region out {
+  sec_buf: [4096]u8
+  region sec(sec_buf[..], label: "draw.sigv4.derive", zero_on_exit: true) {
+    sts := strings.format("AWS4-HMAC-SHA256\n{}\n{}\n{}", t.amz_date, scope, canon_req_sha256)
+    k_date := #alloc([]u8, 32)
     k_secret := strings.format("AWS4{}", secret_key)
-    _ = hmac.sha256(k_date[..], k_secret, t.date_stamp)
+    _ = hmac.sha256(k_date, k_secret, t.date_stamp)
+    k_region := #alloc([]u8, 32)
+    _ = hmac.sha256(k_region, k_date, region)
+    k_service := #alloc([]u8, 32)
+    _ = hmac.sha256(k_service, k_region, service)
+    k_signing := #alloc([]u8, 32)
+    _ = hmac.sha256(k_signing, k_service, "aws4_request")
+    sig_raw := #alloc([]u8, 32)
+    _ = hmac.sha256(sig_raw, k_signing, sts)
+    in out { return hex_encode(sig_raw) }
   }
-  k_region: [32]u8
-  _ = hmac.sha256(k_region[..], k_date[..], region)
-  k_service: [32]u8
-  _ = hmac.sha256(k_service[..], k_region[..], service)
-  k_signing: [32]u8
-  _ = hmac.sha256(k_signing[..], k_service[..], "aws4_request")
-  sig_raw: [32]u8
-  _ = hmac.sha256(sig_raw[..], k_signing[..], sts)
-  return hex_encode(sig_raw[..])
 }
 
 // The hex SigV4 signature of `canon_req`: the string to sign is hashed with a key derived from
@@ -285,54 +282,57 @@ fn sigv4_signature(t: *const AmzTime, region: str, service: str, secret_key: str
   return sigv4_signature_hashed(t, region, service, secret_key, scope, sha256_hex(canon_req))
 }
 
-fn aws_sigv4_post_pooled(pool: *http.ClientPool, endpoint: str, region: str, service: str, form_body: str, access_key: str, secret_key: str, session_token: str) HttpResp in region {
+fn aws_sigv4_post_pooled(pool: *http.ClientPool, endpoint: str, region: str, service: str, form_body: str, access_key: str, secret_key: str, session_token: str) HttpResp in region out {
   host := extract_host_from_url(endpoint)
   path := extract_path_from_url(endpoint)
-  t := amz_time_now()
-  payload_hash := sha256_hex(form_body)
-  has_tok := session_token.len > 0
-  signed_headers := if has_tok { "content-type;host;x-amz-date;x-amz-security-token" } else { "content-type;host;x-amz-date" }
+  auth_buf: [2048]u8
+  region auth_sec(auth_buf[..], label: "draw.aws.auth_hdr", zero_on_exit: true) {
+    t := amz_time_now()
+    payload_hash := sha256_hex(form_body)
+    has_tok := session_token.len > 0
+    signed_headers := if has_tok { "content-type;host;x-amz-date;x-amz-security-token" } else { "content-type;host;x-amz-date" }
 
-  st := sha256.make()
-  sha256.update(&st, "POST\n")
-  sha256.update(&st, path)
-  sha256.update(&st, "\n\ncontent-type:application/x-www-form-urlencoded\nhost:")
-  sha256.update(&st, host)
-  sha256.update(&st, "\nx-amz-date:")
-  sha256.update(&st, t.amz_date)
-  if has_tok {
-    sha256.update(&st, "\nx-amz-security-token:")
-    sha256.update(&st, session_token)
-  }
-  sha256.update(&st, "\n\n")
-  sha256.update(&st, signed_headers)
-  sha256.update(&st, "\n")
-  sha256.update(&st, payload_hash)
-  cdig: [32]u8
-  _ = sha256.finish(&st, cdig[..])
-  _ = st
-  chex: [64]u8
-  _ = hex_encode_n(chex[..], cdig[..], 32)
+    st := sha256.make()
+    sha256.update(&st, "POST\n")
+    sha256.update(&st, path)
+    sha256.update(&st, "\n\ncontent-type:application/x-www-form-urlencoded\nhost:")
+    sha256.update(&st, host)
+    sha256.update(&st, "\nx-amz-date:")
+    sha256.update(&st, t.amz_date)
+    if has_tok {
+      sha256.update(&st, "\nx-amz-security-token:")
+      sha256.update(&st, session_token)
+    }
+    sha256.update(&st, "\n\n")
+    sha256.update(&st, signed_headers)
+    sha256.update(&st, "\n")
+    sha256.update(&st, payload_hash)
+    cdig: [32]u8
+    _ = sha256.finish(&st, cdig[..])
+    _ = st
+    chex: [64]u8
+    _ = hex_encode_n(chex[..], cdig[..], 32)
 
-  scope := sigv4_scope(&t, region, service)
-  sig_hex := sigv4_signature_hashed(&t, region, service, secret_key, scope, strings.from_bytes(chex[..]))
+    scope := sigv4_scope(&t, region, service)
+    sig_hex := sigv4_signature_hashed(&t, region, service, secret_key, scope, strings.from_bytes(chex[..]))
 
-  auth_hdr := strings.format("AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}", access_key, scope, signed_headers, sig_hex)
-  hdrs: [5]KvPair
-  nh: usize = 0
-  hdrs[nh] = .{ key: "Authorization", value: auth_hdr }
-  nh += 1
-  hdrs[nh] = .{ key: "Content-Type", value: "application/x-www-form-urlencoded" }
-  nh += 1
-  hdrs[nh] = .{ key: "X-Amz-Date", value: t.amz_date }
-  nh += 1
-  hdrs[nh] = .{ key: "X-Amz-Content-Sha256", value: payload_hash }
-  nh += 1
-  if has_tok {
-    hdrs[nh] = .{ key: "X-Amz-Security-Token", value: session_token }
+    auth_hdr := strings.format("AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}", access_key, scope, signed_headers, sig_hex)
+    hdrs: [5]KvPair
+    nh: usize = 0
+    hdrs[nh] = .{ key: "Authorization", value: auth_hdr }
     nh += 1
+    hdrs[nh] = .{ key: "Content-Type", value: "application/x-www-form-urlencoded" }
+    nh += 1
+    hdrs[nh] = .{ key: "X-Amz-Date", value: t.amz_date }
+    nh += 1
+    hdrs[nh] = .{ key: "X-Amz-Content-Sha256", value: payload_hash }
+    nh += 1
+    if has_tok {
+      hdrs[nh] = .{ key: "X-Amz-Security-Token", value: session_token }
+      nh += 1
+    }
+    in out { return curl_request_pooled(pool, "POST", endpoint, hdrs[..nh], form_body) }
   }
-  return curl_request_pooled(pool, "POST", endpoint, hdrs[..nh], form_body)
 }
 
 fn extract_xml_tag(xml: str, open_tag: str, close_tag: str) str {
@@ -449,12 +449,12 @@ struct SerialScanResult {
   failure_line: str,
 }
 
-// Stream-scans a QEMU serial log in 64 KiB chunks (with a 256-byte overlap window) so a multi-hundred-MiB
+// Stream-scans a QEMU serial log in 32 KiB chunks (with a 256-byte overlap window) so a multi-hundred-MiB
 // boot log never needs to be buffered into memory all at once.
 fn scan_serial_log_file(path: str) SerialScanResult in region {
   f := fs.open(path) catch { return .{} }
   defer fs.close(&f)
-  buf: [65536 + 256]u8
+  buf: [32768 + 256]u8
   carry: usize = 0
   has_ok := false
   for {
@@ -462,9 +462,7 @@ fn scan_serial_log_file(path: str) SerialScanResult in region {
     if n == 0 { break }
     chunk := strings.from_bytes(buf[..carry + n])
     fl := provision_failure_line(chunk)
-    if fl.len > 0 {
-      return .{ has_ok: false, failure_line: #clone(fl) }
-    }
+    if fl.len > 0 { return .{ has_ok: false, failure_line: #clone(fl) } }
     if strings.contains(chunk, ProvisionOkMarker) { has_ok = true }
     if carry + n > 256 {
       _ = slice.copy(buf[..256], buf[carry + n - 256..carry + n])
@@ -516,151 +514,155 @@ fn build_qemu_image(recipe: *const RecipeSpec, opts: *const BuildOptions, script
 // `vm.boot` boots it headless so cloud-init runs the provisioners into it. `tools` come from
 // `qemu_preflight`. Returns why it failed, or "" when `disk` is the finished overlay; a failure
 // leaves no file at `disk`.
-fn qemu_bake_disk(recipe: *const RecipeSpec, opts: *const BuildOptions, tools: *const QemuTools, script: str, disk: str, stem: str) str in region {
-  // NoCloud seed: provisioning script, user-data and meta-data (owner-only 0600 for script & user-data).
-  seed_dir := strings.format(".draw/{}-seed", stem)
-  script_path := strings.format(".draw/{}-provision.sh", stem)
-  ud_path := strings.format("{}/user-data", seed_dir)
-  md_path := strings.format("{}/meta-data", seed_dir)
-  user_data := render_cloud_init_user_data(recipe, script)
-  meta_data := strings.format("instance-id: draw-{}-{}\nlocal-hostname: {}\n", recipe.name, recipe.recipe_hash[..8], recipe.name)
-  seed_ok := true
-  fs.make_directory_all(seed_dir) catch { seed_ok = false }
-  write_private_text(script_path, script) catch { seed_ok = false }
-  write_private_text(ud_path, user_data) catch { seed_ok = false }
-  fs.write_text(md_path, meta_data) catch { seed_ok = false }
-  if !seed_ok { return strings.format("cannot write the cloud-init seed to '{}'", seed_dir) }
-
-  // NoCloud ISO (`cidata`), when an ISO tool is available; `vm.boot` needs it.
-  seed_iso := strings.format(".draw/{}-seed.iso", stem)
-  if tools.iso_tool.len > 0 {
-    empty_icap := process.CapturedText{}
-    icap := process.capture_text(
-      tools.iso_tool,
-      [tools.iso_tool, "-output", seed_iso, "-volid", "cidata", "-joliet", "-rock", ud_path, md_path],
-      .{ environment: inherit_env(), group: true },
-      .{ timeout: 30 * time.Second, output_limit: 4096, error_limit: 4096 },
-    ) catch empty_icap
-    seed_built := icap.exit.finished && icap.exit.code == 0
-    if !seed_built && recipe.vm.boot {
-      return strings.format("building the cloud-init seed ISO with '{}' failed: {}", tools.iso_tool, strings.trim(icap.errors))
+fn qemu_bake_disk(recipe: *const RecipeSpec, opts: *const BuildOptions, tools: *const QemuTools, script: str, disk: str, stem: str) str in region out {
+  region scratch(label: "draw.vm.qemu_bake", limit: 8 * MiB, block: 64 * 1024) {
+    // NoCloud seed: provisioning script, user-data and meta-data (owner-only 0600 for script & user-data).
+    seed_dir := strings.format(".draw/{}-seed", stem)
+    script_path := strings.format(".draw/{}-provision.sh", stem)
+    ud_path := strings.format("{}/user-data", seed_dir)
+    md_path := strings.format("{}/meta-data", seed_dir)
+    user_data := render_cloud_init_user_data(recipe, script)
+    meta_data := strings.format("instance-id: draw-{}-{}\nlocal-hostname: {}\n", recipe.name, recipe.recipe_hash[..8], recipe.name)
+    seed_ok := true
+    fs.make_directory_all(seed_dir) catch { seed_ok = false }
+    write_private_text(script_path, script) catch { seed_ok = false }
+    write_private_text(ud_path, user_data) catch { seed_ok = false }
+    fs.write_text(md_path, meta_data) catch { seed_ok = false }
+    if !seed_ok {
+      in out { return strings.format("cannot write the cloud-init seed to '{}'", seed_dir) }
     }
-  }
 
-  disk_parent := dir_of(disk)
-  if disk_parent != "." {
-    fs.make_directory_all(disk_parent) catch {
-      return strings.format("cannot create the output directory '{}'", disk_parent)
+    // NoCloud ISO (`cidata`), when an ISO tool is available; `vm.boot` needs it.
+    seed_iso := strings.format(".draw/{}-seed.iso", stem)
+    if tools.iso_tool.len > 0 {
+      empty_icap := process.CapturedText{}
+      icap := process.capture_text(
+        tools.iso_tool,
+        [tools.iso_tool, "-output", seed_iso, "-volid", "cidata", "-joliet", "-rock", ud_path, md_path],
+        .{ environment: inherit_env(), group: true },
+        .{ timeout: 30 * time.Second, output_limit: 4096, error_limit: 4096 },
+      ) catch empty_icap
+      seed_built := icap.exit.finished && icap.exit.code == 0
+      if !seed_built && recipe.vm.boot {
+        in out { return strings.format("building the cloud-init seed ISO with '{}' failed: {}", tools.iso_tool, strings.trim(icap.errors)) }
+      }
     }
-  }
-  _ = fs.remove(disk) catch {}
-  cap := process.capture_text(
-    tools.qimg,
-    [tools.qimg, "create", "-f", "qcow2", "-F", "qcow2", "-b", absolute_path(recipe.vm.base_image), disk],
-    .{ environment: inherit_env(), group: true },
-    .{ timeout: 60 * time.Second, output_limit: 8192, error_limit: 8192 },
-  ) catch {
+
+    disk_parent := dir_of(disk)
+    if disk_parent != "." {
+      fs.make_directory_all(disk_parent) catch {
+        in out { return strings.format("cannot create the output directory '{}'", disk_parent) }
+      }
+    }
     _ = fs.remove(disk) catch {}
-    return "failed to run qemu-img create"
-  }
-  if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
-    _ = fs.remove(disk) catch {}
-    return strings.format("qemu-img create failed: {}", strings.trim(cap.errors))
-  }
-  if !fs.exists(disk) {
-    return strings.format("qemu-img create reported success but wrote no disk at '{}'", disk)
-  }
-  if recipe.vm.disk_size_explicit && recipe.vm.disk_size_bytes > 0 {
-    size_arg := strings.format("{}G", vm_disk_gib(recipe.vm.disk_size_bytes))
-    rcap := process.capture_text(
+    cap := process.capture_text(
       tools.qimg,
-      [tools.qimg, "resize", disk, size_arg],
+      [tools.qimg, "create", "-f", "qcow2", "-F", "qcow2", "-b", absolute_path(recipe.vm.base_image), disk],
       .{ environment: inherit_env(), group: true },
       .{ timeout: 60 * time.Second, output_limit: 8192, error_limit: 8192 },
     ) catch {
       _ = fs.remove(disk) catch {}
-      return "failed to run qemu-img resize"
+      in out { return "failed to run qemu-img create" }
     }
-    if rcap.timed_out || !rcap.exit.finished || rcap.exit.code != 0 {
+    if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
       _ = fs.remove(disk) catch {}
-      return strings.format("qemu-img resize failed: {}", strings.trim(rcap.errors))
+      in out { return strings.format("qemu-img create failed: {}", strings.trim(cap.errors)) }
     }
-  }
+    if !fs.exists(disk) {
+      in out { return strings.format("qemu-img create reported success but wrote no disk at '{}'", disk) }
+    }
+    if recipe.vm.disk_size_explicit && recipe.vm.disk_size_bytes > 0 {
+      size_arg := strings.format("{}G", vm_disk_gib(recipe.vm.disk_size_bytes))
+      rcap := process.capture_text(
+        tools.qimg,
+        [tools.qimg, "resize", disk, size_arg],
+        .{ environment: inherit_env(), group: true },
+        .{ timeout: 60 * time.Second, output_limit: 8192, error_limit: 8192 },
+      ) catch {
+        _ = fs.remove(disk) catch {}
+        in out { return "failed to run qemu-img resize" }
+      }
+      if rcap.timed_out || !rcap.exit.finished || rcap.exit.code != 0 {
+        _ = fs.remove(disk) catch {}
+        in out { return strings.format("qemu-img resize failed: {}", strings.trim(rcap.errors)) }
+      }
+    }
 
-  // Optional live headless QEMU boot that runs the cloud-init provisioners into the disk.
-  if recipe.vm.boot {
-    // The serial console goes to a file draw reads the provisioning result from (and that a verbose
-    // boot cannot overflow).
-    serial_log := strings.format(".draw/{}-serial.log", stem)
-    _ = fs.remove(serial_log) catch {}
-    wait_s := if recipe.vm.wait_secs != 0 { recipe.vm.wait_secs } else { DefaultProvisionWaitSecs }
-    qargs: [18]str
-    qn: usize = 0
-    qargs[qn] = tools.qsys
-    qn += 1
-    if opts.vm_tool_path.len == 0 && kvm_available() {
-      qargs[qn] = "-accel"
+    // Optional live headless QEMU boot that runs the cloud-init provisioners into the disk.
+    if recipe.vm.boot {
+      // The serial console goes to a file draw reads the provisioning result from (and that a verbose
+      // boot cannot overflow).
+      serial_log := strings.format(".draw/{}-serial.log", stem)
+      _ = fs.remove(serial_log) catch {}
+      wait_s := if recipe.vm.wait_secs != 0 { recipe.vm.wait_secs } else { DefaultProvisionWaitSecs }
+      qargs: [18]str
+      qn: usize = 0
+      qargs[qn] = tools.qsys
       qn += 1
-      qargs[qn] = "kvm"
+      if opts.vm_tool_path.len == 0 && kvm_available() {
+        qargs[qn] = "-accel"
+        qn += 1
+        qargs[qn] = "kvm"
+        qn += 1
+      }
+      qargs[qn] = "-smp"
       qn += 1
-    }
-    qargs[qn] = "-smp"
-    qn += 1
-    qargs[qn] = "2"
-    qn += 1
-    qargs[qn] = "-m"
-    qn += 1
-    qargs[qn] = "1024"
-    qn += 1
-    qargs[qn] = "-display"
-    qn += 1
-    qargs[qn] = "none"
-    qn += 1
-    qargs[qn] = "-monitor"
-    qn += 1
-    qargs[qn] = "none"
-    qn += 1
-    qargs[qn] = "-serial"
-    qn += 1
-    qargs[qn] = strings.format("file:{}", serial_log)
-    qn += 1
-    qargs[qn] = "-no-reboot"
-    qn += 1
-    qargs[qn] = "-drive"
-    qn += 1
-    qargs[qn] = strings.format("file={},format=qcow2", qemu_escape_commas(disk))
-    qn += 1
-    qargs[qn] = "-cdrom"
-    qn += 1
-    qargs[qn] = seed_iso
-    qn += 1
-    bcap := process.capture_text(
-      tools.qsys,
-      qargs[..qn],
-      .{ environment: inherit_env(), group: true },
-      .{ timeout: wait_s * time.Second, output_limit: 1024 * 1024, error_limit: 64 * 1024 },
-    ) catch {
-      _ = fs.remove(disk) catch {}
-      return "failed to boot qemu-system-x86_64 for VM baking"
-    }
-    if bcap.timed_out {
-      _ = fs.remove(disk) catch {}
-      return strings.format("QEMU headless VM baking did not finish within {}s (serial log: {})", wait_s, serial_log)
-    }
-    if !bcap.exit.finished || bcap.exit.code != 0 {
-      _ = fs.remove(disk) catch {}
-      return strings.format("QEMU headless VM baking failed: {}", strings.trim(bcap.errors))
-    }
-    // qemu exits 0 once the guest powers off, whatever provisioning did: only the serial console's
-    // result line says it succeeded.
-    scan := scan_serial_log_file(serial_log)
-    if scan.failure_line.len > 0 {
-      _ = fs.remove(disk) catch {}
-      return strings.format("provisioning failed in the QEMU boot ({}; serial log: {})", scan.failure_line, serial_log)
-    }
-    if !scan.has_ok {
-      _ = fs.remove(disk) catch {}
-      return strings.format("the QEMU boot ended without reporting a provisioning result on the serial console (serial log: {})", serial_log)
+      qargs[qn] = "2"
+      qn += 1
+      qargs[qn] = "-m"
+      qn += 1
+      qargs[qn] = "1024"
+      qn += 1
+      qargs[qn] = "-display"
+      qn += 1
+      qargs[qn] = "none"
+      qn += 1
+      qargs[qn] = "-monitor"
+      qn += 1
+      qargs[qn] = "none"
+      qn += 1
+      qargs[qn] = "-serial"
+      qn += 1
+      qargs[qn] = strings.format("file:{}", serial_log)
+      qn += 1
+      qargs[qn] = "-no-reboot"
+      qn += 1
+      qargs[qn] = "-drive"
+      qn += 1
+      qargs[qn] = strings.format("file={},format=qcow2", qemu_escape_commas(disk))
+      qn += 1
+      qargs[qn] = "-cdrom"
+      qn += 1
+      qargs[qn] = seed_iso
+      qn += 1
+      bcap := process.capture_text(
+        tools.qsys,
+        qargs[..qn],
+        .{ environment: inherit_env(), group: true },
+        .{ timeout: wait_s * time.Second, output_limit: 1024 * 1024, error_limit: 64 * 1024 },
+      ) catch {
+        _ = fs.remove(disk) catch {}
+        in out { return "failed to boot qemu-system-x86_64 for VM baking" }
+      }
+      if bcap.timed_out {
+        _ = fs.remove(disk) catch {}
+        in out { return strings.format("QEMU headless VM baking did not finish within {}s (serial log: {})", wait_s, serial_log) }
+      }
+      if !bcap.exit.finished || bcap.exit.code != 0 {
+        _ = fs.remove(disk) catch {}
+        in out { return strings.format("QEMU headless VM baking failed: {}", strings.trim(bcap.errors)) }
+      }
+      // qemu exits 0 once the guest powers off, whatever provisioning did: only the serial console's
+      // result line says it succeeded.
+      scan := scan_serial_log_file(serial_log)
+      if scan.failure_line.len > 0 {
+        _ = fs.remove(disk) catch {}
+        in out { return strings.format("provisioning failed in the QEMU boot ({}; serial log: {})", scan.failure_line, serial_log) }
+      }
+      if !scan.has_ok {
+        _ = fs.remove(disk) catch {}
+        in out { return strings.format("the QEMU boot ended without reporting a provisioning result on the serial console (serial log: {})", serial_log) }
+      }
     }
   }
   return ""
@@ -778,14 +780,13 @@ fn poll_until<C>(wait: i64, interval: i64, step: fn(*C) PollStep in region, ctx:
   deadline := time.deadline_after(wait)
   last_buf: [512]u8
   last_len: usize = 0
-  overflow_mem: region
-  defer #clear(&overflow_mem)
+  overflow_mem := region(label: "draw.poll.overflow", limit: 1 * MiB)
   last_overflow: str = ""
   cur_interval := interval
   max_interval := 15 * time.Second
   backoff := interval >= 1 * time.Second
   for {
-    region scratch(block: 64 * 1024) {
+    region scratch(label: "draw.poll.tick", limit: 4 * MiB, block: 64 * 1024) {
       r := step(ctx)
       if r.state != PollWaiting {
         in out { return .{ state: r.state, detail: #clone(r.detail) } }
@@ -867,32 +868,47 @@ fn xml_snapshot_ids(xml: str) []str in region {
 // mappings (DescribeImages, retried a few times), deregisters it, then deletes each snapshot (EC2
 // refuses to delete a snapshot a registered AMI still uses). Returns "" when all of it was done,
 // else what was not, for the build error.
-fn aws_delete_ami(api: *const AwsApi, ami_id: str, interval: i64) str in region {
+fn aws_delete_ami(api: *const AwsApi, ami_id: str, interval: i64) str in region out {
   problems: [..]str
   snaps: []str
   listed := false
   last: str = ""
   for attempt in 0..3 {
     if attempt > 0 { time.sleep(interval) }
-    di := aws_ec2(api, strings.format("Action=DescribeImages&Version=2016-11-15&ImageId.1={}", url_encode_form(ami_id)))
-    if di.ok {
-      snaps = xml_snapshot_ids(di.body)
-      listed = true
-      break
+    region scratch(label: "draw.aws.cleanup", limit: 1 * MiB, block: 16 * 1024) {
+      di := aws_ec2(api, strings.format("Action=DescribeImages&Version=2016-11-15&ImageId.1={}", url_encode_form(ami_id)))
+      if di.ok {
+        found := xml_snapshot_ids(di.body)
+        in out { snaps = clone_str_list(found) }
+        listed = true
+      } else {
+        detail := http_failure_detail("DescribeImages", &di)
+        in out { last = #clone(detail) }
+      }
     }
-    last = http_failure_detail("DescribeImages", &di)
+    if listed { break }
   }
   if !listed {
     #push(&problems, strings.format("cannot list the snapshots of AMI {} ({}); delete them by hand", ami_id, last))
   }
-  dr := aws_ec2(api, strings.format("Action=DeregisterImage&Version=2016-11-15&ImageId={}", url_encode_form(ami_id)))
-  if !dr.ok {
-    #push(&problems, http_failure_detail(strings.format("DeregisterImage {}", ami_id), &dr))
-  } else {
+  dereg_ok := false
+  region scratch(label: "draw.aws.cleanup", limit: 1 * MiB, block: 16 * 1024) {
+    dr := aws_ec2(api, strings.format("Action=DeregisterImage&Version=2016-11-15&ImageId={}", url_encode_form(ami_id)))
+    if dr.ok {
+      dereg_ok = true
+    } else {
+      detail := http_failure_detail(strings.format("DeregisterImage {}", ami_id), &dr)
+      in out { #push(&problems, #clone(detail)) }
+    }
+  }
+  if dereg_ok {
     for snap in snaps {
-      sr := aws_ec2(api, strings.format("Action=DeleteSnapshot&Version=2016-11-15&SnapshotId={}", url_encode_form(snap)))
-      if !sr.ok {
-        #push(&problems, http_failure_detail(strings.format("DeleteSnapshot {}", snap), &sr))
+      region scratch(label: "draw.aws.cleanup", limit: 1 * MiB, block: 16 * 1024) {
+        sr := aws_ec2(api, strings.format("Action=DeleteSnapshot&Version=2016-11-15&SnapshotId={}", url_encode_form(snap)))
+        if !sr.ok {
+          detail := http_failure_detail(strings.format("DeleteSnapshot {}", snap), &sr)
+          in out { #push(&problems, #clone(detail)) }
+        }
       }
     }
   }
@@ -915,14 +931,18 @@ fn aws_failure(secrets: []const str, why: str, cleaned: str, problems: []const s
 
 // The provisioning-failure line in the builder's console output ("" when none, or when EC2 has none
 // to give yet).
-fn aws_console_failure(api: *const AwsApi, inst_id: str) str in region {
-  r := aws_ec2(api, strings.format("Action=GetConsoleOutput&Version=2016-11-15&InstanceId={}&Latest=true", url_encode_form(inst_id)))
-  if !r.ok { return "" }
-  enc := extract_xml_tag(r.body, "<output>", "</output>")
-  if enc.len == 0 { return "" }
-  empty_d: []u8
-  text := base64.decode_str(enc) catch empty_d
-  return provision_failure_line(strings.from_bytes(text))
+fn aws_console_failure(api: *const AwsApi, inst_id: str) str in region out {
+  region scratch(label: "draw.aws.console", limit: 2 * MiB, block: 16 * 1024) {
+    r := aws_ec2(api, strings.format("Action=GetConsoleOutput&Version=2016-11-15&InstanceId={}&Latest=true", url_encode_form(inst_id)))
+    if !r.ok { return "" }
+    enc := extract_xml_tag(r.body, "<output>", "</output>")
+    if enc.len == 0 { return "" }
+    empty_d: []u8
+    text := base64.decode_str(enc) catch empty_d
+    fl := provision_failure_line(strings.from_bytes(text))
+    if fl.len == 0 { return "" }
+    in out { return #clone(fl) }
+  }
 }
 
 // Throttle `GetConsoleOutput` while an EC2 builder is running: poll console every N running
@@ -993,20 +1013,22 @@ fn aws_image_step(w: *AwsImageWait) PollStep in region {
 // itself after provisioning -> CreateImage -> wait until the AMI is `available` -> TerminateInstances.
 // Any failure after RunInstances terminates the builder; any after CreateImage also deregisters the AMI
 // and deletes its snapshots. A cleanup step that fails is reported after the build's own error.
-fn build_aws_ami(recipe: *const RecipeSpec, opts: *const BuildOptions, script: str, ctx_hash: str, tag_name: str) BuildResult in region {
-  ak := kit.env_or("AWS_ACCESS_KEY_ID", "")
-  sk := kit.env_or("AWS_SECRET_ACCESS_KEY", "")
-  st := kit.env_or("AWS_SESSION_TOKEN", "")
-  if ak.len == 0 || sk.len == 0 {
-    return .{ ok: false, target: "aws_ami", error: "target = aws_ami requires AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY" }
+fn build_aws_ami(recipe: *const RecipeSpec, opts: *const BuildOptions, script: str, ctx_hash: str, tag_name: str) BuildResult in region out {
+  region cred_sec(label: "draw.aws.creds", limit: 64 * 1024, zero_on_exit: true) {
+    ak := kit.env_or("AWS_ACCESS_KEY_ID", "")
+    sk := kit.env_or("AWS_SECRET_ACCESS_KEY", "")
+    st := kit.env_or("AWS_SESSION_TOKEN", "")
+    if ak.len == 0 || sk.len == 0 {
+      in out { return .{ ok: false, target: "aws_ami", error: "target = aws_ami requires AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY" } }
+    }
+    ep := if recipe.vm.endpoint.len > 0 {
+      recipe.vm.endpoint
+    } else {
+      strings.format("https://ec2.{}.amazonaws.com/", recipe.vm.region)
+    }
+    api := AwsApi{ endpoint: ep, region: recipe.vm.region, access_key: ak, secret_key: sk, session_token: st }
+    in out { return bake_aws_ami(recipe, opts, &api, script, ctx_hash, tag_name) }
   }
-  ep := if recipe.vm.endpoint.len > 0 {
-    recipe.vm.endpoint
-  } else {
-    strings.format("https://ec2.{}.amazonaws.com/", recipe.vm.region)
-  }
-  api := AwsApi{ endpoint: ep, region: recipe.vm.region, access_key: ak, secret_key: sk, session_token: st }
-  return bake_aws_ami(recipe, opts, &api, script, ctx_hash, tag_name)
 }
 
 fn bake_aws_ami(recipe: *const RecipeSpec, opts: *const BuildOptions, api_in: *const AwsApi, script: str, ctx_hash: str, tag_name: str) BuildResult in region {
@@ -1131,7 +1153,7 @@ struct GcpInstanceWait {
   vm_name: str,
   // Serial console read position (GCE's `next`), and the end of what was read before it, so a
   // failure line split across two reads is still found. Both live in `keep`.
-  keep: region,
+  keep: region = region(label: "draw.gcp.serial", limit: 64 * 1024),
   serial_next: str,
   serial_tail: str,
 }
@@ -1207,12 +1229,14 @@ fn gcp_image_step(w: *GcpImageWait) PollStep in region {
 // itself off after provisioning (`TERMINATED`) -> create an image from its boot disk -> wait until the
 // image is `READY` -> delete the VM. Any failure deletes the builder VM; any after the image was
 // requested also deletes the image.
-fn build_gcp_image(recipe: *const RecipeSpec, opts: *const BuildOptions, script: str, ctx_hash: str, tag_name: str) BuildResult in region {
-  tok := kit.env_or("GCP_ACCESS_TOKEN", "")
-  if tok.len == 0 {
-    return .{ ok: false, target: "gcp_image", error: "target = gcp_image requires GCP_ACCESS_TOKEN" }
+fn build_gcp_image(recipe: *const RecipeSpec, opts: *const BuildOptions, script: str, ctx_hash: str, tag_name: str) BuildResult in region out {
+  region cred_sec(label: "draw.gcp.creds", limit: 64 * 1024, zero_on_exit: true) {
+    tok := kit.env_or("GCP_ACCESS_TOKEN", "")
+    if tok.len == 0 {
+      in out { return .{ ok: false, target: "gcp_image", error: "target = gcp_image requires GCP_ACCESS_TOKEN" } }
+    }
+    in out { return bake_gcp_image(recipe, opts, tok, script, ctx_hash, tag_name) }
   }
-  return bake_gcp_image(recipe, opts, tok, script, ctx_hash, tag_name)
 }
 
 // Sanitizes a GCE resource name to match `[a-z]([-a-z0-9]{0,61}[a-z0-9])?`.
@@ -1256,7 +1280,7 @@ fn gcp_failure(secrets: []const str, why: str, cleaned: str, problems: []const s
   return .{ ok: false, target: "gcp_image", error: scrub_secrets(msg, secrets) }
 }
 
-fn bake_gcp_image(recipe: *const RecipeSpec, opts: *const BuildOptions, tok: str, script: str, ctx_hash: str, tag_name: str) BuildResult in region {
+fn bake_gcp_image(recipe: *const RecipeSpec, opts: *const BuildOptions, tok: str, script: str, ctx_hash: str, tag_name: str) BuildResult in region out {
   secrets: [1]str = [tok]
   ep_raw := trim_trailing_slash(recipe.vm.endpoint)
   ep_base := if ep_raw.len > 0 { ep_raw } else { "https://compute.googleapis.com" }
@@ -1267,117 +1291,116 @@ fn bake_gcp_image(recipe: *const RecipeSpec, opts: *const BuildOptions, tok: str
 
   gcp_pool := native_http_pool_init(true, 30, strings.starts_with(ep_base, "https://"))
   defer http.pool_close(&gcp_pool)
-  api := GcpApi{
-    headers: [
-      .{ key: "Authorization", value: strings.format("Bearer {}", tok) },
-      .{ key: "Content-Type", value: "application/json" },
-    ],
-    pool: &gcp_pool,
-  }
-  vm_name := gcp_resource_name(strings.format("draw-builder-{}-{}", recipe.name, recipe.recipe_hash[..6]))
-  img_name := gcp_resource_name(strings.format("{}-{}", tag_name, recipe.recipe_hash[..8]))
-
-  // 1. Launch the builder VM; its startup-script runs the provisioners, then powers it off.
-  vm_url := strings.format("{}/compute/v1/projects/{}/zones/{}/instances", ep_base, url_encode_form(recipe.vm.project), url_encode_form(zone))
-  vm_b := strings.make_builder(script.len * 2 + 2048)
-  strings.push(&vm_b, "{\"name\":")
-  push_json_str(&vm_b, vm_name)
-  strings.push(&vm_b, ",\"machineType\":\"zones/")
-  push_json_escaped(&vm_b, zone)
-  strings.push(&vm_b, "/machineTypes/")
-  push_json_escaped(&vm_b, recipe.vm.instance_type)
-  strings.push(&vm_b, "\",\"networkInterfaces\":[{\"network\":\"global/networks/default\",\"accessConfigs\":[{\"type\":\"ONE_TO_ONE_NAT\",\"name\":\"External NAT\"}]}],\"disks\":[{\"boot\":true,\"autoDelete\":true,\"initializeParams\":{\"sourceImage\":")
-  push_json_str(&vm_b, recipe.vm.base_image)
-  if recipe.vm.disk_size_bytes > 0 {
-    strings.push_format(&vm_b, ",\"diskSizeGb\":\"{}\"", vm_disk_gib(recipe.vm.disk_size_bytes))
-  }
-  strings.push(&vm_b, "}}],\"metadata\":{\"items\":[{\"key\":\"startup-script\",\"value\":")
-  push_json_str(&vm_b, render_cloud_builder_script(script, vm_generalizes(recipe)))
-  strings.push(&vm_b, "}]}}")
-  vm_body := strings.text(&vm_b)
-  // Without a builder VM there is nothing provisioned to image: copying the base image instead would
-  // publish an unbaked image as if it were the recipe's.
-  r_vm := curl_request_pooled(api.pool, "POST", vm_url, api.headers, vm_body)
-  if !r_vm.ok {
-    return .{ ok: false, target: "gcp_image", error: scrub_secrets(strings.format("GCP create builder VM HTTP {}: {}", r_vm.status, strings.trim(r_vm.body)), secrets[..]) }
-  }
-  inst_url := strings.format("{}/{}", vm_url, vm_name)
-
-  // 2. Wait until the builder has run the provisioners and powered itself off.
-  iw: GcpInstanceWait
-  iw.api = &api
-  iw.inst_url = inst_url
-  iw.vm_name = vm_name
-  defer #clear(&iw.keep)
-  prov := poll_until<GcpInstanceWait>(prov_wait, interval, gcp_instance_step, &iw)
-  if prov.state != PollDone {
-    del_err := gcp_delete(&api, inst_url, strings.format("GCP DELETE builder VM {}", vm_name))
-    why := if prov.state == PollTimedOut {
-      strings.format("builder VM {} did not finish provisioning within {} (last: {})", vm_name, describe_wait(prov_wait), prov.detail)
-    } else {
-      prov.detail
+  region auth_sec(label: "draw.gcp.auth_hdr", limit: 64 * 1024, zero_on_exit: true) {
+    auth_val := strings.format("Bearer {}", tok)
+    api := GcpApi{
+      headers: [
+        .{ key: "Authorization", value: auth_val },
+        .{ key: "Content-Type", value: "application/json" },
+      ],
+      pool: &gcp_pool,
     }
-    return gcp_failure(secrets[..], why, "the builder VM was deleted and no image was created", [del_err])
-  }
+    in out {
+      vm_name := gcp_resource_name(strings.format("draw-builder-{}-{}", recipe.name, recipe.recipe_hash[..6]))
+      img_name := gcp_resource_name(strings.format("{}-{}", tag_name, recipe.recipe_hash[..8]))
 
-  // 3. Image the stopped builder's boot disk.
-  img_url := strings.format("{}/compute/v1/projects/{}/global/images", ep_base, url_encode_form(recipe.vm.project))
-  src_disk := strings.format("projects/{}/zones/{}/disks/{}", recipe.vm.project, zone, vm_name)
-  img_b := strings.make_builder(256)
-  strings.push(&img_b, "{\"name\":")
-  push_json_str(&img_b, img_name)
-  strings.push(&img_b, ",\"sourceDisk\":")
-  push_json_str(&img_b, src_disk)
-  strings.push(&img_b, ",\"description\":\"Baked by draw (")
-  push_json_escaped(&img_b, recipe.recipe_hash)
-  strings.push(&img_b, ")\"}")
-  img_body := strings.text(&img_b)
-  resp := curl_request_pooled(api.pool, "POST", img_url, api.headers, img_body)
-  if !resp.ok {
-    del_err := gcp_delete(&api, inst_url, strings.format("GCP DELETE builder VM {}", vm_name))
-    return gcp_failure(secrets[..], strings.format("GCP create image HTTP {}: {}", resp.status, strings.trim(resp.body)), "the builder VM was deleted", [del_err])
-  }
+      // 1. Launch the builder VM; its startup-script runs the provisioners, then powers it off.
+      vm_url := strings.format("{}/compute/v1/projects/{}/zones/{}/instances", ep_base, url_encode_form(recipe.vm.project), url_encode_form(zone))
+      vm_b := strings.make_builder(script.len * 2 + 2048)
+      strings.push(&vm_b, "{\"name\":")
+      push_json_str(&vm_b, vm_name)
+      strings.push(&vm_b, ",\"machineType\":\"zones/")
+      push_json_escaped(&vm_b, zone)
+      strings.push(&vm_b, "/machineTypes/")
+      push_json_escaped(&vm_b, recipe.vm.instance_type)
+      strings.push(&vm_b, "\",\"networkInterfaces\":[{\"network\":\"global/networks/default\",\"accessConfigs\":[{\"type\":\"ONE_TO_ONE_NAT\",\"name\":\"External NAT\"}]}],\"disks\":[{\"boot\":true,\"autoDelete\":true,\"initializeParams\":{\"sourceImage\":")
+      push_json_str(&vm_b, recipe.vm.base_image)
+      if recipe.vm.disk_size_bytes > 0 {
+        strings.push_format(&vm_b, ",\"diskSizeGb\":\"{}\"", vm_disk_gib(recipe.vm.disk_size_bytes))
+      }
+      strings.push(&vm_b, "}}],\"metadata\":{\"items\":[{\"key\":\"startup-script\",\"value\":")
+      push_json_str(&vm_b, render_cloud_builder_script(script, vm_generalizes(recipe)))
+      strings.push(&vm_b, "}]}}")
+      vm_body := strings.text(&vm_b)
+      // Without a builder VM there is nothing provisioned to image: copying the base image instead would
+      // publish an unbaked image as if it were the recipe's.
+      r_vm := curl_request_pooled(api.pool, "POST", vm_url, api.headers, vm_body)
+      if !r_vm.ok {
+        return .{ ok: false, target: "gcp_image", error: scrub_secrets(strings.format("GCP create builder VM HTTP {}: {}", r_vm.status, strings.trim(r_vm.body)), secrets[..]) }
+      }
+      inst_url := strings.format("{}/{}", vm_url, vm_name)
 
-  // 4. Only a `READY` image is a result. The builder (and its disk) stays until then.
-  image_url := strings.format("{}/{}", img_url, img_name)
-  gw := GcpImageWait{ api: &api, image_url: image_url, img_name: img_name }
-  img := poll_until<GcpImageWait>(img_wait, interval, gcp_image_step, &gw)
-  vm_del_err := gcp_delete(&api, inst_url, strings.format("GCP DELETE builder VM {}", vm_name))
-  if img.state != PollDone {
-    img_del_err := gcp_delete(&api, image_url, strings.format("GCP DELETE image {}", img_name))
-    why := if img.state == PollTimedOut {
-      strings.format("GCP image {} did not become READY within {} (last: {})", img_name, describe_wait(img_wait), img.detail)
-    } else {
-      img.detail
+      // 2. Wait until the builder has run the provisioners and powered itself off.
+      iw := GcpInstanceWait{ api: &api, inst_url: inst_url, vm_name: vm_name }
+      prov := poll_until<GcpInstanceWait>(prov_wait, interval, gcp_instance_step, &iw)
+      if prov.state != PollDone {
+        del_err := gcp_delete(&api, inst_url, strings.format("GCP DELETE builder VM {}", vm_name))
+        why := if prov.state == PollTimedOut {
+          strings.format("builder VM {} did not finish provisioning within {} (last: {})", vm_name, describe_wait(prov_wait), prov.detail)
+        } else {
+          prov.detail
+        }
+        return gcp_failure(secrets[..], why, "the builder VM was deleted and no image was created", [del_err])
+      }
+
+      // 3. Image the stopped builder's boot disk.
+      img_url := strings.format("{}/compute/v1/projects/{}/global/images", ep_base, url_encode_form(recipe.vm.project))
+      src_disk := strings.format("projects/{}/zones/{}/disks/{}", recipe.vm.project, zone, vm_name)
+      img_b := strings.make_builder(256)
+      strings.push(&img_b, "{\"name\":")
+      push_json_str(&img_b, img_name)
+      strings.push(&img_b, ",\"sourceDisk\":")
+      push_json_str(&img_b, src_disk)
+      strings.push(&img_b, ",\"description\":\"Baked by draw (")
+      push_json_escaped(&img_b, recipe.recipe_hash)
+      strings.push(&img_b, ")\"}")
+      img_body := strings.text(&img_b)
+      resp := curl_request_pooled(api.pool, "POST", img_url, api.headers, img_body)
+      if !resp.ok {
+        del_err := gcp_delete(&api, inst_url, strings.format("GCP DELETE builder VM {}", vm_name))
+        return gcp_failure(secrets[..], strings.format("GCP create image HTTP {}: {}", resp.status, strings.trim(resp.body)), "the builder VM was deleted", [del_err])
+      }
+
+      // 4. Only a `READY` image is a result. The builder (and its disk) stays until then.
+      image_url := strings.format("{}/{}", img_url, img_name)
+      gw := GcpImageWait{ api: &api, image_url: image_url, img_name: img_name }
+      img := poll_until<GcpImageWait>(img_wait, interval, gcp_image_step, &gw)
+      vm_del_err := gcp_delete(&api, inst_url, strings.format("GCP DELETE builder VM {}", vm_name))
+      if img.state != PollDone {
+        img_del_err := gcp_delete(&api, image_url, strings.format("GCP DELETE image {}", img_name))
+        why := if img.state == PollTimedOut {
+          strings.format("GCP image {} did not become READY within {} (last: {})", img_name, describe_wait(img_wait), img.detail)
+        } else {
+          img.detail
+        }
+        return gcp_failure(secrets[..], why, "the builder VM and the image were deleted", [vm_del_err, img_del_err])
+      }
+
+      self_link := strings.format("projects/{}/global/images/{}", recipe.vm.project, img_name)
+      final := finalize_build(recipe, opts, .{
+        ok: true,
+        target: "gcp_image",
+        primary_tag: img_name,
+        artifact_id: self_link,
+        recipe_hash: recipe.recipe_hash,
+        context_hash: ctx_hash,
+        warning: if vm_del_err.len > 0 { scrub_secrets(strings.format("the builder VM was not deleted: {}", vm_del_err), secrets[..]) } else { "" },
+      })
+      if !final.ok {
+        if final.emitted_dcf_path.len > 0 {
+          _ = fs.remove(final.emitted_dcf_path) catch {}
+        }
+        return gcp_failure(secrets[..], final.error, strings.format("the image {} was deleted", img_name), [gcp_delete(&api, image_url, strings.format("GCP DELETE image {}", img_name))])
+      }
+      return final
     }
-    return gcp_failure(secrets[..], why, "the builder VM and the image were deleted", [vm_del_err, img_del_err])
   }
-
-  self_link := strings.format("projects/{}/global/images/{}", recipe.vm.project, img_name)
-  final := finalize_build(recipe, opts, .{
-    ok: true,
-    target: "gcp_image",
-    primary_tag: img_name,
-    artifact_id: self_link,
-    recipe_hash: recipe.recipe_hash,
-    context_hash: ctx_hash,
-    warning: if vm_del_err.len > 0 { scrub_secrets(strings.format("the builder VM was not deleted: {}", vm_del_err), secrets[..]) } else { "" },
-  })
-  if !final.ok {
-    if final.emitted_dcf_path.len > 0 {
-      _ = fs.remove(final.emitted_dcf_path) catch {}
-    }
-    return gcp_failure(secrets[..], final.error, strings.format("the image {} was deleted", img_name), [gcp_delete(&api, image_url, strings.format("GCP DELETE image {}", img_name))])
-  }
-  return final
 }
 
 pub fn build_vm_recipe(recipe: *const RecipeSpec, opts: *const BuildOptions) BuildResult in region {
   if !opts.dry_run {
     ferr := check_vm_file_provisioners(recipe)
-    if ferr.len > 0 {
-      return .{ ok: false, target: recipe.target, error: ferr }
-    }
+    if ferr.len > 0 { return .{ ok: false, target: recipe.target, error: ferr } }
   }
   script := render_vm_provision_script(recipe)
   ctx_hash := sha256_short_hex(script)

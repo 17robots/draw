@@ -37,19 +37,67 @@ pub fn run(args: []const str) i32 in region {
     ensure_draw_schemas()
   }
   return case cmd {
-    "init" => cmd_init(rest)
-    "import" => cmd_import(rest)
-    "validate" => cmd_validate(rest)
-    "render" => cmd_render(rest)
-    "build" => cmd_build(rest)
-    "bake" => cmd_bake(rest)
-    "sign" => cmd_sign(rest)
-    "verify" => cmd_verify(rest)
-    "sbom" => cmd_sbom(rest)
-    "prune" => cmd_prune(rest)
+    "init" => {
+      region cmd_mem(label: "draw.cmd.init", limit: 4 * 1024 * 1024, block: 64 * 1024) {
+        break cmd_init(rest)
+      }
+    }
+    "import" => {
+      region cmd_mem(label: "draw.cmd.import", limit: 64 * 1024 * 1024, block: 64 * 1024) {
+        break cmd_import(rest)
+      }
+    }
+    "validate" => {
+      region cmd_mem(label: "draw.cmd.validate", limit: 64 * 1024 * 1024, block: 64 * 1024) {
+        break cmd_validate(rest)
+      }
+    }
+    "render" => {
+      region cmd_mem(label: "draw.cmd.render", limit: 64 * 1024 * 1024, block: 64 * 1024) {
+        break cmd_render(rest)
+      }
+    }
+    "build" => {
+      region cmd_mem(label: "draw.cmd.build", limit: 256 * 1024 * 1024, block: 64 * 1024) {
+        break cmd_build(rest)
+      }
+    }
+    "bake" => {
+      region cmd_mem(label: "draw.cmd.bake", limit: 256 * 1024 * 1024, block: 64 * 1024) {
+        break cmd_bake(rest)
+      }
+    }
+    "sign" => {
+      region cmd_mem(label: "draw.cmd.sign", limit: 128 * 1024 * 1024, block: 64 * 1024) {
+        break cmd_sign(rest)
+      }
+    }
+    "verify" => {
+      region cmd_mem(label: "draw.cmd.verify", limit: 128 * 1024 * 1024, block: 64 * 1024) {
+        break cmd_verify(rest)
+      }
+    }
+    "sbom" => {
+      region cmd_mem(label: "draw.cmd.sbom", limit: 128 * 1024 * 1024, block: 64 * 1024) {
+        break cmd_sbom(rest)
+      }
+    }
+    "prune" => {
+      region cmd_mem(label: "draw.cmd.prune", limit: 64 * 1024 * 1024, block: 64 * 1024) {
+        break cmd_prune(rest)
+      }
+    }
     "watch" => cmd_watch(rest)
-    "inspect" => cmd_inspect(rest)
-    "history" => cmd_history(rest)
+    "inspect" => {
+      region cmd_mem(label: "draw.cmd.inspect", limit: 64 * 1024 * 1024, block: 64 * 1024) {
+        break cmd_inspect(rest)
+      }
+    }
+    "history" => {
+      region cmd_mem(label: "draw.cmd.history", limit: 64 * 1024 * 1024, block: 64 * 1024) {
+        break cmd_history(rest)
+      }
+    }
     _ => {
       console.eprintln("error: unknown command '{}'", cmd)
       print_usage()
@@ -190,9 +238,7 @@ fn validate_flags(cmd: str, args: []const str, bool_flags: []const str, val_flag
       continue
     }
     if in_str_list(val_flags, a) {
-      if i + 1 >= args.len {
-        return strings.format("draw {}: flag '{}' requires a value", cmd, a)
-      }
+      if i + 1 >= args.len { return strings.format("draw {}: flag '{}' requires a value", cmd, a) }
       i += 2
       continue
     }

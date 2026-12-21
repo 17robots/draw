@@ -4,7 +4,7 @@ use "std/process"
 use "./cli"
 
 fn main() i32 {
-  region {
+  region app(label: "draw.root") {
     args := process.arguments() catch { return 2 }
     return cli.run(args)
   }

@@ -91,7 +91,7 @@ fn cmd_import(args: []const str) i32 in region {
     console.eprintln("error: invalid --name '{}': only letters, digits, '.', '_' and '-' are allowed (cannot start with '.' or contain '..')", rname)
     return 2
   }
-  raw := fs.read_text(in_path) catch {
+  raw := fs.read_text_bounded(in_path, 4 * 1024 * 1024) catch {
     console.eprintln("error: cannot read '{}'", in_path)
     return 1
   }
@@ -295,7 +295,7 @@ fn cmd_bake(args: []const str) i32 in region {
   return 0
 }
 
-fn cmd_sign(args: []const str) i32 in region {
+fn cmd_sign(args: []const str) i32 in region out {
   if want_help(args) {
     console.println("usage: draw sign <image.dcf> [--key PATH] [--push] [--no-tls-verify]")
     return 0
@@ -387,8 +387,14 @@ fn cmd_sign(args: []const str) i32 in region {
     console.eprintln("error: failed to sign artifact '{}'", r.name)
     return 1
   }
-  empty_kp := core.SigningKeypair{}
-  kp := core.ensure_signing_key(kpath) catch empty_kp
+  pub_path: str = ""
+  region key_sec(label: "draw.cli.sign_key", limit: 64 * 1024, zero_on_exit: true) {
+    empty_kp := core.SigningKeypair{}
+    kp := core.ensure_signing_key(kpath) catch empty_kp
+    if kp.pub_path.len > 0 {
+      in out { pub_path = #clone(kp.pub_path) }
+    }
+  }
   prov_path := strings.format(".draw/{}.slsa.intoto.json", r.name)
   if push {
     perr := core.oci_session_push_attestation(&sess, tag, digest, sig_path)
@@ -415,9 +421,9 @@ fn cmd_sign(args: []const str) i32 in region {
     }
   }
   if fs.exists(prov_path) {
-    console.println("signed '{}' {} -> {} + {} (pubkey={})", r.name, digest, sig_path, prov_path, kp.pub_path)
+    console.println("signed '{}' {} -> {} + {} (pubkey={})", r.name, digest, sig_path, prov_path, pub_path)
   } else {
-    console.println("signed '{}' {} -> {} (pubkey={})", r.name, digest, sig_path, kp.pub_path)
+    console.println("signed '{}' {} -> {} (pubkey={})", r.name, digest, sig_path, pub_path)
   }
   return 0
 }
@@ -588,7 +594,7 @@ fn cmd_watch(args: []const str) i32 in region {
   once := kit.has_flag(args, "--once")
   opts := build_opts_from_args(args)
 
-  state_mem: region
+  state_mem := region(label: "draw.watch.state", limit: 4 * 1024 * 1024)
   ignore_cache := core.ContextIgnoreCache{}
   defer core.context_ignore_cache_clear(&ignore_cache)
   watcher := core.context_watcher_init(interval_ms)
@@ -635,7 +641,7 @@ fn cmd_watch(args: []const str) i32 in region {
     }
     first_tick = false
 
-    region tick_mem(block: 64 * 1024) {
+    region tick_mem(label: "draw.watch.tick", limit: 128 * 1024 * 1024, block: 64 * 1024) {
       cur_meta := fs.Metadata{}
       cur_meta_ok := true
       cur_meta = fs.metadata(path) catch {
@@ -828,7 +834,7 @@ fn cmd_history(args: []const str) i32 in region {
     console.eprintln("error: {}", ferr)
     return 2
   }
-  raw := fs.read_text(".draw/history.log") catch {
+  raw := fs.read_text_bounded(".draw/history.log", 16 * 1024 * 1024) catch {
     console.println("No builds recorded.")
     return 0
   }
