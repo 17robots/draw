@@ -41,7 +41,7 @@ jobs:
       - name: Install DCF
         env:
           GH_TOKEN: ${{ github.token }}
-          DCF_VERSION: 0.18.8
+          DCF_VERSION: 0.18.9
         run: |
           gh release download "v$DCF_VERSION" -R 17robots/dcf \
             -p "dcf-$DCF_VERSION-linux-x86_64.tar.gz" -D "$RUNNER_TEMP"
@@ -99,7 +99,7 @@ jobs:
       - name: Install DCF
         env:
           GH_TOKEN: ${{ github.token }}
-          DCF_VERSION: 0.18.8
+          DCF_VERSION: 0.18.9
         run: |
           gh release download "v$DCF_VERSION" -R 17robots/dcf \
             -p "dcf-$DCF_VERSION-macos-aarch64.tar.gz" -D "$RUNNER_TEMP"
