@@ -7,7 +7,7 @@
 //
 // Tests run one at a time, so changing the working directory affects no other test.
 
-use "heap/strings"
+use "core/strings"
 use "std/process"
 use "std/testing"
 

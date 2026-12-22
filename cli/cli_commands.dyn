@@ -2,7 +2,7 @@
 // `build`, `bake`, `sign`, `verify`, `watch`, `inspect`, `history`, `sbom`, `prune`).
 
 use "core/parse"
-use "heap/strings"
+use "core/strings"
 use "std/console"
 use "std/fs"
 use core "../core"
@@ -53,12 +53,13 @@ fn cmd_init(args: []const str) i32 in region {
     console.eprintln("error: unknown --target '{}' (expected oci, aws_ami, gcp_image, qemu, or do_image)", tgt)
     return 2
   }
-  body := case tgt {
-    "aws_ami" => "// Golden AWS EC2 worker AMI recipe (Podman + desk agent pre-baked)\nname = desk-worker-ami\ntarget = aws_ami\ntags = [\"desk-worker\"]\noutput_dcf = \"./generated/ami.dcf\"\n\nvm {\n  base_image = \"ami-0c55b159cbfafe1f0\"\n  region = us-east-1\n  instance_type = t3.small\n  disk_size = 20GB\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent, version = \"0.1.0\" }\n  { kind = shell, name = tune, inline = [\"sysctl -w net.ipv4.ip_forward=1\"] }\n]\n"
-    "gcp_image" => "// Golden GCP Compute worker image recipe (Podman + desk agent pre-baked)\nname = desk-worker-gcp\ntarget = gcp_image\ntags = [\"desk-worker\"]\noutput_dcf = \"./generated/gcp_image.dcf\"\n\nvm {\n  base_image = \"projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64\"\n  project = \"my-gcp-project\"\n  region = us-central1\n  zone = us-central1-a\n  instance_type = e2-small\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent, version = \"0.1.0\" }\n]\n"
-    "do_image" => "// Golden DigitalOcean custom image recipe: a local QEMU boot runs the provisioners, then draw flattens the\n// disk, uploads it to Spaces and imports it (needs `qemu-img`, `qemu-system-x86_64`, `genisoimage` or `mkisofs`,\n// and DIGITALOCEAN_TOKEN, SPACES_ACCESS_KEY_ID, SPACES_SECRET_ACCESS_KEY in the environment)\nname = desk-worker-do\ntarget = do_image\ntags = [\"desk-worker\"]\noutput_dcf = \"./generated/do_image.dcf\"\n\nvm {\n  base_image = \"./noble-server-cloudimg-amd64.img\"\n  boot = true\n  region = nyc3\n  spaces_bucket = \"my-images\"\n  distribution = \"Ubuntu\"\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent, version = \"0.1.0\" }\n]\n"
-    "qemu" => "// Local QEMU qcow2 golden VM recipe (needs `qemu-img` on PATH and an existing base_image)\nname = local-vm\ntarget = qemu\ntags = [\"local-vm\"]\noutput_dcf = \"./generated/vm.dcf\"\n\nvm {\n  base_image = \"./base-ubuntu.qcow2\"\n  disk_size = 10GB\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent }\n]\n"
-    _ => "// OCI container image recipe (add `stages { builder { ... } runtime { ... } }` for multi-stage builds)\nname = my-app\ntags = [\"localhost/my-app:v1\"]\nfrom = \"docker.io/library/alpine:3.20\"\nworkdir = /app\nenv { APP_ENV = prod }\nrun = [\"echo 'hello from draw' > /app/banner.txt\"]\nexpose = 8080\ncmd = \"cat /app/banner.txt\"\noutput_dcf = \"./generated/image.dcf\"\n"
+  body: str = ""
+  case tgt {
+    "aws_ami" => { body = "// Golden AWS EC2 worker AMI recipe (Podman + desk agent pre-baked)\nname = desk-worker-ami\ntarget = aws_ami\ntags = [\"desk-worker\"]\noutput_dcf = \"./generated/ami.dcf\"\n\nvm {\n  base_image = \"ami-0c55b159cbfafe1f0\"\n  region = us-east-1\n  instance_type = t3.small\n  disk_size = 20GB\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent, version = \"0.1.0\" }\n  { kind = shell, name = tune, inline = [\"sysctl -w net.ipv4.ip_forward=1\"] }\n]\n" }
+    "gcp_image" => { body = "// Golden GCP Compute worker image recipe (Podman + desk agent pre-baked)\nname = desk-worker-gcp\ntarget = gcp_image\ntags = [\"desk-worker\"]\noutput_dcf = \"./generated/gcp_image.dcf\"\n\nvm {\n  base_image = \"projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64\"\n  project = \"my-gcp-project\"\n  region = us-central1\n  zone = us-central1-a\n  instance_type = e2-small\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent, version = \"0.1.0\" }\n]\n" }
+    "do_image" => { body = "// Golden DigitalOcean custom image recipe: a local QEMU boot runs the provisioners, then draw flattens the\n// disk, uploads it to Spaces and imports it (needs `qemu-img`, `qemu-system-x86_64`, `genisoimage` or `mkisofs`,\n// and DIGITALOCEAN_TOKEN, SPACES_ACCESS_KEY_ID, SPACES_SECRET_ACCESS_KEY in the environment)\nname = desk-worker-do\ntarget = do_image\ntags = [\"desk-worker\"]\noutput_dcf = \"./generated/do_image.dcf\"\n\nvm {\n  base_image = \"./noble-server-cloudimg-amd64.img\"\n  boot = true\n  region = nyc3\n  spaces_bucket = \"my-images\"\n  distribution = \"Ubuntu\"\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent, version = \"0.1.0\" }\n]\n" }
+    "qemu" => { body = "// Local QEMU qcow2 golden VM recipe (needs `qemu-img` on PATH and an existing base_image)\nname = local-vm\ntarget = qemu\ntags = [\"local-vm\"]\noutput_dcf = \"./generated/vm.dcf\"\n\nvm {\n  base_image = \"./base-ubuntu.qcow2\"\n  disk_size = 10GB\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent }\n]\n" }
+    _ => { body = "// OCI container image recipe (add `stages { builder { ... } runtime { ... } }` for multi-stage builds)\nname = my-app\ntags = [\"localhost/my-app:v1\"]\nfrom = \"docker.io/library/alpine:3.20\"\nworkdir = /app\nenv { APP_ENV = prod }\nrun = [\"echo 'hello from draw' > /app/banner.txt\"]\nexpose = 8080\ncmd = \"cat /app/banner.txt\"\noutput_dcf = \"./generated/image.dcf\"\n" }
   }
   content := strings.format("//@schema {}\n{}", schema_path, body)
   fs.write_text(out_path, content) catch {
@@ -167,10 +168,11 @@ fn cmd_render(args: []const str) i32 in region {
   }
   if loaded.recipe.target == "oci" {
     opts := build_opts_from_args(args)
-    ctx_h := if kit.has_flag(args, "--no-context-hash") {
-      "0000000000000000"
+    ctx_h: str = ""
+    if kit.has_flag(args, "--no-context-hash") {
+      ctx_h = "0000000000000000"
     } else {
-      core.hash_context_dir_with_ignores(loaded.recipe.context, effective_emit_path(&loaded.recipe, &opts), loaded.recipe.ignore)
+      ctx_h = core.hash_context_dir_with_ignores(loaded.recipe.context, effective_emit_path(&loaded.recipe, &opts), loaded.recipe.ignore)
     }
     console.print("{}", core.render_containerfile(&loaded.recipe, ctx_h, &opts))
   } else {
@@ -218,12 +220,11 @@ fn cmd_build(args: []const str) i32 in region {
     console.eprintln("build failed: {}", res.error)
     return 1
   }
-  status_s := if opts.dry_run {
-    "dry-run"
+  status_s: str = "built"
+  if opts.dry_run {
+    status_s = "dry-run"
   } else if res.cached {
-    "cached (up-to-date)"
-  } else {
-    "built"
+    status_s = "cached (up-to-date)"
   }
   console.println("{}: {} [{}] -> {} (recipe={}, ctx={}, pushed={})", status_s, res.primary_tag, res.target, res.artifact_id, res.recipe_hash, res.context_hash, res.pushed)
   if res.emitted_dcf_path.len > 0 {
@@ -320,7 +321,12 @@ fn cmd_sign(args: []const str) i32 in region out {
     console.eprintln("error: draw sign signs OCI images; sign '{}' ({}) with `draw build --sign`", r.name, r.target)
     return 1
   }
-  tag := if r.tags.len > 0 { r.tags[0] } else { strings.format("localhost/{}:latest", r.name) }
+  tag: str = ""
+  if r.tags.len > 0 {
+    tag = r.tags[0]
+  } else {
+    tag = strings.format("localhost/{}:latest", r.name)
+  }
   push := kit.has_flag(args, "--push")
   tls_v := r.tls_verify && !kit.has_flag(args, "--no-tls-verify")
 
@@ -465,28 +471,28 @@ fn cmd_verify(args: []const str) i32 in region {
   want_prov := kit.has_flag(args, "--provenance")
   require_sbom := !kit.has_flag(args, "--skip-sbom")
   is_remote := !fs.exists(sig_path) && !looks_like_local_file_path(sig_path) && (strings.contains(sig_path, "/") || strings.contains(sig_path, ":"))
-  vr := if is_remote {
+  vr := core.VerifyResult{}
+  if is_remote {
     tls_v := !kit.has_flag(args, "--no-tls-verify")
-    break if want_prov {
-      core.verify_oci_provenance(sig_path, pub_arg, tls_v, require_sbom)
+    if want_prov {
+      vr = core.verify_oci_provenance(sig_path, pub_arg, tls_v, require_sbom)
     } else {
-      core.verify_oci_attestation(sig_path, pub_arg, tls_v, require_sbom)
+      vr = core.verify_oci_attestation(sig_path, pub_arg, tls_v, require_sbom)
     }
   } else if want_prov {
-    core.verify_slsa_provenance_file(sig_path, pub_arg, require_sbom)
+    vr = core.verify_slsa_provenance_file(sig_path, pub_arg, require_sbom)
   } else {
-    core.verify_signature_file(sig_path, pub_arg, require_sbom)
+    vr = core.verify_signature_file(sig_path, pub_arg, require_sbom)
   }
   if !vr.ok {
     console.eprintln("VERIFY FAILED: {}", vr.error)
     return 1
   }
-  sbom_s := if vr.sbom_skipped {
-    "skipped (--skip-sbom)"
+  sbom_s: str = "not checked"
+  if vr.sbom_skipped {
+    sbom_s = "skipped (--skip-sbom)"
   } else if vr.sbom_verified {
-    "SPDX SHA-256 verified"
-  } else {
-    "not checked"
+    sbom_s = "SPDX SHA-256 verified"
   }
   if vr.slsa_verified {
     console.println("VERIFIED (DSSE SLSA v1.0): {} [{}] digest={} (ed25519 ok, sbom={})", vr.artifact, vr.primary_tag, vr.digest, sbom_s)
@@ -644,9 +650,11 @@ fn cmd_watch(args: []const str) i32 in region {
     region tick_mem(label: "draw.watch.tick", limit: 128 * 1024 * 1024, block: 64 * 1024) {
       cur_meta := fs.Metadata{}
       cur_meta_ok := true
-      cur_meta = fs.metadata(path) catch {
-        cur_meta_ok = false
-        break fs.Metadata{}
+      for _ in 0..1 {
+        cur_meta = fs.metadata(path) catch {
+          cur_meta_ok = false
+          break
+        }
       }
 
       // Fast path: when the recipe file's stat metadata, imported `extend`/`use` / VM file
@@ -655,10 +663,9 @@ fn cmd_watch(args: []const str) i32 in region {
       if has_valid_recipe && has_recipe_meta && cur_meta_ok && meta_equal(&cur_meta, &last_recipe_meta) {
         cur_extra := extra_files_stat_sig(cached_extra_paths)
         if cur_extra == last_extra_sig {
-          cur_sig := if cached_is_oci {
-            core.context_stat_signature_cached(&ignore_cache, cached_context, cached_emit_path, cached_ignore)
-          } else {
-            ""
+          cur_sig: str = ""
+          if cached_is_oci {
+            cur_sig = core.context_stat_signature_cached(&ignore_cache, cached_context, cached_emit_path, cached_ignore)
           }
           if cur_sig == last_stat_sig {
             if once { return 0 }
@@ -700,15 +707,15 @@ fn cmd_watch(args: []const str) i32 in region {
       extra_paths := collect_watch_extra_paths(r)
       extra_sig := extra_files_stat_sig(extra_paths)
       is_oci := r.target == "oci"
-      stat_sig := if is_oci {
-        core.context_stat_signature_cached(&ignore_cache, r.context, emit_path, r.ignore)
-      } else {
-        ""
+      stat_sig: str = ""
+      if is_oci {
+        stat_sig = core.context_stat_signature_cached(&ignore_cache, r.context, emit_path, r.ignore)
       }
-      ctx_h := if is_oci {
-        core.hash_context_dir_with_ignores_cached(&ignore_cache, r.context, emit_path, r.ignore)
+      ctx_h: str = ""
+      if is_oci {
+        ctx_h = core.hash_context_dir_with_ignores_cached(&ignore_cache, r.context, emit_path, r.ignore)
       } else {
-        core.sha256_short_hex(core.render_vm_provision_script(r))
+        ctx_h = core.sha256_short_hex(core.render_vm_provision_script(r))
       }
       changed := r.recipe_hash != last_recipe_hash || ctx_h != last_ctx_hash
       if changed {
@@ -730,12 +737,11 @@ fn cmd_watch(args: []const str) i32 in region {
           console.eprintln("draw watch: build failed: {}", res.error)
           if once { return 1 }
         } else {
-          st := if opts.dry_run {
-            "dry-run"
+          st: str = "built"
+          if opts.dry_run {
+            st = "dry-run"
           } else if res.cached {
-            "up-to-date"
-          } else {
-            "built"
+            st = "up-to-date"
           }
           console.println("draw watch: {} {} -> {} (recipe={}, ctx={})", st, res.primary_tag, res.artifact_id, res.recipe_hash, res.context_hash)
           if res.emitted_dcf_path.len > 0 {
@@ -794,10 +800,11 @@ fn cmd_inspect(args: []const str) i32 in region {
   // give the same cache key, so pass the flags the image was built with.
   opts := build_opts_from_args(args)
   emit_p := effective_emit_path(r, &opts)
-  ctx_h := if r.target == "oci" {
-    core.hash_context_dir_with_ignores(r.context, emit_p, r.ignore)
+  ctx_h: str = ""
+  if r.target == "oci" {
+    ctx_h = core.hash_context_dir_with_ignores(r.context, emit_p, r.ignore)
   } else {
-    core.sha256_short_hex(core.render_vm_provision_script(r))
+    ctx_h = core.sha256_short_hex(core.render_vm_provision_script(r))
   }
   primary_tag := core.effective_tags(r, &opts)[0]
   console.println("Recipe:       {}", r.name)
@@ -877,20 +884,29 @@ fn cmd_sbom(args: []const str) i32 in region {
     return 1
   }
   r := &loaded.recipe
-  tag := if r.tags.len > 0 { r.tags[0] } else { strings.format("localhost/{}:latest", r.name) }
+  tag: str = ""
+  if r.tags.len > 0 {
+    tag = r.tags[0]
+  } else {
+    tag = strings.format("localhost/{}:latest", r.name)
+  }
   inspect_live := !kit.has_flag(args, "--no-inspect")
   cli := core.detect_oci_builder()
-  ctx_h := if r.target == "oci" && inspect_live { core.local_image_context_hash(cli, tag) } else { "" }
+  ctx_h: str = ""
+  if r.target == "oci" && inspect_live { ctx_h = core.local_image_context_hash(cli, tag) }
   if ctx_h.len == 0 {
     ctx_h = core.hash_context_dir_with_ignores(r.context, r.output_dcf, r.ignore)
   }
-  local_dig := if r.target == "oci" && inspect_live { core.resolve_local_image_digest(cli, tag) } else { "" }
+  local_dig: str = ""
+  if r.target == "oci" && inspect_live { local_dig = core.resolve_local_image_digest(cli, tag) }
+  art_id := r.recipe_hash
+  if local_dig.len > 0 { art_id = local_dig }
   res := core.BuildResult{
     ok: true,
     target: r.target,
     primary_tag: tag,
     image_digest: local_dig,
-    artifact_id: if local_dig.len > 0 { local_dig } else { r.recipe_hash },
+    artifact_id: art_id,
     recipe_hash: r.recipe_hash,
     context_hash: ctx_h,
   }
@@ -973,12 +989,11 @@ fn cmd_prune(args: []const str) i32 in region {
   }
   prune_imgs := kit.has_flag(args, "--images")
   pr := core.prune_draw_dir(".draw", keep, prune_imgs)
-  img_s := if !prune_imgs {
-    "skipped"
+  img_s: str = "none"
+  if !prune_imgs {
+    img_s = "skipped"
   } else if pr.images_pruned {
-    "pruned"
-  } else {
-    "none"
+    img_s = "pruned"
   }
   console.println("pruned .draw: removed {} scratch file(s), trimmed {} history line(s), images={}", pr.files_removed, pr.history_trimmed, img_s)
   return 0

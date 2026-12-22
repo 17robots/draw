@@ -1,7 +1,7 @@
 // Pure-Dyn static documentation site generator for Draw.
 // Usage: draw-site ROOT OUTPUT
 
-use "heap/strings"
+use "core/strings"
 use kitsite "../deps/kit/site"
 
 const Tagline: str = "A DCF-native container & golden VM image baker — replacing Dockerfiles and Packer with typed recipes, content-addressed caching, and SBOM provenance."

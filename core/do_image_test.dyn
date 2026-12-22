@@ -5,7 +5,7 @@
 // The qemu tools are shell stubs (`BuildOptions.vm_tool_path`); the DigitalOcean API and Spaces are
 // the in-process mock of cloud_test.dyn.
 
-use "heap/strings"
+use "core/strings"
 use "std/fs"
 use "std/time"
 use "std/testing"
@@ -111,14 +111,14 @@ fn spaces_reply(m: *MockCloud, method: str, path: str, body: str, head: str) Moc
 // Writes the stub qemu tools into `<dir>/bin`; the guest's serial console reports `serial_text`.
 fn do_stub_tools(dir: str, serial_text: str) str in region {
   bin := strings.format("{}/bin", dir)
-  _ = fs.make_directory_all(bin) catch {}
+  fs.make_directory_all(bin) catch {}
   qimg := strings.format("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}/qemu-img.log'\nfor a in \"$@\"; do last=\"$a\"; done\nif [ \"$1\" = convert ]; then printf 'QFI\\373flat-disk-0123456789abcdef' > \"$last\"; else printf 'QFI\\373stub-overlay' > \"$last\"; fi\n", dir)
   testing.expect(write_stub_tool(strings.format("{}/qemu-img", bin), qimg), "stub qemu-img written")
   iso := "#!/bin/sh\nwhile [ $# -gt 0 ]; do if [ \"$1\" = -output ]; then o=\"$2\"; fi; shift; done\nprintf iso > \"$o\"\n"
   testing.expect(write_stub_tool(strings.format("{}/genisoimage", bin), iso), "stub genisoimage written")
   qsys := strings.format("#!/bin/sh\nwhile [ $# -gt 0 ]; do if [ \"$1\" = -serial ]; then s=\"${{2#file:}}\"; fi; shift; done\nprintf '%s\\n' '{}' > \"$s\"\n", serial_text)
   testing.expect(write_stub_tool(strings.format("{}/qemu-system-x86_64", bin), qsys), "stub qemu-system-x86_64 written")
-  _ = fs.write_text(strings.format("{}/base.qcow2", dir), "QFI\xfbbase") catch {}
+  fs.write_text(strings.format("{}/base.qcow2", dir), "QFI\xfbbase") catch {}
   return bin
 }
 
@@ -152,7 +152,7 @@ fn run_do(sc: *Scratch, scenario: str, wait: i64, part_size: u64, extra: str, se
     if !fs.exists(dir) { break }
     dir = strings.format("{}/{}-{}", sc.dir, scenario, n)
   }
-  _ = fs.make_directory_all(dir) catch {}
+  fs.make_directory_all(dir) catch {}
   bin := do_stub_tools(dir, serial_text)
   m := #alloc(MockCloud)
   t := mock_start(scenario, m)

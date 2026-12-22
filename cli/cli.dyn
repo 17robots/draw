@@ -2,7 +2,7 @@
 // Entry point, command dispatch, usage/completions, schema installation, and CLI flag helpers.
 
 use "core/parse"
-use "heap/strings"
+use "core/strings"
 use "std/console"
 use core "../core"
 use kit "../deps/kit"
@@ -36,72 +36,72 @@ pub fn run(args: []const str) i32 in region {
   if !want_help(rest) {
     ensure_draw_schemas()
   }
-  return case cmd {
+  case cmd {
     "init" => {
       region cmd_mem(label: "draw.cmd.init", limit: 4 * 1024 * 1024, block: 64 * 1024) {
-        break cmd_init(rest)
+        return cmd_init(rest)
       }
     }
     "import" => {
       region cmd_mem(label: "draw.cmd.import", limit: 64 * 1024 * 1024, block: 64 * 1024) {
-        break cmd_import(rest)
+        return cmd_import(rest)
       }
     }
     "validate" => {
       region cmd_mem(label: "draw.cmd.validate", limit: 64 * 1024 * 1024, block: 64 * 1024) {
-        break cmd_validate(rest)
+        return cmd_validate(rest)
       }
     }
     "render" => {
       region cmd_mem(label: "draw.cmd.render", limit: 64 * 1024 * 1024, block: 64 * 1024) {
-        break cmd_render(rest)
+        return cmd_render(rest)
       }
     }
     "build" => {
       region cmd_mem(label: "draw.cmd.build", limit: 256 * 1024 * 1024, block: 64 * 1024) {
-        break cmd_build(rest)
+        return cmd_build(rest)
       }
     }
     "bake" => {
       region cmd_mem(label: "draw.cmd.bake", limit: 256 * 1024 * 1024, block: 64 * 1024) {
-        break cmd_bake(rest)
+        return cmd_bake(rest)
       }
     }
     "sign" => {
       region cmd_mem(label: "draw.cmd.sign", limit: 128 * 1024 * 1024, block: 64 * 1024) {
-        break cmd_sign(rest)
+        return cmd_sign(rest)
       }
     }
     "verify" => {
       region cmd_mem(label: "draw.cmd.verify", limit: 128 * 1024 * 1024, block: 64 * 1024) {
-        break cmd_verify(rest)
+        return cmd_verify(rest)
       }
     }
     "sbom" => {
       region cmd_mem(label: "draw.cmd.sbom", limit: 128 * 1024 * 1024, block: 64 * 1024) {
-        break cmd_sbom(rest)
+        return cmd_sbom(rest)
       }
     }
     "prune" => {
       region cmd_mem(label: "draw.cmd.prune", limit: 64 * 1024 * 1024, block: 64 * 1024) {
-        break cmd_prune(rest)
+        return cmd_prune(rest)
       }
     }
-    "watch" => cmd_watch(rest)
+    "watch" => { return cmd_watch(rest) }
     "inspect" => {
       region cmd_mem(label: "draw.cmd.inspect", limit: 64 * 1024 * 1024, block: 64 * 1024) {
-        break cmd_inspect(rest)
+        return cmd_inspect(rest)
       }
     }
     "history" => {
       region cmd_mem(label: "draw.cmd.history", limit: 64 * 1024 * 1024, block: 64 * 1024) {
-        break cmd_history(rest)
+        return cmd_history(rest)
       }
     }
     _ => {
       console.eprintln("error: unknown command '{}'", cmd)
       print_usage()
-      break 2
+      return 2
     }
   }
 }
@@ -249,7 +249,8 @@ fn validate_flags(cmd: str, args: []const str, bool_flags: []const str, val_flag
 
 fn flag_or(args: []const str, flag: str, fallback: str) str {
   v := kit.find_flag(args, flag)
-  return if v.len > 0 { v } else { fallback }
+  if v.len > 0 { return v }
+  return fallback
 }
 
 fn is_value_flag(arg: str) bool {
@@ -337,7 +338,8 @@ fn collect_cli_secrets(args: []const str) []str in region {
 // them so the cache key `inspect` reports matches the one `build` uses for the same flags.
 fn build_opts_from_args(args: []const str) core.BuildOptions in region {
   to_s := kit.find_flag(args, "--timeout")
-  to_v := if to_s.len > 0 { parse.value<i64>(to_s) catch 0 } else { 0 }
+  to_v: i64 = 0
+  if to_s.len > 0 { to_v = parse.value<i64>(to_s) catch 0 }
   return .{
     cli_args: collect_cli_args(args),
     cli_secrets: collect_cli_secrets(args),

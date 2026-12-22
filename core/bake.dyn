@@ -3,7 +3,7 @@
 // targets concurrently with `posix.spawn`, inheriting shared args/platforms/cache/push.
 
 use atomic "core/sync/atomic"
-use "heap/strings"
+use "core/strings"
 use "std/fs"
 use "std/thread/posix"
 use dcf "../deps/dcf"
@@ -278,15 +278,24 @@ pub fn bake_artifact_stem(recipe_name: str, target_name: str) str in region {
   for i in 0..recipe_name.len {
     c := recipe_name[i]
     ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
-    strings.push_byte(&b, if ok { c } else { '_' })
+    ch: u8 = '_'
+    if ok { ch = c }
+    strings.push_byte(&b, ch)
   }
   strings.push_byte(&b, '.')
   for i in 0..target_name.len {
     c := target_name[i]
     ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
-    strings.push_byte(&b, if ok { c } else { '_' })
+    ch: u8 = '_'
+    if ok { ch = c }
+    strings.push_byte(&b, ch)
   }
   return strings.text(&b)
+}
+
+fn resolve_bake_out(base_dir: str, out_dcf: str) str in region {
+  if out_dcf.len == 0 { return "" }
+  return join_path(base_dir, out_dcf)
 }
 
 fn bake_run_target(ctx: *BakeWorkerCtx) {
@@ -318,19 +327,20 @@ fn bake_run_target(ctx: *BakeWorkerCtx) {
       ak += 1
     }
 
-    plats := if ctx.base_opts.cli_platforms.len > 0 {
-      ctx.base_opts.cli_platforms
+    plats := b.platforms
+    if ctx.base_opts.cli_platforms.len > 0 {
+      plats = ctx.base_opts.cli_platforms
     } else if t.platforms.len > 0 {
-      t.platforms
-    } else {
-      b.platforms
+      plats = t.platforms
     }
 
     c_from := merge_str_slices(merge_str_slices(b.cache_from, t.cache_from), ctx.base_opts.cli_cache_from)
     c_to := merge_str_slices(merge_str_slices(b.cache_to, t.cache_to), ctx.base_opts.cli_cache_to)
 
-    push_flag := ctx.base_opts.force_push || if t.has_push { t.push } else { b.push }
-    bake_out := if t.output_dcf.len > 0 { join_path(b.base_dir, t.output_dcf) } else { "" }
+    target_push := b.push
+    if t.has_push { target_push = t.push }
+    push_flag := ctx.base_opts.force_push || target_push
+    bake_out := resolve_bake_out(b.base_dir, t.output_dcf)
 
     opts := BuildOptions{
       cli_args: merged_args,
@@ -413,7 +423,8 @@ pub fn run_bake(bake: *const BakeSpec, selected: []const str, opts: *const Build
           bake_run_target(&ctxs[0])
         }
       } else {
-        n_workers := if wn > MaxBakeWorkers { MaxBakeWorkers } else { wn }
+        n_workers := wn
+        if wn > MaxBakeWorkers { n_workers = MaxBakeWorkers }
         pool := #alloc(BakeWavePool)
         pool.* = .{ ctxs: ctxs, next: atomic.atomic_usize(0) }
         helpers := n_workers - 1
@@ -426,7 +437,7 @@ pub fn run_bake(bake: *const BakeSpec, selected: []const str, opts: *const Build
         bake_pool_worker(pool)
         for i in 0..helpers {
           if threads[i] != nil {
-            _ = posix.join(threads[i]) catch {}
+            posix.join(threads[i]) catch {}
           }
         }
       }

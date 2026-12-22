@@ -1,8 +1,8 @@
 // Regression tests covering security, correctness, concurrency, memory, and usability fixes.
 
 use "core/crypto/ed25519"
-use "heap/encoding/base64"
-use "heap/strings"
+use "core/encoding/base64"
+use "core/strings"
 use "std/fs"
 use "std/testing"
 use "std/time"
@@ -237,7 +237,7 @@ fn test_signature_cleartext_tamper_dsse_multi_sig_and_nonregular_sbom() {
     testing.expect(!v_wrong.ok, "untrusted key still rejected in multi-sig DSSE")
 
     // check_signed_sbom rejects non-regular files (e.g. a directory path).
-    _ = fs.make_directory_all("not-a-file") catch {}
+    fs.make_directory_all("not-a-file") catch {}
     verified := false
     skipped := false
     err := check_signed_sbom("not-a-file", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", true, nil, &verified, &skipped)
@@ -249,8 +249,8 @@ fn test_context_exclude_escape_glob_and_split_cmd() {
   region {
     sc := scratch_enter("draw-ctx-excl")
     defer scratch_leave(&sc)
-    _ = fs.make_directory_all("sub") catch {}
-    _ = fs.make_directory_all("other") catch {}
+    fs.make_directory_all("sub") catch {}
+    fs.make_directory_all("other") catch {}
 
     // Output DCF outside context_dir must return "" (never exclude an unrelated relative path).
     testing.expect(context_relative_exclude("sub", "other/out.dcf") == "", "sibling path not excluded")
@@ -259,7 +259,7 @@ fn test_context_exclude_escape_glob_and_split_cmd() {
     testing.expect(context_relative_exclude(sc.dir, "./sub/out.dcf") == "sub/out.dcf", "mixed abs ctx + rel exclude")
     testing.expect(context_relative_exclude(".", strings.format("{}/sub/out.dcf", sc.dir)) == "sub/out.dcf", "mixed rel ctx + abs exclude")
     // Symlinked context_dir alias (models macOS /var -> /private/var).
-    _ = fs.symbolic_link("sub", "sub-link") catch {}
+    fs.symbolic_link("sub", "sub-link") catch {}
     testing.expect(context_relative_exclude("sub-link", "sub/out.dcf") == "out.dcf", "symlinked ctx matches real exclude")
     testing.expect(context_relative_exclude("sub", "sub-link/out.dcf") == "out.dcf", "real ctx matches symlinked exclude")
 
@@ -318,12 +318,12 @@ fn test_vm_provisioner_escaping_missing_file_and_spdx_format() {
     testing.expect(!contains(sbom, strings.format("\"checksumValue\":\"{}\"", oci_r.recipe.recipe_hash)), "checksumValue is full 64-hex SHA256, not 16-hex short hash")
 
     // prune_draw_dir removes .Containerfile.dockerignore, *-seed/, *-seed.iso, *-serial.log, *.partial.
-    _ = fs.make_directory_all(".draw/myvm-seed") catch {}
-    _ = fs.write_text(".draw/myvm-seed/user-data", "cloud-config") catch {}
-    _ = fs.write_text(".draw/app.Containerfile.dockerignore", ".git\n") catch {}
-    _ = fs.write_text(".draw/myvm-seed.iso", "iso") catch {}
-    _ = fs.write_text(".draw/myvm-serial.log", "log") catch {}
-    _ = fs.write_text(".draw/disk.qcow2.partial", "partial") catch {}
+    fs.make_directory_all(".draw/myvm-seed") catch {}
+    fs.write_text(".draw/myvm-seed/user-data", "cloud-config") catch {}
+    fs.write_text(".draw/app.Containerfile.dockerignore", ".git\n") catch {}
+    fs.write_text(".draw/myvm-seed.iso", "iso") catch {}
+    fs.write_text(".draw/myvm-serial.log", "log") catch {}
+    fs.write_text(".draw/disk.qcow2.partial", "partial") catch {}
     pr := prune_draw_dir(".draw", 10, false)
     testing.expect(pr.files_removed >= 5, "all temporary draw artifacts pruned")
     testing.expect(!fs.exists(".draw/myvm-seed"), "seed dir pruned")
@@ -362,7 +362,7 @@ fn test_bake_loader_gcp_name_and_spaces_helpers() {
     defer scratch_leave(&sc)
 
     // Bake supports DCF `extend` via fs_loader_fn.
-    _ = fs.write_text("base.dcf", "name = demo-bake\ntargets {\n  a { recipe = \"a.dcf\" }\n}\n") catch {}
+    fs.write_text("base.dcf", "name = demo-bake\ntargets {\n  a { recipe = \"a.dcf\" }\n}\n") catch {}
     bake_src := "extend \"base.dcf\"\ntargets {\n  b { recipe = \"b.dcf\", depends_on = [\"a\"] }\n}\n"
     b := parse_bake_source(bake_src, "bake.dcf")
     testing.expect(b.ok, b.error)
@@ -393,14 +393,14 @@ fn test_qemu_explicit_disk_size_resizes_disk() {
     sc := scratch_enter("draw-qemu-resize")
     defer scratch_leave(&sc)
     dir := sc.dir
-    _ = fs.make_directory_all(strings.format("{}/bin", dir)) catch {}
+    fs.make_directory_all(strings.format("{}/bin", dir)) catch {}
     log := strings.format("{}/qemu-img.log", dir)
     // Append-mode stub so both `create` and `resize` invocations are recorded.
     stub := strings.format("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = create ]; then\n  for a in \"$@\"; do last=\"$a\"; done\n  printf 'QFI\\373stub-overlay' > \"$last\"\nfi\n", log)
     testing.expect(write_stub_tool(strings.format("{}/bin/qemu-img", dir), stub), "stub written")
     base := strings.format("{}/base.qcow2", dir)
     out := strings.format("{}/disk.qcow2", dir)
-    _ = fs.write_text(base, "QFI\xfbbase") catch {}
+    fs.write_text(base, "QFI\xfbbase") catch {}
 
     r := qemu_recipe("qemu-sz", base, out, ", disk_size = 40GiB")
     testing.expect(r.vm.disk_size_explicit, "explicit disk_size tracked")

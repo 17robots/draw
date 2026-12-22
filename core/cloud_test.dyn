@@ -5,8 +5,8 @@
 // shortens the waits with `BuildOptions.cloud_poll_interval` / `cloud_wait`.
 
 use "core/slice"
-use "heap/encoding/base64"
-use "heap/strings"
+use "core/encoding/base64"
+use "core/strings"
 use "std/fs"
 use net "std/net"
 use socket "std/net/socket"
@@ -40,7 +40,8 @@ struct MockCloud {
 fn mock_log_append(m: *MockCloud, s: str) {
   if m.log_len >= m.log_buf.len { return }
   avail := m.log_buf.len - m.log_len
-  n := if s.len < avail { s.len } else { avail }
+  n := avail
+  if s.len < avail { n = s.len }
   _ = slice.copy(m.log_buf[m.log_len..m.log_len + n], s[..n])
   m.log_len += n
 }
@@ -242,14 +243,15 @@ fn mock_handle(m: *MockCloud, conn: *net.Connection) bool in region {
     return true
   }
   mock_log_append(m, strings.format("{} {} {}\n", method, path, body))
-  reply := if strings.starts_with(path, "/v2/") {
-    do_api_reply(m, method, path, body, req[..head_end])
+  reply := MockReply{}
+  if strings.starts_with(path, "/v2/") {
+    reply = do_api_reply(m, method, path, body, req[..head_end])
   } else if strings.starts_with(path, "/mock-bucket/") {
-    spaces_reply(m, method, path, body, req[..head_end])
+    reply = spaces_reply(m, method, path, body, req[..head_end])
   } else if strings.starts_with(path, "/compute/") {
-    gcp_reply(m, method, path)
+    reply = gcp_reply(m, method, path)
   } else {
-    aws_reply(m, body)
+    reply = aws_reply(m, body)
   }
   if reply.drop { return false }
   net.connection_write(conn, strings.format("HTTP/1.1 {} Mock\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n{}", reply.status, reply.body.len, reply.headers, reply.body)) catch {}
@@ -281,7 +283,7 @@ fn mock_start(scenario: str, m: *MockCloud) *posix.Thread in region {
   }
   m.* = .{
     scenario: scenario,
-    listener: listener,
+    listener: #take(&listener),
     port: (#cast(u16, bound.bytes[2]) << 8) | #cast(u16, bound.bytes[3]),
     log_buf: #alloc([]u8, 512 * 1024),
     storage: #alloc([]u8, 4 * 1024 * 1024),
@@ -296,7 +298,7 @@ fn mock_start(scenario: str, m: *MockCloud) *posix.Thread in region {
 // Stops the mock and returns its request log (copied into the active region).
 fn mock_stop(m: *MockCloud, t: *posix.Thread) str in region out {
   _ = curl_request("GET", strings.format("http://127.0.0.1:{}/__stop", m.port), [], "")
-  _ = posix.join(t) catch {}
+  posix.join(t) catch {}
   log := #clone(mock_log_text(m))
   net.listener_close(&m.listener)
   return log
@@ -321,10 +323,11 @@ fn fast_cloud_opts(wait: i64) BuildOptions {
 const CloudTestDir: str = "cloud-out"
 
 fn cloud_recipe(name: str, target: str, port: u16) RecipeSpec in region {
-  vm := if target == "gcp_image" {
-    strings.format("base_image = \"projects/debian-cloud/global/images/family/debian-12\", project = \"mock-proj\", zone = us-central1-a, endpoint = \"http://127.0.0.1:{}\"", port)
+  vm: str = ""
+  if target == "gcp_image" {
+    vm = strings.format("base_image = \"projects/debian-cloud/global/images/family/debian-12\", project = \"mock-proj\", zone = us-central1-a, endpoint = \"http://127.0.0.1:{}\"", port)
   } else {
-    strings.format("base_image = \"ami-base1\", region = us-east-1, endpoint = \"http://127.0.0.1:{}/\"", port)
+    vm = strings.format("base_image = \"ami-base1\", region = us-east-1, endpoint = \"http://127.0.0.1:{}/\"", port)
   }
   src := strings.format("name = {}\ntarget = {}\ntags = [\"worker\"]\noutput_dcf = \"{}/{}.dcf\"\nvm {{ {} }}\nprovisioners = [\"echo baked\"]\n", name, target, CloudTestDir, name, vm)
   loaded := parse_recipe_source(src, "cloud.dcf")
@@ -341,7 +344,7 @@ struct CloudRun {
 
 // Builds `target` against a mock cloud playing `scenario`.
 fn run_cloud(target: str, scenario: str, wait: i64) CloudRun in region {
-  _ = fs.make_directory_all(CloudTestDir) catch {}
+  fs.make_directory_all(CloudTestDir) catch {}
   m := #alloc(MockCloud)
   t := mock_start(scenario, m)
   testing.expect(t != nil, "mock cloud started")

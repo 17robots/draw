@@ -3,7 +3,7 @@
 // DCF a build would write is returned for the CLI to print instead. Only an explicit `--emit-dcf
 // PATH` is written. (draw <= v0.11.3 overwrote `output_dcf` with `ARTIFACT_ID = "dry-run-..."`.)
 
-use "heap/strings"
+use "core/strings"
 use "std/fs"
 use "std/testing"
 
@@ -16,9 +16,9 @@ fn dry_dir() str in region {
 }
 
 fn dry_setup() in region {
-  _ = fs.make_directory_all(strings.format("{}/ctx", dry_dir())) catch {}
-  _ = fs.make_directory_all(strings.format("{}/out", dry_dir())) catch {}
-  _ = fs.write_text(strings.format("{}/ctx/app.txt", dry_dir()), "hello\n") catch {}
+  fs.make_directory_all(strings.format("{}/ctx", dry_dir())) catch {}
+  fs.make_directory_all(strings.format("{}/out", dry_dir())) catch {}
+  fs.write_text(strings.format("{}/ctx/app.txt", dry_dir()), "hello\n") catch {}
 }
 
 // The recipe source for `target`, with `output_dcf` at `<dry_dir>/out/<name>.dcf`.
@@ -27,11 +27,12 @@ fn dry_recipe_src(name: str, target: str) str in region {
   if target == "oci" {
     return strings.format("name = {}\ntags = [\"localhost/{}:v1\"]\nfrom = \"docker.io/library/alpine:3.20\"\ncontext = \"{}/ctx\"\nsign = true\noutput_dcf = \"{}\"\n", name, name, dry_dir(), out)
   }
-  vm := case target {
-    "gcp_image" => "base_image = \"projects/debian-cloud/global/images/family/debian-12\", project = \"p\", zone = us-central1-a, endpoint = \"http://127.0.0.1:1\""
-    "qemu" => strings.format("base_image = \"{}/missing-base.qcow2\", output_path = \"{}/out/{}.qcow2\"", dry_dir(), dry_dir(), name)
-    "do_image" => strings.format("base_image = \"{}/missing-base.qcow2\", boot = true, region = nyc3, spaces_bucket = \"b\", output_path = \"{}/out/{}.qcow2\", endpoint = \"http://127.0.0.1:1\", spaces_endpoint = \"http://127.0.0.1:1\"", dry_dir(), dry_dir(), name)
-    _ => "base_image = \"ami-base1\", region = us-east-1, endpoint = \"http://127.0.0.1:1/\""
+  vm: str = ""
+  case target {
+    "gcp_image" => { vm = "base_image = \"projects/debian-cloud/global/images/family/debian-12\", project = \"p\", zone = us-central1-a, endpoint = \"http://127.0.0.1:1\"" }
+    "qemu" => { vm = strings.format("base_image = \"{}/missing-base.qcow2\", output_path = \"{}/out/{}.qcow2\"", dry_dir(), dry_dir(), name) }
+    "do_image" => { vm = strings.format("base_image = \"{}/missing-base.qcow2\", boot = true, region = nyc3, spaces_bucket = \"b\", output_path = \"{}/out/{}.qcow2\", endpoint = \"http://127.0.0.1:1\", spaces_endpoint = \"http://127.0.0.1:1\"", dry_dir(), dry_dir(), name) }
+    _ => { vm = "base_image = \"ami-base1\", region = us-east-1, endpoint = \"http://127.0.0.1:1/\"" }
   }
   return strings.format("name = {}\ntarget = {}\nsign = true\noutput_dcf = \"{}\"\nvm {{ {} }}\nprovisioners = [\"echo baked\"]\n", name, target, out, vm)
 }
@@ -62,13 +63,14 @@ fn test_dry_run_leaves_existing_output_dcf_untouched_for_every_target() {
         loaded := parse_recipe_source(dry_recipe_src(name, target), "dry.dcf")
         testing.expect(loaded.ok, loaded.error)
         handoff := loaded.recipe.output_dcf
-        _ = fs.write_text(handoff, RealHandoff) catch {}
+        fs.write_text(handoff, RealHandoff) catch {}
         opts := BuildOptions{ dry_run: true }
-        res := if target == "oci" {
-          build_oci_recipe(&loaded.recipe, &opts)
+        res := BuildResult{}
+        if target == "oci" {
+          res = build_oci_recipe(&loaded.recipe, &opts)
         } else {
           // No cloud credentials, no qemu tools and no base image: a dry run needs none of them.
-          build_vm_recipe(&loaded.recipe, &opts)
+          res = build_vm_recipe(&loaded.recipe, &opts)
         }
         expect_dry_result(&res, name, handoff)
         testing.expect(contains(res.dry_run_dcf, strings.format("TARGET = \"{}\"", target)), res.dry_run_dcf)
@@ -92,13 +94,14 @@ fn test_dry_run_writes_only_an_explicit_emit_dcf_path() {
         name := strings.format("dry-emit-{}", target)
         loaded := parse_recipe_source(dry_recipe_src(name, target), "dry.dcf")
         testing.expect(loaded.ok, loaded.error)
-        _ = fs.write_text(loaded.recipe.output_dcf, RealHandoff) catch {}
+        fs.write_text(loaded.recipe.output_dcf, RealHandoff) catch {}
         explicit := strings.format("{}/out/{}-explicit.dcf", dry_dir(), name)
         opts := BuildOptions{ dry_run: true, emit_dcf_override: explicit }
-        res := if target == "oci" {
-          build_oci_recipe(&loaded.recipe, &opts)
+        res := BuildResult{}
+        if target == "oci" {
+          res = build_oci_recipe(&loaded.recipe, &opts)
         } else {
-          build_vm_recipe(&loaded.recipe, &opts)
+          res = build_vm_recipe(&loaded.recipe, &opts)
         }
         testing.expect(res.ok, res.error)
         testing.expect(read_text(loaded.recipe.output_dcf) == RealHandoff, "the recipe's output_dcf is untouched")
@@ -117,14 +120,14 @@ fn test_bake_dry_run_leaves_target_and_recipe_output_dcf_untouched() {
     dry_setup()
 
     // `app` writes the bake target's own output_dcf; `ami`, `gce` and `vm` write their recipes'.
-    _ = fs.write_text(strings.format("{}/app.dcf", dry_dir()), dry_recipe_src("bake-app", "oci")) catch {}
-    _ = fs.write_text(strings.format("{}/ami.dcf", dry_dir()), dry_recipe_src("bake-ami", "aws_ami")) catch {}
-    _ = fs.write_text(strings.format("{}/gce.dcf", dry_dir()), dry_recipe_src("bake-gce", "gcp_image")) catch {}
-    _ = fs.write_text(strings.format("{}/vm.dcf", dry_dir()), dry_recipe_src("bake-vm", "qemu")) catch {}
+    fs.write_text(strings.format("{}/app.dcf", dry_dir()), dry_recipe_src("bake-app", "oci")) catch {}
+    fs.write_text(strings.format("{}/ami.dcf", dry_dir()), dry_recipe_src("bake-ami", "aws_ami")) catch {}
+    fs.write_text(strings.format("{}/gce.dcf", dry_dir()), dry_recipe_src("bake-gce", "gcp_image")) catch {}
+    fs.write_text(strings.format("{}/vm.dcf", dry_dir()), dry_recipe_src("bake-vm", "qemu")) catch {}
     target_out := strings.format("{}/out/bake-target.dcf", dry_dir())
     bake_src := "name = dry-bake\ntargets {\n  app {\n    recipe = \"./app.dcf\"\n    output_dcf = \"./out/bake-target.dcf\"\n  }\n  ami {\n    recipe = \"./ami.dcf\"\n    depends_on = app\n  }\n  gce {\n    recipe = \"./gce.dcf\"\n  }\n  vm {\n    recipe = \"./vm.dcf\"\n  }\n}\n"
     bake_path := strings.format("{}/bake.dcf", dry_dir())
-    _ = fs.write_text(bake_path, bake_src) catch {}
+    fs.write_text(bake_path, bake_src) catch {}
     handoffs: [4]str = [
       target_out,
       strings.format("{}/out/bake-ami.dcf", dry_dir()),
@@ -132,9 +135,9 @@ fn test_bake_dry_run_leaves_target_and_recipe_output_dcf_untouched() {
       strings.format("{}/out/bake-vm.dcf", dry_dir()),
     ]
     for h in handoffs {
-      _ = fs.write_text(h, RealHandoff) catch {}
+      fs.write_text(h, RealHandoff) catch {}
     }
-    _ = fs.write_text(strings.format("{}/out/bake-app.dcf", dry_dir()), RealHandoff) catch {}
+    fs.write_text(strings.format("{}/out/bake-app.dcf", dry_dir()), RealHandoff) catch {}
 
     loaded := load_bake_file(bake_path)
     testing.expect(loaded.ok, loaded.error)

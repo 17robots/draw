@@ -10,9 +10,9 @@ use "core/crypto/sha256"
 use "core/io"
 use "core/parse"
 use "core/slice"
-use "heap/encoding/base64"
-use json "heap/encoding/json"
-use "heap/strings"
+use "core/encoding/base64"
+use json "core/encoding/json"
+use "core/strings"
 use "std/fs"
 use "std/net/http"
 use "std/process"
@@ -26,7 +26,7 @@ struct HttpResp {
 }
 
 fn write_private_text(path: str, text: str) !io.IoErr {
-  _ = fs.remove(path) catch {}
+  fs.remove(path) catch {}
   f := try fs.create_private(path)
   defer fs.close(&f)
   try io.write_str(fs.writer(&f), text)
@@ -88,7 +88,8 @@ pub fn render_vm_provision_script(recipe: *const RecipeSpec) str in region out {
 
   for i in 0..recipe.provisioners.len {
     p := &recipe.provisioners[i]
-    label := if p.name.len > 0 { p.name } else { p.kind }
+    label := p.kind
+    if p.name.len > 0 { label = p.name }
     strings.push_format(&b, "echo '==> [draw provisioner {}/{}] ", i + 1, recipe.provisioners.len)
     strings.push(&b, sh_escape_sq(label))
     strings.push(&b, "'\n")
@@ -115,7 +116,8 @@ pub fn render_vm_provision_script(recipe: *const RecipeSpec) str in region out {
         strings.push(&b, "mkdir -p /etc/containers && printf 'unqualified-search-registries = [\"docker.io\"]\\n' > /etc/containers/registries.conf\n")
       }
       "desk_agent" => {
-        ver := if p.version.len > 0 { p.version } else { "latest" }
+        ver: str = "latest"
+        if p.version.len > 0 { ver = p.version }
         region scratch(from: &out, label: "draw.vm.desk_agent") {
           q_ver := sh_escape_sq(ver)
           in out {
@@ -218,10 +220,11 @@ fn extract_path_from_url(url: str) str {
 // reusing `pool` keep-alive connections when provided.
 fn curl_request_pooled(pool: *http.ClientPool, method: str, url: str, headers: []const KvPair, body: str) HttpResp in region {
   stack_hdrs: [8]http.Header
-  hdr_slice := if headers.len <= stack_hdrs.len {
-    stack_hdrs[..headers.len]
+  hdr_slice: []http.Header
+  if headers.len <= stack_hdrs.len {
+    hdr_slice = stack_hdrs[..headers.len]
   } else {
-    #alloc([]http.Header, headers.len)
+    hdr_slice = #alloc([]http.Header, headers.len)
   }
   for i in 0..headers.len {
     hdr_slice[i] = .{ name: headers[i].key, value: headers[i].value }
@@ -290,7 +293,8 @@ fn aws_sigv4_post_pooled(pool: *http.ClientPool, endpoint: str, region: str, ser
     t := amz_time_now()
     payload_hash := sha256_hex(form_body)
     has_tok := session_token.len > 0
-    signed_headers := if has_tok { "content-type;host;x-amz-date;x-amz-security-token" } else { "content-type;host;x-amz-date" }
+    signed_headers: str = "content-type;host;x-amz-date"
+    if has_tok { signed_headers = "content-type;host;x-amz-date;x-amz-security-token" }
 
     st := sha256.make()
     sha256.update(&st, "POST\n")
@@ -435,7 +439,8 @@ fn qemu_preflight(recipe: *const RecipeSpec, opts: *const BuildOptions, target: 
 fn vm_disk_gib(bytes: u64) u64 {
   if bytes == 0 { return 1 }
   gib := (bytes + 1073741823) / 1073741824
-  return if gib < 1 { 1 } else { gib }
+  if gib < 1 { return 1 }
+  return gib
 }
 
 fn kvm_available() bool {
@@ -476,10 +481,11 @@ fn scan_serial_log_file(path: str) SerialScanResult in region {
 
 fn build_qemu_image(recipe: *const RecipeSpec, opts: *const BuildOptions, script: str, ctx_hash: str, tag_name: str) BuildResult in region {
   stem := build_stem(recipe, opts)
-  out_disk := if recipe.vm.output_path.len > 0 {
-    recipe.vm.output_path
+  out_disk: str = ""
+  if recipe.vm.output_path.len > 0 {
+    out_disk = recipe.vm.output_path
   } else {
-    strings.format(".draw/{}-{}.qcow2", stem, recipe.recipe_hash)
+    out_disk = strings.format(".draw/{}-{}.qcow2", stem, recipe.recipe_hash)
   }
 
   tools := QemuTools{}
@@ -492,7 +498,7 @@ fn build_qemu_image(recipe: *const RecipeSpec, opts: *const BuildOptions, script
   if why.len > 0 { return qemu_failure(out_disk, why) }
 
   fs.rename(partial, out_disk) catch {
-    _ = fs.remove(partial) catch {}
+    fs.remove(partial) catch {}
     return qemu_failure(out_disk, strings.format("cannot move the finished disk into place at '{}'", out_disk))
   }
   final := finalize_build(recipe, opts, .{
@@ -505,7 +511,7 @@ fn build_qemu_image(recipe: *const RecipeSpec, opts: *const BuildOptions, script
   })
   // The build failed after the disk was made (output DCF, signing): do not leave it looking built.
   if !final.ok {
-    _ = fs.remove(out_disk) catch {}
+    fs.remove(out_disk) catch {}
   }
   return final
 }
@@ -554,18 +560,18 @@ fn qemu_bake_disk(recipe: *const RecipeSpec, opts: *const BuildOptions, tools: *
         in out { return strings.format("cannot create the output directory '{}'", disk_parent) }
       }
     }
-    _ = fs.remove(disk) catch {}
+    fs.remove(disk) catch {}
     cap := process.capture_text(
       tools.qimg,
       [tools.qimg, "create", "-f", "qcow2", "-F", "qcow2", "-b", absolute_path(recipe.vm.base_image), disk],
       .{ environment: inherit_env(), group: true },
       .{ timeout: 60 * time.Second, output_limit: 8192, error_limit: 8192 },
     ) catch {
-      _ = fs.remove(disk) catch {}
+      fs.remove(disk) catch {}
       in out { return "failed to run qemu-img create" }
     }
     if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
-      _ = fs.remove(disk) catch {}
+      fs.remove(disk) catch {}
       in out { return strings.format("qemu-img create failed: {}", strings.trim(cap.errors)) }
     }
     if !fs.exists(disk) {
@@ -579,11 +585,11 @@ fn qemu_bake_disk(recipe: *const RecipeSpec, opts: *const BuildOptions, tools: *
         .{ environment: inherit_env(), group: true },
         .{ timeout: 60 * time.Second, output_limit: 8192, error_limit: 8192 },
       ) catch {
-        _ = fs.remove(disk) catch {}
+        fs.remove(disk) catch {}
         in out { return "failed to run qemu-img resize" }
       }
       if rcap.timed_out || !rcap.exit.finished || rcap.exit.code != 0 {
-        _ = fs.remove(disk) catch {}
+        fs.remove(disk) catch {}
         in out { return strings.format("qemu-img resize failed: {}", strings.trim(rcap.errors)) }
       }
     }
@@ -593,8 +599,9 @@ fn qemu_bake_disk(recipe: *const RecipeSpec, opts: *const BuildOptions, tools: *
       // The serial console goes to a file draw reads the provisioning result from (and that a verbose
       // boot cannot overflow).
       serial_log := strings.format(".draw/{}-serial.log", stem)
-      _ = fs.remove(serial_log) catch {}
-      wait_s := if recipe.vm.wait_secs != 0 { recipe.vm.wait_secs } else { DefaultProvisionWaitSecs }
+      fs.remove(serial_log) catch {}
+      wait_s: u32 = DefaultProvisionWaitSecs
+      if recipe.vm.wait_secs != 0 { wait_s = recipe.vm.wait_secs }
       qargs: [18]str
       qn: usize = 0
       qargs[qn] = tools.qsys
@@ -641,26 +648,26 @@ fn qemu_bake_disk(recipe: *const RecipeSpec, opts: *const BuildOptions, tools: *
         .{ environment: inherit_env(), group: true },
         .{ timeout: wait_s * time.Second, output_limit: 1024 * 1024, error_limit: 64 * 1024 },
       ) catch {
-        _ = fs.remove(disk) catch {}
+        fs.remove(disk) catch {}
         in out { return "failed to boot qemu-system-x86_64 for VM baking" }
       }
       if bcap.timed_out {
-        _ = fs.remove(disk) catch {}
+        fs.remove(disk) catch {}
         in out { return strings.format("QEMU headless VM baking did not finish within {}s (serial log: {})", wait_s, serial_log) }
       }
       if !bcap.exit.finished || bcap.exit.code != 0 {
-        _ = fs.remove(disk) catch {}
+        fs.remove(disk) catch {}
         in out { return strings.format("QEMU headless VM baking failed: {}", strings.trim(bcap.errors)) }
       }
       // qemu exits 0 once the guest powers off, whatever provisioning did: only the serial console's
       // result line says it succeeded.
       scan := scan_serial_log_file(serial_log)
       if scan.failure_line.len > 0 {
-        _ = fs.remove(disk) catch {}
+        fs.remove(disk) catch {}
         in out { return strings.format("provisioning failed in the QEMU boot ({}; serial log: {})", scan.failure_line, serial_log) }
       }
       if !scan.has_ok {
-        _ = fs.remove(disk) catch {}
+        fs.remove(disk) catch {}
         in out { return strings.format("the QEMU boot ended without reporting a provisioning result on the serial console (serial log: {})", serial_log) }
       }
     }
@@ -748,7 +755,8 @@ struct PollStep {
 
 // The interval between cloud API polls.
 fn cloud_poll_interval(opts: *const BuildOptions) i64 {
-  return if opts.cloud_poll_interval > 0 { opts.cloud_poll_interval } else { 2 * time.Second }
+  if opts.cloud_poll_interval > 0 { return opts.cloud_poll_interval }
+  return 2 * time.Second
 }
 
 // The defaults of the two waits when `vm.wait_secs` is unset: the builder running the provisioners
@@ -760,16 +768,14 @@ const DefaultImageWaitSecs: u32 = 3600
 // `default_secs`.
 fn cloud_wait(recipe: *const RecipeSpec, opts: *const BuildOptions, default_secs: u32) i64 {
   if opts.cloud_wait > 0 { return opts.cloud_wait }
-  wait_s := if recipe.vm.wait_secs != 0 { recipe.vm.wait_secs } else { default_secs }
+  wait_s := default_secs
+  if recipe.vm.wait_secs != 0 { wait_s = recipe.vm.wait_secs }
   return wait_s * time.Second
 }
 
 fn describe_wait(ns: i64) str in region {
-  return if ns % time.Second == 0 {
-    strings.format("{}s", ns / time.Second)
-  } else {
-    strings.format("{}ms", ns / time.Millisecond)
-  }
+  if ns % time.Second == 0 { return strings.format("{}s", ns / time.Second) }
+  return strings.format("{}ms", ns / time.Millisecond)
 }
 
 // Runs `step` every `interval` (with capped exponential backoff for production >= 1s intervals)
@@ -812,7 +818,8 @@ fn poll_until<C>(wait: i64, interval: i64, step: fn(*C) PollStep in region, ctx:
       return .{ state: PollTimedOut, detail: #clone(strings.from_bytes(last_buf[..last_len])) }
     }
     left := time.deadline_remaining(&deadline)
-    pause := if left < cur_interval { left } else { cur_interval }
+    pause := cur_interval
+    if left < cur_interval { pause = left }
     if pause > 0 { time.sleep(pause) }
     if backoff && cur_interval < max_interval {
       cur_interval *= 2
@@ -823,11 +830,8 @@ fn poll_until<C>(wait: i64, interval: i64, step: fn(*C) PollStep in region, ctx:
 }
 
 fn http_failure_detail(what: str, r: *const HttpResp) str in region {
-  return if r.status == 0 {
-    strings.format("{}: {}", what, strings.trim(r.body))
-  } else {
-    strings.format("{} HTTP {}: {}", what, r.status, strings.trim(r.body))
-  }
+  if r.status == 0 { return strings.format("{}: {}", what, strings.trim(r.body)) }
+  return strings.format("{} HTTP {}: {}", what, r.status, strings.trim(r.body))
 }
 
 struct AwsApi {
@@ -921,10 +925,11 @@ fn aws_failure(secrets: []const str, why: str, cleaned: str, problems: []const s
   for p in problems {
     if p.len > 0 { #push(&left, p) }
   }
-  msg := if left.len == 0 {
-    strings.format("{}; {}", why, cleaned)
+  msg: str = ""
+  if left.len == 0 {
+    msg = strings.format("{}; {}", why, cleaned)
   } else {
-    strings.format("{}; cleanup failed: {}", why, strings.join(left[..], "; "))
+    msg = strings.format("{}; cleanup failed: {}", why, strings.join(left[..], "; "))
   }
   return .{ ok: false, target: "aws_ami", error: scrub_secrets(msg, secrets) }
 }
@@ -979,10 +984,10 @@ fn aws_instance_step(w: *AwsInstanceWait) PollStep in region {
         if fl.len > 0 { return .{ state: PollFailed, detail: strings.format("provisioning failed on builder instance {} ({})", w.inst_id, fl) } }
       }
     }
-    seen = if st.len == 0 {
-      "DescribeInstances returned no instance state"
+    if st.len == 0 {
+      seen = "DescribeInstances returned no instance state"
     } else {
-      strings.format("instance state {}", st)
+      seen = strings.format("instance state {}", st)
     }
   } else {
     seen = http_failure_detail("DescribeInstances", &dr)
@@ -1021,10 +1026,11 @@ fn build_aws_ami(recipe: *const RecipeSpec, opts: *const BuildOptions, script: s
     if ak.len == 0 || sk.len == 0 {
       in out { return .{ ok: false, target: "aws_ami", error: "target = aws_ami requires AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY" } }
     }
-    ep := if recipe.vm.endpoint.len > 0 {
-      recipe.vm.endpoint
+    ep: str = ""
+    if recipe.vm.endpoint.len > 0 {
+      ep = recipe.vm.endpoint
     } else {
-      strings.format("https://ec2.{}.amazonaws.com/", recipe.vm.region)
+      ep = strings.format("https://ec2.{}.amazonaws.com/", recipe.vm.region)
     }
     api := AwsApi{ endpoint: ep, region: recipe.vm.region, access_key: ak, secret_key: sk, session_token: st }
     in out { return bake_aws_ami(recipe, opts, &api, script, ctx_hash, tag_name) }
@@ -1080,14 +1086,14 @@ fn bake_aws_ami(recipe: *const RecipeSpec, opts: *const BuildOptions, api_in: *c
   iw := AwsInstanceWait{ api: &api, inst_id: inst_id }
   prov := poll_until<AwsInstanceWait>(prov_wait, interval, aws_instance_step, &iw)
   if prov.state != PollDone {
-    why := if prov.state == PollTimedOut {
+    why := prov.detail
+    if prov.state == PollTimedOut {
       fl := aws_console_failure(&api, inst_id)
       if fl.len > 0 {
-        break strings.format("provisioning failed on builder instance {} ({})", inst_id, fl)
+        why = strings.format("provisioning failed on builder instance {} ({})", inst_id, fl)
+      } else {
+        why = strings.format("builder instance {} did not finish provisioning within {} (last: {})", inst_id, describe_wait(prov_wait), prov.detail)
       }
-      break strings.format("builder instance {} did not finish provisioning within {} (last: {})", inst_id, describe_wait(prov_wait), prov.detail)
-    } else {
-      prov.detail
     }
     return aws_failure(secrets[..], why, "the builder was terminated and no AMI was created", [aws_terminate(&api, inst_id)])
   }
@@ -1109,15 +1115,18 @@ fn bake_aws_ami(recipe: *const RecipeSpec, opts: *const BuildOptions, api_in: *c
   mw := AwsImageWait{ api: &api, ami_id: ami_id }
   img := poll_until<AwsImageWait>(img_wait, interval, aws_image_step, &mw)
   if img.state != PollDone {
-    why := if img.state == PollTimedOut {
-      strings.format("EC2 AMI {} did not become available within {} (last: {})", ami_id, describe_wait(img_wait), img.detail)
-    } else {
-      img.detail
+    why := img.detail
+    if img.state == PollTimedOut {
+      why = strings.format("EC2 AMI {} did not become available within {} (last: {})", ami_id, describe_wait(img_wait), img.detail)
     }
     return aws_failure(secrets[..], why, "the builder was terminated and the AMI deregistered with its snapshots deleted", [aws_terminate(&api, inst_id), aws_delete_ami(&api, ami_id, interval)])
   }
 
   term := aws_terminate(&api, inst_id)
+  term_warn: str = ""
+  if term.len > 0 {
+    term_warn = scrub_secrets(strings.format("the builder instance was not terminated: {}", term), secrets[..])
+  }
   final := finalize_build(recipe, opts, .{
     ok: true,
     target: "aws_ami",
@@ -1125,11 +1134,11 @@ fn bake_aws_ami(recipe: *const RecipeSpec, opts: *const BuildOptions, api_in: *c
     artifact_id: ami_id,
     recipe_hash: recipe.recipe_hash,
     context_hash: ctx_hash,
-    warning: if term.len > 0 { scrub_secrets(strings.format("the builder instance was not terminated: {}", term), secrets[..]) } else { "" },
+    warning: term_warn,
   })
   if !final.ok {
     if final.emitted_dcf_path.len > 0 {
-      _ = fs.remove(final.emitted_dcf_path) catch {}
+      fs.remove(final.emitted_dcf_path) catch {}
     }
     return aws_failure(secrets[..], final.error, strings.format("the AMI {} was deregistered with its snapshots deleted", ami_id), [aws_delete_ami(&api, ami_id, interval)])
   }
@@ -1160,10 +1169,11 @@ struct GcpInstanceWait {
 
 // Reads the builder's new serial console output; returns its provisioning-failure line, or "".
 fn gcp_serial_failure(w: *GcpInstanceWait) str in region {
-  url := if w.serial_next.len > 0 {
-    strings.format("{}/serialPort?port=1&start={}", w.inst_url, w.serial_next)
+  url: str = ""
+  if w.serial_next.len > 0 {
+    url = strings.format("{}/serialPort?port=1&start={}", w.inst_url, w.serial_next)
   } else {
-    strings.format("{}/serialPort?port=1", w.inst_url)
+    url = strings.format("{}/serialPort?port=1", w.inst_url)
   }
   r := curl_request_pooled(w.api.pool, "GET", url, w.api.headers, "")
   if !r.ok { return "" }
@@ -1181,9 +1191,16 @@ fn gcp_serial_failure(w: *GcpInstanceWait) str in region {
     }
     return ""
   }
-  seen := if w.serial_tail.len > 0 { strings.format("{}{}", w.serial_tail, contents) } else { contents }
-  tail := if seen.len > 128 { seen[seen.len - 128..] } else { seen }
-  cur_next := if next.len > 0 { #clone(next) } else { #clone(w.serial_next) }
+  seen := contents
+  if w.serial_tail.len > 0 { seen = strings.format("{}{}", w.serial_tail, contents) }
+  tail := seen
+  if seen.len > 128 { tail = seen[seen.len - 128..] }
+  cur_next: str = ""
+  if next.len > 0 {
+    cur_next = #clone(next)
+  } else {
+    cur_next = #clone(w.serial_next)
+  }
   cur_tail := #clone(tail)
   #clear(&w.keep)
   in w.keep {
@@ -1244,7 +1261,8 @@ pub fn gcp_resource_name(raw: str) str in region {
   b := strings.make_builder(63)
   for ch in raw {
     if strings.text(&b).len >= 63 { break }
-    c := if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch }
+    c := ch
+    if ch >= 'A' && ch <= 'Z' { c = ch + 32 }
     if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' {
       if strings.text(&b).len == 0 && !(c >= 'a' && c <= 'z') {
         strings.push_byte(&b, 'd')
@@ -1272,10 +1290,11 @@ fn gcp_failure(secrets: []const str, why: str, cleaned: str, problems: []const s
   for p in problems {
     if p.len > 0 { #push(&left, p) }
   }
-  msg := if left.len == 0 {
-    strings.format("{}; {}", why, cleaned)
+  msg: str = ""
+  if left.len == 0 {
+    msg = strings.format("{}; {}", why, cleaned)
   } else {
-    strings.format("{}; cleanup failed: {}", why, strings.join(left[..], "; "))
+    msg = strings.format("{}; cleanup failed: {}", why, strings.join(left[..], "; "))
   }
   return .{ ok: false, target: "gcp_image", error: scrub_secrets(msg, secrets) }
 }
@@ -1283,8 +1302,14 @@ fn gcp_failure(secrets: []const str, why: str, cleaned: str, problems: []const s
 fn bake_gcp_image(recipe: *const RecipeSpec, opts: *const BuildOptions, tok: str, script: str, ctx_hash: str, tag_name: str) BuildResult in region out {
   secrets: [1]str = [tok]
   ep_raw := trim_trailing_slash(recipe.vm.endpoint)
-  ep_base := if ep_raw.len > 0 { ep_raw } else { "https://compute.googleapis.com" }
-  zone := if recipe.vm.zone.len > 0 { recipe.vm.zone } else { strings.format("{}-a", recipe.vm.region) }
+  ep_base: str = "https://compute.googleapis.com"
+  if ep_raw.len > 0 { ep_base = ep_raw }
+  zone: str = ""
+  if recipe.vm.zone.len > 0 {
+    zone = recipe.vm.zone
+  } else {
+    zone = strings.format("{}-a", recipe.vm.region)
+  }
   prov_wait := cloud_wait(recipe, opts, DefaultProvisionWaitSecs)
   img_wait := cloud_wait(recipe, opts, DefaultImageWaitSecs)
   interval := cloud_poll_interval(opts)
@@ -1335,10 +1360,9 @@ fn bake_gcp_image(recipe: *const RecipeSpec, opts: *const BuildOptions, tok: str
       prov := poll_until<GcpInstanceWait>(prov_wait, interval, gcp_instance_step, &iw)
       if prov.state != PollDone {
         del_err := gcp_delete(&api, inst_url, strings.format("GCP DELETE builder VM {}", vm_name))
-        why := if prov.state == PollTimedOut {
-          strings.format("builder VM {} did not finish provisioning within {} (last: {})", vm_name, describe_wait(prov_wait), prov.detail)
-        } else {
-          prov.detail
+        why := prov.detail
+        if prov.state == PollTimedOut {
+          why = strings.format("builder VM {} did not finish provisioning within {} (last: {})", vm_name, describe_wait(prov_wait), prov.detail)
         }
         return gcp_failure(secrets[..], why, "the builder VM was deleted and no image was created", [del_err])
       }
@@ -1368,15 +1392,18 @@ fn bake_gcp_image(recipe: *const RecipeSpec, opts: *const BuildOptions, tok: str
       vm_del_err := gcp_delete(&api, inst_url, strings.format("GCP DELETE builder VM {}", vm_name))
       if img.state != PollDone {
         img_del_err := gcp_delete(&api, image_url, strings.format("GCP DELETE image {}", img_name))
-        why := if img.state == PollTimedOut {
-          strings.format("GCP image {} did not become READY within {} (last: {})", img_name, describe_wait(img_wait), img.detail)
-        } else {
-          img.detail
+        why := img.detail
+        if img.state == PollTimedOut {
+          why = strings.format("GCP image {} did not become READY within {} (last: {})", img_name, describe_wait(img_wait), img.detail)
         }
         return gcp_failure(secrets[..], why, "the builder VM and the image were deleted", [vm_del_err, img_del_err])
       }
 
       self_link := strings.format("projects/{}/global/images/{}", recipe.vm.project, img_name)
+      vm_del_warn: str = ""
+      if vm_del_err.len > 0 {
+        vm_del_warn = scrub_secrets(strings.format("the builder VM was not deleted: {}", vm_del_err), secrets[..])
+      }
       final := finalize_build(recipe, opts, .{
         ok: true,
         target: "gcp_image",
@@ -1384,11 +1411,11 @@ fn bake_gcp_image(recipe: *const RecipeSpec, opts: *const BuildOptions, tok: str
         artifact_id: self_link,
         recipe_hash: recipe.recipe_hash,
         context_hash: ctx_hash,
-        warning: if vm_del_err.len > 0 { scrub_secrets(strings.format("the builder VM was not deleted: {}", vm_del_err), secrets[..]) } else { "" },
+        warning: vm_del_warn,
       })
       if !final.ok {
         if final.emitted_dcf_path.len > 0 {
-          _ = fs.remove(final.emitted_dcf_path) catch {}
+          fs.remove(final.emitted_dcf_path) catch {}
         }
         return gcp_failure(secrets[..], final.error, strings.format("the image {} was deleted", img_name), [gcp_delete(&api, image_url, strings.format("GCP DELETE image {}", img_name))])
       }
@@ -1404,7 +1431,8 @@ pub fn build_vm_recipe(recipe: *const RecipeSpec, opts: *const BuildOptions) Bui
   }
   script := render_vm_provision_script(recipe)
   ctx_hash := sha256_short_hex(script)
-  tag_name := if recipe.tags.len > 0 { recipe.tags[0] } else { recipe.name }
+  tag_name := recipe.name
+  if recipe.tags.len > 0 { tag_name = recipe.tags[0] }
 
   if opts.dry_run {
     return finalize_build(recipe, opts, .{
@@ -1417,11 +1445,11 @@ pub fn build_vm_recipe(recipe: *const RecipeSpec, opts: *const BuildOptions) Bui
     })
   }
 
-  return case recipe.target {
-    "qemu" => build_qemu_image(recipe, opts, script, ctx_hash, tag_name)
-    "aws_ami" => build_aws_ami(recipe, opts, script, ctx_hash, tag_name)
-    "gcp_image" => build_gcp_image(recipe, opts, script, ctx_hash, tag_name)
-    "do_image" => build_do_image(recipe, opts, script, ctx_hash, tag_name)
-    _ => .{ ok: false, error: strings.format("unsupported VM target '{}'", recipe.target) }
+  case recipe.target {
+    "qemu" => { return build_qemu_image(recipe, opts, script, ctx_hash, tag_name) }
+    "aws_ami" => { return build_aws_ami(recipe, opts, script, ctx_hash, tag_name) }
+    "gcp_image" => { return build_gcp_image(recipe, opts, script, ctx_hash, tag_name) }
+    "do_image" => { return build_do_image(recipe, opts, script, ctx_hash, tag_name) }
+    _ => { return .{ ok: false, error: strings.format("unsupported VM target '{}'", recipe.target) } }
   }
 }

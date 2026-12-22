@@ -28,13 +28,14 @@ fn from_kit_resp(resp: kit.HttpResp) NativeHttpResp {
 /// OS system root CAs are loaded once into the active region (which must outlive the pool) so repeated
 /// HTTPS handshakes never re-read the OS CA bundle.
 pub fn native_http_pool_init(tls_verify: bool, timeout_secs: i64, preload_roots: bool) http.ClientPool in region {
-  t_ns := if timeout_secs > 0 { timeout_secs * time.Second } else { 30 * time.Second }
+  t_ns: i64 = 30 * time.Second
+  if timeout_secs > 0 { t_ns = timeout_secs * time.Second }
   pool := http.ClientPool{
     tls_insecure_skip_verify: !tls_verify,
     timeout_ns: t_ns,
   }
   if tls_verify && preload_roots {
-    _ = http.pool_load_system_roots(&pool) catch {}
+    http.pool_load_system_roots(&pool) catch {}
   }
   return #take(&pool)
 }
@@ -52,7 +53,8 @@ pub fn native_http_do_pooled(
   timeout_secs: i64,
 ) NativeHttpResp!io.IoErr in region {
   if pool == nil { return try native_http_do(method, url, headers, body, tls_verify, timeout_secs) }
-  t_ns := if timeout_secs > 0 { timeout_secs * time.Second } else { 30 * time.Second }
+  t_ns: i64 = 30 * time.Second
+  if timeout_secs > 0 { t_ns = timeout_secs * time.Second }
   pool.tls_insecure_skip_verify = !tls_verify
   pool.timeout_ns = t_ns
   return from_kit_resp(try kit.http_do_with_pool(pool, method, url, headers, body))

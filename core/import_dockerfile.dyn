@@ -1,8 +1,8 @@
 // Dockerfile / Containerfile -> schema-valid `image.dcf` converter (`draw import Dockerfile`).
 
 use "core/parse"
-use json "heap/encoding/json"
-use "heap/strings"
+use json "core/encoding/json"
+use "core/strings"
 
 struct ParsedDfStage {
   name: str,
@@ -85,7 +85,8 @@ fn parse_df_kv_pairs(rest: str, out: *[..]KvPair) in region {
   if first_eq > first_ws {
     // Legacy `KEY VALUE` form (or bare `ARG KEY` without `=`).
     k := strings.trim(t[..first_ws])
-    v := if first_ws < t.len { strings.trim(t[first_ws + 1..]) } else { "" }
+    v: str = ""
+    if first_ws < t.len { v = strings.trim(t[first_ws + 1..]) }
     if v.len >= 2 && ((v[0] == '"' && v[v.len - 1] == '"') || (v[0] == '\'' && v[v.len - 1] == '\'')) {
       v = v[1..v.len - 1]
     }
@@ -202,11 +203,12 @@ pub fn convert_dockerfile_to_dcf(df_src: str, recipe_name: str, schema_path: str
 
       if strings.equal_ascii_fold(kw, "FROM") {
         tn := split_ws_tokens_stack(rest, tok_stack[..])
-        toks := if tn <= tok_stack.len {
-          tok_stack[..tn]
+        toks: []str
+        if tn <= tok_stack.len {
+          toks = tok_stack[..tn]
         } else {
           fill_ws_tokens(rest, &toks_buf)
-          break toks_buf[..]
+          toks = toks_buf[..]
         }
         // Capture optional `--platform=...` flags before the base image reference.
         idx: usize = 0
@@ -226,11 +228,13 @@ pub fn convert_dockerfile_to_dcf(df_src: str, recipe_name: str, schema_path: str
           }
           idx += 1
         }
-        base_img := if idx < toks.len { toks[idx] } else { rest }
-        st_name := if idx + 2 < toks.len && strings.equal_ascii_fold(toks[idx + 1], "as") {
-          toks[idx + 2]
+        base_img := rest
+        if idx < toks.len { base_img = toks[idx] }
+        st_name: str = ""
+        if idx + 2 < toks.len && strings.equal_ascii_fold(toks[idx + 1], "as") {
+          st_name = toks[idx + 2]
         } else {
-          strings.format("stage-{}", stages.len)
+          st_name = strings.format("stage-{}", stages.len)
         }
         stage := #alloc(ParsedDfStage)
         stage.name = st_name
@@ -257,11 +261,12 @@ pub fn convert_dockerfile_to_dcf(df_src: str, recipe_name: str, schema_path: str
         #push(&st.steps, .{ has_copy: false, run: rest })
       } else if strings.equal_ascii_fold(kw, "EXPOSE") {
         tn := split_ws_tokens_stack(rest, tok_stack[..])
-        toks := if tn <= tok_stack.len {
-          tok_stack[..tn]
+        toks: []str
+        if tn <= tok_stack.len {
+          toks = tok_stack[..tn]
         } else {
           fill_ws_tokens(rest, &toks_buf)
-          break toks_buf[..]
+          toks = toks_buf[..]
         }
         for t in toks {
           sl := t.len
@@ -299,7 +304,11 @@ pub fn convert_dockerfile_to_dcf(df_src: str, recipe_name: str, schema_path: str
           } else if strings.starts_with(opt, "--chown=") {
             chown_s = strings.strip_prefix(opt, "--chown=")
           }
-          rem = if sp2 < rem.len { strings.trim(rem[sp2 + 1..]) } else { "" }
+          if sp2 < rem.len {
+            rem = strings.trim(rem[sp2 + 1..])
+          } else {
+            rem = ""
+          }
         }
         #clear(&pos_toks)
         if strings.starts_with(rem, "[") {
@@ -314,11 +323,12 @@ pub fn convert_dockerfile_to_dcf(df_src: str, recipe_name: str, schema_path: str
         }
         if pos_toks.len == 0 {
           tn := split_ws_tokens_stack(rem, tok_stack[..])
-          toks := if tn <= tok_stack.len {
-            tok_stack[..tn]
+          toks: []str
+          if tn <= tok_stack.len {
+            toks = tok_stack[..tn]
           } else {
             fill_ws_tokens(rem, &toks_buf)
-            break toks_buf[..]
+            toks = toks_buf[..]
           }
           for t in toks {
             if !strings.starts_with(t, "--") { #push(&pos_toks, t) }
@@ -354,7 +364,11 @@ pub fn convert_dockerfile_to_dcf(df_src: str, recipe_name: str, schema_path: str
             } else if strings.starts_with(opt, "--retries=") {
               retries = parse.value<u32>(strings.strip_prefix(opt, "--retries=")) catch 3
             }
-            rem = if sp2 < rem.len { strings.trim(rem[sp2 + 1..]) } else { "" }
+            if sp2 < rem.len {
+              rem = strings.trim(rem[sp2 + 1..])
+            } else {
+              rem = ""
+            }
           }
           if rem.len >= 4 && strings.equal_ascii_fold(rem[..3], "CMD") && (rem[3] == ' ' || rem[3] == '\t') {
             hcmd := strings.trim(rem[4..])
