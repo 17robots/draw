@@ -19,8 +19,8 @@
 
 use "core/crypto/sha256"
 use atomic "core/sync/atomic"
-use json "heap/encoding/json"
-use "heap/strings"
+use json "core/encoding/json"
+use "core/strings"
 use "std/fs"
 use "std/net/http"
 use "std/process"
@@ -114,7 +114,8 @@ fn s3_uri_encode(s: str, keep_slash: bool) str in region {
 
 fn spaces_object_path(api: *const SpacesApi, key: str) str in region {
   ep_path := extract_path_from_url(api.endpoint)
-  prefix := if ep_path == "/" { "" } else { trim_trailing_slash(ep_path) }
+  prefix: str = ""
+  if ep_path != "/" { prefix = trim_trailing_slash(ep_path) }
   return strings.format("{}/{}/{}", prefix, s3_uri_encode(api.bucket, false), s3_uri_encode(key, true))
 }
 
@@ -221,7 +222,8 @@ fn spaces_request_prepared(api: *const SpacesApi, method: str, path: str, host: 
       ],
       payload_hash,
     )
-    t_s := if timeout_secs > 0 { timeout_secs } else { 300 }
+    t_s: i64 = 300
+    if timeout_secs > 0 { t_s = timeout_secs }
     in out {
       resp := native_http_do_pooled(
         api.pool,
@@ -249,15 +251,15 @@ fn spaces_request(api: *const SpacesApi, method: str, key: str, query: str, body
   path := spaces_object_path(api, key)
   origin := spaces_origin(api.endpoint)
   host := extract_host_from_url(api.endpoint)
-  canon_query := if query.len > 0 && !strings.contains(query, "=") {
-    strings.format("{}=", query)
-  } else {
-    query
+  canon_query := query
+  if query.len > 0 && !strings.contains(query, "=") {
+    canon_query = strings.format("{}=", query)
   }
-  url := if query.len > 0 {
-    strings.format("{}{}?{}", origin, path, query)
+  url: str = ""
+  if query.len > 0 {
+    url = strings.format("{}{}?{}", origin, path, query)
   } else {
-    strings.format("{}{}", origin, path)
+    url = strings.format("{}{}", origin, path)
   }
   payload_hash := sha256_hex(body)
   return spaces_request_prepared(api, method, path, host, canon_query, url, payload_hash, body, 300)
@@ -317,7 +319,9 @@ fn spaces_call_step(p: *SpacesPreparedCall) PollStep in region {
   if r.ok { return .{ state: PollWaiting, detail: strings.format("{} answered with an error: {}", c.what, strings.trim(r.body)) } }
   hr := HttpResp{ status: r.status, body: r.body, ok: r.ok }
   detail := http_failure_detail(c.what, &hr)
-  return .{ state: if transient_status(r.status) { PollWaiting } else { PollFailed }, detail: detail }
+  st := PollFailed
+  if transient_status(r.status) { st = PollWaiting }
+  return .{ state: st, detail: detail }
 }
 
 struct SpacesCallOutcome {
@@ -345,15 +349,17 @@ fn spaces_call_abortable(
     path := spaces_object_path(c.api, c.key)
     origin := spaces_origin(c.api.endpoint)
     host := extract_host_from_url(c.api.endpoint)
-    canon_query := if c.query.len > 0 && !strings.contains(c.query, "=") {
-      strings.format("{}=", c.query)
+    canon_query: str = ""
+    if c.query.len > 0 && !strings.contains(c.query, "=") {
+      canon_query = strings.format("{}=", c.query)
     } else {
-      c.query
+      canon_query = #clone(c.query)
     }
-    url := if c.query.len > 0 {
-      strings.format("{}{}?{}", origin, path, c.query)
+    url: str = ""
+    if c.query.len > 0 {
+      url = strings.format("{}{}?{}", origin, path, c.query)
     } else {
-      strings.format("{}{}", origin, path)
+      url = strings.format("{}{}", origin, path)
     }
     left := time.deadline_remaining(deadline)
     req_timeout_s := left / time.Second
@@ -511,11 +517,14 @@ fn spaces_upload_worker(ctx: *SpacesUploadWorkerCtx) {
       failed := false
       region part_mem(label: "draw.spaces.part", limit: 4 * MiB, block: 64 * 1024) {
         seek_ok := true
-        _ = fs.seek(&f, #cast(isize, off), fs.SeekStart) catch {
-          seek_ok = false
-          break 0
+        data := part_buf[..0]
+        for _ in 0..1 {
+          _ = fs.seek(&f, #cast(isize, off), fs.SeekStart) catch {
+            seek_ok = false
+            break
+          }
+          data = read_into(&f, part_buf[..#cast(usize, n)])
         }
-        data := if seek_ok { read_into(&f, part_buf[..#cast(usize, n)]) } else { part_buf[..0] }
         perr: str = ""
         if !seek_ok || data.len != n {
           perr = strings.format("cannot read the flattened disk '{}'", p.path)
@@ -605,7 +614,8 @@ fn spaces_upload(api: *const SpacesApi, key: str, path: str, part_size: u64, wai
   abort_q := strings.format("uploadId={}", id_q)
 
   total_parts := #cast(usize, (size + part_size - 1) / part_size)
-  n_workers := if total_parts < SpacesUploadWorkers { total_parts } else { SpacesUploadWorkers }
+  n_workers: usize = SpacesUploadWorkers
+  if total_parts < SpacesUploadWorkers { n_workers = total_parts }
   if n_workers == 0 { n_workers = 1 }
 
   done := strings.make_builder(64 + total_parts * 80)
@@ -651,7 +661,7 @@ fn spaces_upload(api: *const SpacesApi, key: str, path: str, part_size: u64, wai
     spaces_upload_worker(&ctxs[0])
     for w in 0..helpers {
       if threads[w] != nil {
-        _ = posix.join(threads[w]) catch {}
+        posix.join(threads[w]) catch {}
       }
     }
 
@@ -840,7 +850,7 @@ fn do_failure(secrets: []const str, why: str, cleaned: str, problems: []const st
 // Flattens the overlay `src` (and its backing image) into the standalone compressed qcow2 `dst`.
 // Returns why it failed, or ""; a failure leaves no file at `dst`.
 fn qemu_flatten(tools: *const QemuTools, src: str, dst: str, wait: i64) str in region out {
-  _ = fs.remove(dst) catch {}
+  fs.remove(dst) catch {}
   region scratch(label: "draw.do.flatten", limit: 256 * 1024, block: 16 * 1024) {
     cap := process.capture_text(
       tools.qimg,
@@ -848,15 +858,15 @@ fn qemu_flatten(tools: *const QemuTools, src: str, dst: str, wait: i64) str in r
       .{ environment: inherit_env(), group: true },
       .{ timeout: wait, output_limit: 8192, error_limit: 8192 },
     ) catch {
-      _ = fs.remove(dst) catch {}
+      fs.remove(dst) catch {}
       in out { return "failed to run qemu-img convert" }
     }
     if cap.timed_out {
-      _ = fs.remove(dst) catch {}
+      fs.remove(dst) catch {}
       in out { return strings.format("qemu-img convert did not finish within {}", describe_wait(wait)) }
     }
     if !cap.exit.finished || cap.exit.code != 0 {
-      _ = fs.remove(dst) catch {}
+      fs.remove(dst) catch {}
       in out { return strings.format("qemu-img convert failed: {}", strings.trim(cap.errors)) }
     }
   }
@@ -907,10 +917,11 @@ fn do_import_body(recipe: *const RecipeSpec, img_name: str, url: str) str in reg
 fn bake_do_image(recipe: *const RecipeSpec, opts: *const BuildOptions, creds: *const DoCredentials, script: str, ctx_hash: str, tag_name: str) BuildResult in region out {
   secrets: [3]str = [creds.token, creds.spaces_secret, creds.spaces_key]
   stem := build_stem(recipe, opts)
-  out_disk := if recipe.vm.output_path.len > 0 {
-    recipe.vm.output_path
+  out_disk: str = ""
+  if recipe.vm.output_path.len > 0 {
+    out_disk = recipe.vm.output_path
   } else {
-    strings.format(".draw/{}-{}.qcow2", stem, recipe.recipe_hash)
+    out_disk = strings.format(".draw/{}-{}.qcow2", stem, recipe.recipe_hash)
   }
   if !recipe.vm.boot {
     return do_failure(secrets[..], "target = do_image requires `vm.boot = true` (the provisioners run in a local QEMU boot before the disk is uploaded)", "nothing was built or uploaded", [])
@@ -922,7 +933,8 @@ fn bake_do_image(recipe: *const RecipeSpec, opts: *const BuildOptions, creds: *c
   prov_wait := cloud_wait(recipe, opts, DefaultProvisionWaitSecs)
   img_wait := cloud_wait(recipe, opts, DefaultImageWaitSecs)
   interval := cloud_poll_interval(opts)
-  part_size := if opts.upload_part_size != 0 { opts.upload_part_size } else { DefaultUploadPartSize }
+  part_size: u64 = DefaultUploadPartSize
+  if opts.upload_part_size != 0 { part_size = opts.upload_part_size }
 
   // Unique per build so concurrent builds of one recipe never share local overlays/partials,
   // Spaces objects, or DigitalOcean image names; `out_disk` is only moved into place once the
@@ -937,17 +949,24 @@ fn bake_do_image(recipe: *const RecipeSpec, opts: *const BuildOptions, creds: *c
   // 2. Flatten it into a standalone qcow2: DigitalOcean cannot read an overlay's backing file.
   partial := strings.format("{}.{}.partial", out_disk, build_id)
   why = qemu_flatten(&tools, overlay, partial, prov_wait)
-  _ = fs.remove(overlay) catch {}
+  fs.remove(overlay) catch {}
   if why.len > 0 {
     return do_failure(secrets[..], why, strings.format("nothing was uploaded and no disk was written to '{}'", out_disk), [])
   }
 
   // 3. Upload the flattened partial disk to Spaces.
   ep_raw := trim_trailing_slash(recipe.vm.endpoint)
-  ep := if ep_raw.len > 0 { ep_raw } else { "https://api.digitalocean.com" }
-  sp_region := if recipe.vm.spaces_region.len > 0 { recipe.vm.spaces_region } else { recipe.vm.region }
+  ep: str = "https://api.digitalocean.com"
+  if ep_raw.len > 0 { ep = ep_raw }
+  sp_region := recipe.vm.region
+  if recipe.vm.spaces_region.len > 0 { sp_region = recipe.vm.spaces_region }
   sp_ep_raw := trim_trailing_slash(recipe.vm.spaces_endpoint)
-  sp_ep := if sp_ep_raw.len > 0 { sp_ep_raw } else { strings.format("https://{}.digitaloceanspaces.com", sp_region) }
+  sp_ep: str = ""
+  if sp_ep_raw.len > 0 {
+    sp_ep = sp_ep_raw
+  } else {
+    sp_ep = strings.format("https://{}.digitaloceanspaces.com", sp_region)
+  }
   spaces_pool := native_http_pool_init(true, 300, strings.starts_with(sp_ep, "https://"))
   defer http.pool_close(&spaces_pool)
   spaces := SpacesApi{ endpoint: sp_ep, region: sp_region, bucket: recipe.vm.spaces_bucket, access_key: creds.spaces_key, secret_key: creds.spaces_secret, pool: &spaces_pool }
@@ -956,7 +975,7 @@ fn bake_do_image(recipe: *const RecipeSpec, opts: *const BuildOptions, creds: *c
 
   up := spaces_upload(&spaces, key, partial, part_size, img_wait, interval)
   if up.error.len > 0 {
-    _ = fs.remove(partial) catch {}
+    fs.remove(partial) catch {}
     // A PUT that timed out may still have landed: delete the object whatever happened.
     return do_failure(secrets[..], up.error, "the uploaded object was deleted and no image was created", [up.cleanup, spaces_delete_object(&spaces, key, interval)])
   }
@@ -982,7 +1001,7 @@ fn bake_do_image(recipe: *const RecipeSpec, opts: *const BuildOptions, creds: *c
     in out {
       r := curl_request_pooled(api.pool, "POST", strings.format("{}/v2/images", ep), api.headers, do_import_body(recipe, img_name, url))
       if !r.ok {
-        _ = fs.remove(partial) catch {}
+        fs.remove(partial) catch {}
         why2 := http_failure_detail("DigitalOcean POST /v2/images", &r)
         if r.status == 0 || r.status >= 500 {
           why2 = strings.format("{} (check the account for a stray image named {})", why2, img_name)
@@ -992,7 +1011,7 @@ fn bake_do_image(recipe: *const RecipeSpec, opts: *const BuildOptions, creds: *c
       image_id := do_image_id(r.body)
       if image_id.len == 0 {
         // Never report an image id DigitalOcean did not return.
-        _ = fs.remove(partial) catch {}
+        fs.remove(partial) catch {}
         why3 := strings.format("DigitalOcean POST /v2/images returned no image id (check the account for a stray image named {}): {}", img_name, strings.trim(r.body))
         return do_failure(all_secrets[..], why3, "the uploaded object was deleted", [spaces_delete_object(&spaces, key, interval)])
       }
@@ -1001,18 +1020,17 @@ fn bake_do_image(recipe: *const RecipeSpec, opts: *const BuildOptions, creds: *c
       w := DoImageWait{ api: &api, image_url: strings.format("{}/v2/images/{}", ep, image_id), image_id: image_id }
       img := poll_until<DoImageWait>(img_wait, interval, do_image_step, &w)
       if img.state != PollDone {
-        _ = fs.remove(partial) catch {}
-        why4 := if img.state == PollTimedOut {
-          strings.format("DigitalOcean image {} did not become available within {} (last: {})", image_id, describe_wait(img_wait), img.detail)
-        } else {
-          img.detail
+        fs.remove(partial) catch {}
+        why4 := img.detail
+        if img.state == PollTimedOut {
+          why4 = strings.format("DigitalOcean image {} did not become available within {} (last: {})", image_id, describe_wait(img_wait), img.detail)
         }
         return do_failure(all_secrets[..], why4, "the image and the uploaded object were deleted", [do_delete_image(&api, image_id, interval), spaces_delete_object(&spaces, key, interval)])
       }
 
       // Move the flattened disk into place only after the remote image is `available`.
       fs.rename(partial, out_disk) catch {
-        _ = fs.remove(partial) catch {}
+        fs.remove(partial) catch {}
         return do_failure(all_secrets[..], strings.format("cannot move the flattened disk into place at '{}'", out_disk), strings.format("the image {} and the uploaded object were deleted", image_id), [do_delete_image(&api, image_id, interval), spaces_delete_object(&spaces, key, interval)])
       }
 
@@ -1035,9 +1053,9 @@ fn bake_do_image(recipe: *const RecipeSpec, opts: *const BuildOptions, creds: *c
       if !final.ok {
         // The build failed after the import (output DCF, signing): leave nothing that looks built, not
         // even a handoff file naming the image this deletes.
-        _ = fs.remove(out_disk) catch {}
+        fs.remove(out_disk) catch {}
         if final.emitted_dcf_path.len > 0 {
-          _ = fs.remove(final.emitted_dcf_path) catch {}
+          fs.remove(final.emitted_dcf_path) catch {}
         }
         return do_failure(all_secrets[..], final.error, strings.format("the image {} and the uploaded object were deleted", image_id), [do_delete_image(&api, image_id, interval), spaces_delete_object(&spaces, key, interval)])
       }

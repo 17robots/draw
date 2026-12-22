@@ -2,7 +2,7 @@
 // ReadDirectoryChangesW on Windows) with automatic adaptive-polling fallback when a build
 // context exceeds OS watch capacity or OS watching is unavailable.
 
-use "heap/strings"
+use "core/strings"
 use "std/fs"
 use watch "std/fs/watch"
 use "std/time"
@@ -30,7 +30,8 @@ pub struct ContextWatcher {
 }
 
 pub fn context_watcher_init(base_interval_ms: i64) ContextWatcher {
-  iv := if base_interval_ms >= 100 { base_interval_ms } else { 100 }
+  iv: i64 = 100
+  if base_interval_ms >= 100 { iv = base_interval_ms }
   return .{
     root_wd: -1,
     base_interval_ms: iv,
@@ -70,7 +71,8 @@ fn watch_parent_dir(path: str) str {
 }
 
 fn effective_os_watch_limit(cw: *const ContextWatcher) usize {
-  os_cap := if watch.FixedWatchCapacity > 0 { watch.FixedWatchCapacity } else { MaxOsWatchDirs }
+  os_cap: usize = MaxOsWatchDirs
+  if watch.FixedWatchCapacity > 0 { os_cap = watch.FixedWatchCapacity }
   if cw.max_os_dirs > 0 && cw.max_os_dirs < os_cap { return cw.max_os_dirs }
   return os_cap
 }
@@ -137,7 +139,7 @@ pub fn context_watcher_sync(
         cw.os_active = false
         return false
       }
-      cw.watcher = w
+      cw.watcher = #take(&w)
     }
     cw.os_active = true
     cw.root_wd = -1
@@ -168,23 +170,26 @@ pub fn context_watcher_drain(cw: *ContextWatcher) u8 {
   changed := false
   rescan := false
   for {
-    ev := watch.next(&cw.watcher) catch {
+    has_ev := watch.next(&cw.watcher) catch {
       context_watcher_close(cw)
       return WatchWaitRescan
     }
-    if cw.watcher.ended { break }
-    if ev.rescan || cw.watcher.rescan_required {
-      rescan = true
+    if !has_ev { break }
+    in cw.mem {
+      ev := cw.watcher.item
+      if ev.rescan || cw.watcher.rescan_required {
+        rescan = true
+        changed = true
+        watch.acknowledge_rescan(&cw.watcher)
+        continue
+      }
+      name := strings.from_bytes(ev.name)
+      if cw.root_wd >= 0 && ev.watch == cw.root_wd && is_ignored_root_event_name(name) { continue }
+      if (ev.mask & (watch.IsDirectory | watch.DeleteSelf | watch.MoveSelf | watch.Ignored)) != 0 {
+        rescan = true
+      }
       changed = true
-      watch.acknowledge_rescan(&cw.watcher)
-      continue
     }
-    name := strings.from_bytes(ev.name)
-    if cw.root_wd >= 0 && ev.watch == cw.root_wd && is_ignored_root_event_name(name) { continue }
-    if (ev.mask & (watch.IsDirectory | watch.DeleteSelf | watch.MoveSelf | watch.Ignored)) != 0 {
-      rescan = true
-    }
-    changed = true
   }
   if rescan { return WatchWaitRescan }
   if changed { return WatchWaitChanged }
@@ -214,12 +219,15 @@ pub fn context_watcher_wait(cw: *ContextWatcher, wait_ms: i64) u8 {
   r := context_watcher_drain(cw)
   if r != WatchWaitTimeout { return r }
 
-  eff_wait_ms := if wait_ms > 0 {
-    wait_ms
+  eff_wait_ms: i64 = cw.base_interval_ms
+  if wait_ms > 0 {
+    eff_wait_ms = wait_ms
   } else if WatchIdleWaitMs > 0 {
-    if cw.base_interval_ms > WatchIdleWaitMs { cw.base_interval_ms } else { WatchIdleWaitMs }
-  } else {
-    cw.base_interval_ms
+    if cw.base_interval_ms > WatchIdleWaitMs {
+      eff_wait_ms = cw.base_interval_ms
+    } else {
+      eff_wait_ms = WatchIdleWaitMs
+    }
   }
   wait_ns := eff_wait_ms * time.Millisecond
   _ = watch_wait_readable(&cw.watcher, wait_ns)

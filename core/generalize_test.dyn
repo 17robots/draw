@@ -5,8 +5,8 @@
 // port, `cloud-init` and `shutdown` are rewritten to files under that root first, so the test never
 // touches this machine.
 
-use "heap/encoding/base64"
-use "heap/strings"
+use "core/encoding/base64"
+use "core/strings"
 use "std/fs"
 use "std/process"
 use "std/time"
@@ -99,13 +99,15 @@ fn run_wrapper(base: str, case_name: str, script: str, generalize: bool, cloud_i
   root := strings.format("{}/{}", base, case_name)
   dirs: [4]str = ["etc/ssh", "var/lib/dbus", "var/lib/draw", "bin"]
   for d in dirs {
-    _ = fs.make_directory_all(strings.format("{}/{}", root, d)) catch {}
+    region scratch {
+      fs.make_directory_all(strings.format("{}/{}", root, d)) catch {}
+    }
   }
-  _ = fs.write_text(strings.format("{}/etc/machine-id", root), "0123456789abcdef0123456789abcdef\n") catch {}
-  _ = fs.write_text(strings.format("{}/var/lib/dbus/machine-id", root), "0123456789abcdef0123456789abcdef\n") catch {}
-  _ = fs.write_text(strings.format("{}/etc/ssh/ssh_host_ed25519_key", root), "key") catch {}
-  _ = fs.write_text(strings.format("{}/etc/ssh/ssh_host_rsa_key.pub", root), "pub") catch {}
-  _ = fs.write_text(strings.format("{}/etc/ssh/sshd_config", root), "Port 22\n") catch {}
+  fs.write_text(strings.format("{}/etc/machine-id", root), "0123456789abcdef0123456789abcdef\n") catch {}
+  fs.write_text(strings.format("{}/var/lib/dbus/machine-id", root), "0123456789abcdef0123456789abcdef\n") catch {}
+  fs.write_text(strings.format("{}/etc/ssh/ssh_host_ed25519_key", root), "key") catch {}
+  fs.write_text(strings.format("{}/etc/ssh/ssh_host_rsa_key.pub", root), "pub") catch {}
+  fs.write_text(strings.format("{}/etc/ssh/sshd_config", root), "Port 22\n") catch {}
   ci := strings.format("{}/bin/cloud-init", root)
   if cloud_init.len > 0 { testing.expect(write_stub_tool(ci, cloud_init), "stub cloud-init written") }
 
@@ -120,7 +122,7 @@ fn run_wrapper(base: str, case_name: str, script: str, generalize: bool, cloud_i
   testing.expect(!contains(w, "shutdown") && !contains(w, " /etc/") && !contains(w, " /var/lib/") && !contains(w, "/dev/ttyS0"), "the wrapper under test touches only the scratch root")
   if contains(w, "shutdown") || contains(w, " /etc/") || contains(w, "/dev/ttyS0") { return .{ root: root } }
   path := strings.format("{}/wrapper.sh", root)
-  _ = fs.write_text(path, w) catch {}
+  fs.write_text(path, w) catch {}
 
   bash := process.find_executable("bash") catch ""
   testing.expect(bash.len > 0, "bash is installed")
@@ -157,7 +159,7 @@ fn test_wrapper_run_generalizes_only_a_successful_build() {
     run := run_wrapper(sc.dir, "ok", ok_script, true, stub)
     testing.expect(run.ok, run.output)
     testing.expect(read_text(root_file(&run, "cloud-init.log")) == "clean --logs --seed\n", "cloud-init clean --logs --seed ran")
-    mid := fs.metadata(root_file(&run, "etc/machine-id")) catch fs.Metadata{ size: 99 }
+    mid := fs.metadata(root_file(&run, "etc/machine-id")) catch .{ size: 99 }
     testing.expect(fs.exists(root_file(&run, "etc/machine-id")) && mid.size == 0, "machine-id is emptied, not removed")
     link := fs.read_link(root_file(&run, "var/lib/dbus/machine-id")) catch ""
     testing.expect(link == root_file(&run, "etc/machine-id"), "the dbus machine-id links to /etc/machine-id")
@@ -188,7 +190,7 @@ fn test_wrapper_run_generalizes_only_a_successful_build() {
     nocloud := run_wrapper(sc.dir, "nocloudinit", ok_script, true, "")
     testing.expect(nocloud.ok, nocloud.output)
     testing.expect(fs.exists(root_file(&nocloud, "etc/ssh/ssh_host_ed25519_key")), "host keys kept without cloud-init")
-    nmid := fs.metadata(root_file(&nocloud, "etc/machine-id")) catch fs.Metadata{ size: 99 }
+    nmid := fs.metadata(root_file(&nocloud, "etc/machine-id")) catch .{ size: 99 }
     testing.expect(nmid.size == 0, "machine-id emptied without cloud-init")
   }
 }

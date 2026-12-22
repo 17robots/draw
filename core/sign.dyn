@@ -4,9 +4,9 @@
 use "core/crypto/ed25519"
 use "core/io"
 use "core/slice"
-use "heap/encoding/base64"
-use json "heap/encoding/json"
-use "heap/strings"
+use "core/encoding/base64"
+use json "core/encoding/json"
+use "core/strings"
 use "std/console"
 use "std/crypto/random"
 use "std/fs"
@@ -69,7 +69,11 @@ pub fn normalize_image_digest(raw: str) str in region {
   _ = slice.copy(out[0..7], "sha256:")
   for i in 0..64 {
     c := s[i]
-    out[7 + i] = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+    if c >= 'A' && c <= 'Z' {
+      out[7 + i] = c + 32
+    } else {
+      out[7 + i] = c
+    }
   }
   return strings.from_bytes(out)
 }
@@ -88,7 +92,8 @@ fn read_secret_file(path: str, max_bytes: usize) []u8!io.IoErr in region {
   defer fs.close(&f)
   meta := try fs.file_metadata(&f)
   if meta.size > max_bytes { fail .Capacity }
-  cap := if meta.size > 0 { #cast(usize, meta.size) + 1 } else { max_bytes + 1 }
+  cap: usize = max_bytes + 1
+  if meta.size > 0 { cap = #cast(usize, meta.size) + 1 }
   buf := #try_alloc([]u8, cap) catch { fail .Capacity }
   total: usize = 0
   for total < buf.len {
@@ -120,7 +125,8 @@ pub fn generate_ed25519_keypair() SigningKeypair!io.IoErr in region out {
 // one (plus `<key_path>.pub`) via `fs.create_private` + `fs.rename_exclusive` so concurrent
 // `draw bake --sign` workers (and processes) never race or hold a mutex across file I/O.
 pub fn ensure_signing_key(key_path: str) SigningKeypair!io.IoErr in region out {
-  path := if key_path.len > 0 { key_path } else { ".draw/signing.key" }
+  path: str = ".draw/signing.key"
+  if key_path.len > 0 { path = key_path }
   pub_path := strings.format("{}.pub", path)
 
   if fs.exists(path) { return try load_existing_signing_key(path, pub_path) }
@@ -142,13 +148,13 @@ pub fn ensure_signing_key(key_path: str) SigningKeypair!io.IoErr in region out {
     io.write_str(fs.writer(&priv_f), strings.format("{}\n", kp.private_b64)) catch { write_ok = false }
     fs.close(&priv_f)
     if !write_ok {
-      _ = fs.remove(tmp_path) catch {}
+      fs.remove(tmp_path) catch {}
       fail .InvalidInput
     }
     published := true
     fs.rename_exclusive(tmp_path, path) catch { published = false }
     if !published {
-      _ = fs.remove(tmp_path) catch {}
+      fs.remove(tmp_path) catch {}
       if fs.exists(path) {
         in out { return try load_existing_signing_key(path, pub_path) }
       }
@@ -239,12 +245,14 @@ fn sign_build_result_with_digest(
   pre_digest: str,
   pre_sbom_sha: str,
 ) str!io.IoErr in region out {
-  _ = fs.make_directory_all(".draw") catch {}
+  fs.make_directory_all(".draw") catch {}
   out_path := strings.format(".draw/{}.sig.json", stem)
   region scratch(label: "draw.sign.attest", limit: 1 * MiB, block: 64 * 1024) {
-    sbom_sha := if pre_sbom_sha.len > 0 { pre_sbom_sha } else { sha256_file_hex(res.sbom_path) }
+    sbom_sha := pre_sbom_sha
+    if sbom_sha.len == 0 { sbom_sha = sha256_file_hex(res.sbom_path) }
     // Sign the image's content digest only; without one there is nothing to attest to.
-    digest := if pre_digest.len > 0 { pre_digest } else { signed_subject_digest(res) }
+    digest := pre_digest
+    if digest.len == 0 { digest = signed_subject_digest(res) }
     if digest.len == 0 { fail .InvalidInput }
 
     ts := now_unix_secs()
@@ -320,20 +328,23 @@ fn write_slsa_provenance_with(
   pre_subject: str,
   pre_sbom_sha: str,
 ) str!io.IoErr in region out {
-  _ = fs.make_directory_all(".draw") catch {}
+  fs.make_directory_all(".draw") catch {}
   out_path := strings.format(".draw/{}.slsa.intoto.json", stem)
   region scratch(label: "draw.sign.slsa", limit: 1 * MiB, block: 64 * 1024) {
     pub_raw := base64.decode_str(kp.public_b64) catch { fail .InvalidInput }
     key_id := strings.format("sha256:{}", sha256_hex(pub_raw))
 
     // An in-toto subject needs a sha256: a VM image identified by its id gets the SHA-256 of that id.
-    subject := if pre_subject.len > 0 { pre_subject } else { signed_subject_digest(res) }
+    subject := pre_subject
+    if subject.len == 0 { subject = signed_subject_digest(res) }
     subj_sha := normalize_subject_sha256(subject)
     if subj_sha.len == 0 && res.target != "oci" && subject.len > 0 { subj_sha = sha256_hex(subject) }
     if subj_sha.len == 0 { fail .InvalidInput }
-    subj_name := if res.primary_tag.len > 0 { res.primary_tag } else { recipe_name }
+    subj_name := recipe_name
+    if res.primary_tag.len > 0 { subj_name = res.primary_tag }
 
-    sbom_sha := if pre_sbom_sha.len > 0 { pre_sbom_sha } else { sha256_file_hex(res.sbom_path) }
+    sbom_sha := pre_sbom_sha
+    if sbom_sha.len == 0 { sbom_sha = sha256_file_hex(res.sbom_path) }
     dt := time.date_time(time.realtime_now(), 0)
 
     sb := strings.make_builder(640)
@@ -550,7 +561,8 @@ fn verify_slsa_provenance_bytes(raw: []const u8, prov_path: str, pub_key_arg: st
   s0 := json.at(subjs, 0)
   subj_name := json.get<str>(s0, "name") catch ""
   s0_dig := json.object_get(s0, "digest")
-  subj_sha := if json.is_object(s0_dig) { json.get<str>(s0_dig, "sha256") catch "" } else { "" }
+  subj_sha: str = ""
+  if json.is_object(s0_dig) { subj_sha = json.get<str>(s0_dig, "sha256") catch "" }
   if !is_hex64(subj_sha) {
     return .{ ok: false, error: "in-toto subject missing valid sha256 digest" }
   }
@@ -572,7 +584,8 @@ fn verify_slsa_provenance_bytes(raw: []const u8, prov_path: str, pub_key_arg: st
         d0 := json.at(rdeps, 0)
         uri := json.get<str>(d0, "uri") catch ""
         ddig := json.object_get(d0, "digest")
-        exp_sha := if json.is_object(ddig) { json.get<str>(ddig, "sha256") catch "" } else { "" }
+        exp_sha: str = ""
+        if json.is_object(ddig) { exp_sha = json.get<str>(ddig, "sha256") catch "" }
         serr := check_signed_sbom(uri, exp_sha, require_sbom, remote, &sbom_ok, &sbom_skipped)
         if serr.len > 0 {
           return .{
@@ -775,7 +788,11 @@ pub fn parse_oci_ref(raw: str, tls_verify: bool) OciRefParts in region {
     // Strip optional `:tag` before `@digest` in `repo:tag@sha256:...`.
     last_slash := strings.find_last_byte(lhs, '/') catch 0
     last_colon := strings.find_last_byte(lhs, ':') catch 0
-    repo = if last_colon > last_slash { lhs[..last_colon] } else { lhs }
+    if last_colon > last_slash {
+      repo = lhs[..last_colon]
+    } else {
+      repo = lhs
+    }
   } else {
     last_slash := strings.find_last_byte(rest, '/') catch 0
     last_colon := strings.find_last_byte(rest, ':') catch 0
@@ -789,7 +806,11 @@ pub fn parse_oci_ref(raw: str, tls_verify: bool) OciRefParts in region {
   sig_buf := #alloc([]u8, tag.len + 4)
   for i in 0..tag.len {
     c := tag[i]
-    sig_buf[i] = if c == ':' { '-' } else { c }
+    if c == ':' {
+      sig_buf[i] = '-'
+    } else {
+      sig_buf[i] = c
+    }
   }
   _ = slice.copy(sig_buf[tag.len..], ".sig")
   return .{
@@ -962,11 +983,13 @@ fn oci_resolve_registry_auth_pooled(pool: *http.ClientPool, parts: *const OciRef
     }
     svc := extract_auth_param(www_auth, "service")
     scope := strings.format("repository:{}:{}", parts.repo, actions)
-    qsep := if strings.contains(realm, "?") { "&" } else { "?" }
-    tok_url := if svc.len > 0 {
-      strings.format("{}{}service={}&scope={}", realm, qsep, url_encode_oci_param(svc), url_encode_oci_param(scope))
+    qsep: str = "?"
+    if strings.contains(realm, "?") { qsep = "&" }
+    tok_url: str = ""
+    if svc.len > 0 {
+      tok_url = strings.format("{}{}service={}&scope={}", realm, qsep, url_encode_oci_param(svc), url_encode_oci_param(scope))
     } else {
-      strings.format("{}{}scope={}", realm, qsep, url_encode_oci_param(scope))
+      tok_url = strings.format("{}{}scope={}", realm, qsep, url_encode_oci_param(scope))
     }
     thdr_buf: [1]http.Header
     n_thdrs: usize = 0
@@ -1168,9 +1191,11 @@ fn oci_upload_blob_pooled(pool: *http.ClientPool, parts: *const OciRefParts, dat
   if loc.len == 0 { return strings.format("registry gave no upload Location for blob {}", digest) }
   target := upload_target(parts, loc)
   if target.error.len > 0 { return target.error }
-  put_auth := if target.send_auth { auth_hdr } else { "" }
+  put_auth: str = ""
+  if target.send_auth { put_auth = auth_hdr }
   put_url := target.url
-  sep := if strings.contains(put_url, "?") { "&" } else { "?" }
+  sep: str = "?"
+  if strings.contains(put_url, "?") { sep = "&" }
   r2 := oci_http_pooled(pool, "PUT", strings.format("{}{}digest={}", put_url, sep, digest), "application/octet-stream", data, tls_verify, "", put_auth) catch {
     return strings.format("cannot reach registry to finish uploading blob {}", digest)
   }

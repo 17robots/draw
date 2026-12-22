@@ -6,7 +6,7 @@
 // 5. Throttled AWS `GetConsoleOutput` polling.
 // 6. Parallel multipart DO Spaces upload with >4 parts and deterministic ascending completion order.
 
-use "heap/strings"
+use "core/strings"
 use "std/fs"
 use "std/net/http"
 use "std/process"
@@ -108,7 +108,7 @@ fn test_os_context_watcher_detects_edits_and_falls_back_cleanly() {
     testing.expect(edit_ev == WatchWaitChanged || edit_ev == WatchWaitRescan, "watcher detects file edit")
 
     // Creating a new subdirectory triggers WatchWaitRescan so watches can be refreshed.
-    _ = fs.make_directory_all(strings.format("{}/src/nested", dir)) catch {}
+    fs.make_directory_all(strings.format("{}/src/nested", dir)) catch {}
     dir_ev := context_watcher_wait(&cw, 500)
     testing.expect(dir_ev == WatchWaitRescan, "creating a subdirectory requests watch resync")
 
@@ -276,7 +276,7 @@ fn test_cached_sbom_reuse_on_cache_hit_with_signing() {
 
     // Non-regular file (symlink) MUST NOT be reused as a cached SBOM.
     sym_path := strings.format("{}/sym.sbom.json", sc.dir)
-    _ = fs.symbolic_link(sbom_path, sym_path) catch {}
+    fs.symbolic_link(sbom_path, sym_path) catch {}
     if fs.exists(sym_path) {
       testing.expect(!try_reuse_cached_sbom(sym_path, &base_res, &other_sha), "symlink SBOM rejected")
     }
@@ -313,7 +313,7 @@ fn test_parallel_multi_arch_and_tag_push_waves() {
     r := &loaded.recipe
     opts := BuildOptions{}
     cf_path := strings.format("{}/ma.Containerfile", sc.dir)
-    _ = fs.write_text(cf_path, "FROM alpine:3.20\n") catch {}
+    fs.write_text(cf_path, "FROM alpine:3.20\n") catch {}
 
     // Multi-arch build uses `--iidfile` per arch and adds them in deterministic `plats` order.
     merr := build_podman_multi_arch(stub_podman, cf_path, r, &opts, "ma-app", r.tags[0], r.platforms, inherit_env(), 60)
@@ -367,7 +367,7 @@ fn test_do_spaces_parallel_multipart_many_parts_ordered_completion() {
     // 80 bytes split into 10 parts of 8 bytes (> SpacesUploadWorkers=4), verifying workers loop
     // across multiple parts with seek+hash+PUT and CompleteMultipartUpload orders parts 1..10.
     disk_path := strings.format("{}/ten-parts.qcow2", sc.dir)
-    _ = fs.write_text(disk_path, "0000000111111112222222233333333444444445555555566666666777777778888888899999999a") catch {}
+    fs.write_text(disk_path, "0000000111111112222222233333333444444445555555566666666777777778888888899999999a") catch {}
 
     m := #alloc(MockCloud)
     t := mock_start("do-many", m)

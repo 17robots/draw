@@ -1,7 +1,7 @@
 // Mutation fuzz targets for `draw` OCI & DSSE supply-chain parsers and the DigitalOcean / Spaces
 // answer parsers (`dyn fuzz core`).
 
-use "heap/strings"
+use "core/strings"
 
 fn fuzz_oci_ref_and_dsse_pae(data: []const u8) {
   region {

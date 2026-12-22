@@ -3,14 +3,14 @@
 // The qemu tools are shell stubs found through `BuildOptions.vm_tool_path`.
 
 use "core/io"
-use "heap/strings"
+use "core/strings"
 use "std/fs"
 use "std/process"
 use "std/testing"
 
 // Writes an executable `#!/bin/sh` stub at `path`.
 fn write_stub_tool(path: str, body: str) bool {
-  _ = fs.remove(path) catch {}
+  fs.remove(path) catch {}
   f := fs.create_private_executable(path) catch { return false }
   defer fs.close(&f)
   io.write_str(fs.writer(&f), body) catch { return false }
@@ -39,11 +39,11 @@ fn test_qemu_without_qemu_img_fails_and_writes_no_disk() {
     sc := scratch_enter("draw-qemu-test-noimg")
     defer scratch_leave(&sc)
     dir := sc.dir
-    _ = fs.make_directory_all(strings.format("{}/bin", dir)) catch {}
-    _ = fs.make_directory_all(strings.format("{}/out", dir)) catch {}
+    fs.make_directory_all(strings.format("{}/bin", dir)) catch {}
+    fs.make_directory_all(strings.format("{}/out", dir)) catch {}
     base := strings.format("{}/base.qcow2", dir)
     out := strings.format("{}/out/disk.qcow2", dir)
-    _ = fs.write_text(base, "QFI\xfbbase") catch {}
+    fs.write_text(base, "QFI\xfbbase") catch {}
 
     r := qemu_recipe("qemu-noimg", base, out, "")
     opts := BuildOptions{ vm_tool_path: strings.format("{}/bin", dir) }
@@ -61,7 +61,7 @@ fn test_qemu_missing_or_unreadable_base_fails_and_writes_no_disk() {
     sc := scratch_enter("draw-qemu-test-nobase")
     defer scratch_leave(&sc)
     dir := sc.dir
-    _ = fs.make_directory_all(strings.format("{}/bin", dir)) catch {}
+    fs.make_directory_all(strings.format("{}/bin", dir)) catch {}
     log := strings.format("{}/qemu-img.log", dir)
     testing.expect(write_stub_tool(strings.format("{}/bin/qemu-img", dir), qemu_img_stub(log)), "stub qemu-img written")
     opts := BuildOptions{ vm_tool_path: strings.format("{}/bin", dir) }
@@ -80,7 +80,7 @@ fn test_qemu_missing_or_unreadable_base_fails_and_writes_no_disk() {
     expect_no_disk(out, "directory as base")
 
     empty_base := strings.format("{}/empty.qcow2", dir)
-    _ = fs.write_text(empty_base, "") catch {}
+    fs.write_text(empty_base, "") catch {}
     empty_r := qemu_recipe("qemu-nobase", empty_base, out, "")
     res3 := build_vm_recipe(&empty_r, &opts)
     testing.expect(!res3.ok && contains(res3.error, "is empty"), res3.error)
@@ -88,13 +88,13 @@ fn test_qemu_missing_or_unreadable_base_fails_and_writes_no_disk() {
 
     // An unreadable base (skipped where permissions do not apply, e.g. running as root).
     locked := strings.format("{}/locked.qcow2", dir)
-    _ = fs.write_text(locked, "QFI\xfbbase") catch {}
-    lf := fs.open(locked) catch fs.File{}
+    fs.write_text(locked, "QFI\xfbbase") catch {}
+    lf := fs.open(locked) catch .{}
     if fs.is_open(&lf) {
-      _ = fs.set_permissions(&lf, 0) catch {}
+      fs.set_permissions(&lf, 0) catch {}
       fs.close(&lf)
     }
-    probe := fs.open(locked) catch fs.File{}
+    probe := fs.open(locked) catch .{}
     if fs.is_open(&probe) {
       fs.close(&probe)
     } else {
@@ -113,11 +113,11 @@ fn test_qemu_builds_disk_with_stub_tools() {
     defer scratch_leave(&sc)
     dir := sc.dir
     rel_base := ".draw/qemu-ok-base.qcow2"
-    _ = fs.make_directory_all(strings.format("{}/bin", dir)) catch {}
-    _ = fs.make_directory_all(".draw") catch {}
+    fs.make_directory_all(strings.format("{}/bin", dir)) catch {}
+    fs.make_directory_all(".draw") catch {}
     log := strings.format("{}/qemu-img.log", dir)
     testing.expect(write_stub_tool(strings.format("{}/bin/qemu-img", dir), qemu_img_stub(log)), "stub qemu-img written")
-    _ = fs.write_text(rel_base, "QFI\xfbbase") catch {}
+    fs.write_text(rel_base, "QFI\xfbbase") catch {}
     // The output directory does not exist yet: the build creates it.
     out := strings.format("{}/images/disk.qcow2", dir)
     emit := strings.format("{}/generated/vm.dcf", dir)
@@ -144,13 +144,13 @@ fn test_qemu_later_step_failure_leaves_no_disk() {
     sc := scratch_enter("draw-qemu-test-late")
     defer scratch_leave(&sc)
     dir := sc.dir
-    _ = fs.make_directory_all(strings.format("{}/fail", dir)) catch {}
-    _ = fs.make_directory_all(strings.format("{}/boot", dir)) catch {}
-    _ = fs.make_directory_all(strings.format("{}/noiso", dir)) catch {}
+    fs.make_directory_all(strings.format("{}/fail", dir)) catch {}
+    fs.make_directory_all(strings.format("{}/boot", dir)) catch {}
+    fs.make_directory_all(strings.format("{}/noiso", dir)) catch {}
     base := strings.format("{}/base.qcow2", dir)
     out := strings.format("{}/disk.qcow2", dir)
     log := strings.format("{}/qemu-img.log", dir)
-    _ = fs.write_text(base, "QFI\xfbbase") catch {}
+    fs.write_text(base, "QFI\xfbbase") catch {}
 
     // qemu-img writes part of a disk, then fails.
     _ = write_stub_tool(strings.format("{}/fail/qemu-img", dir), "#!/bin/sh\nfor a in \"$@\"; do last=\"$a\"; done\nprintf 'QFI' > \"$last\"\necho 'qemu-img: disk full' >&2\nexit 1\n")
@@ -205,8 +205,8 @@ fn test_qemu_boot_succeeds_only_when_provisioning_reports_success() {
     out := strings.format("{}/disk.qcow2", dir)
     img_log := strings.format("{}/qemu-img.log", dir)
     sys_log := strings.format("{}/qemu-system.log", dir)
-    _ = fs.make_directory_all(dir) catch {}
-    _ = fs.write_text(base, "QFI\xfbbase") catch {}
+    fs.make_directory_all(dir) catch {}
+    fs.write_text(base, "QFI\xfbbase") catch {}
     r := qemu_recipe("qemu-bootres", base, out, ", boot = true")
 
     // Each case: what the guest printed on its serial console, and whether the build succeeds.
@@ -219,11 +219,11 @@ fn test_qemu_boot_succeeds_only_when_provisioning_reports_success() {
     for i in 0..cases.len {
       region scratch {
         bin := strings.format("{}/bin{}", dir, i)
-        _ = fs.make_directory_all(bin) catch {}
+        fs.make_directory_all(bin) catch {}
         _ = write_stub_tool(strings.format("{}/qemu-img", bin), qemu_img_stub(img_log))
         _ = write_stub_tool(strings.format("{}/genisoimage", bin), "#!/bin/sh\nwhile [ $# -gt 0 ]; do if [ \"$1\" = -output ]; then o=\"$2\"; fi; shift; done\nprintf iso > \"$o\"\n")
         _ = write_stub_tool(strings.format("{}/qemu-system-x86_64", bin), qemu_system_stub(sys_log, cases[i]))
-        _ = fs.remove(out) catch {}
+        fs.remove(out) catch {}
         res := build_vm_recipe(&r, &BuildOptions{ vm_tool_path: bin })
         if i == 0 {
           testing.expect(res.ok, res.error)

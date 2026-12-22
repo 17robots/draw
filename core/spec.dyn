@@ -1,7 +1,7 @@
 // DCF schema loader, validator, and typed recipe decoder for draw.
 
 use "core/io"
-use "heap/strings"
+use "core/strings"
 use "std/fs"
 use dcf "../deps/dcf"
 use schemas "../schemas"
@@ -271,10 +271,10 @@ pub fn load_recipe_file(path: str) LoadRecipeResult in region out {
     base := dir_of(path)
     if base != "." {
       if res.recipe.context.len > 0 && res.recipe.context[0] != '/' {
-        res.recipe.context = if res.recipe.context == "." {
-          #clone(base)
+        if res.recipe.context == "." {
+          res.recipe.context = #clone(base)
         } else {
-          join_path(base, res.recipe.context)
+          res.recipe.context = join_path(base, res.recipe.context)
         }
       }
       if res.recipe.output_dcf.len > 0 && res.recipe.output_dcf[0] != '/' {
@@ -339,24 +339,29 @@ fn clone_nonempty(s: str) str in region {
 }
 
 fn val_str(v: *const dcf.Value, fallback: str) str {
-  return if dcf.kind(v) == .String { v.text } else { fallback }
+  if dcf.kind(v) == .String { return v.text }
+  return fallback
 }
 
 fn val_str_owned(v: *const dcf.Value, fallback: str) str in region {
-  return if dcf.kind(v) == .String { clone_nonempty(v.text) } else { fallback }
+  if dcf.kind(v) == .String { return clone_nonempty(v.text) }
+  return fallback
 }
 
 fn val_bool(v: *const dcf.Value, fallback: bool) bool {
-  return if dcf.kind(v) == .Bool { v.boolean } else { fallback }
+  if dcf.kind(v) == .Bool { return v.boolean }
+  return fallback
 }
 
 fn val_u32(v: *const dcf.Value, fallback: u32) u32 {
-  return if dcf.kind(v) == .Integer && !v.negative { #cast(u32, v.magnitude) } else { fallback }
+  if dcf.kind(v) == .Integer && !v.negative { return #cast(u32, v.magnitude) }
+  return fallback
 }
 
 fn val_u64(v: *const dcf.Value, fallback: u64) u64 {
   k := dcf.kind(v)
-  return if (k == .Integer || k == .Duration || k == .Size) && !v.negative { v.magnitude } else { fallback }
+  if (k == .Integer || k == .Duration || k == .Size) && !v.negative { return v.magnitude }
+  return fallback
 }
 
 fn decode_str_list(v: *const dcf.Value) []str in region {
@@ -533,8 +538,9 @@ fn decode_stage_node(it: *const dcf.Value, default_name: str) StageSpec in regio
     }
   }
   hc_node := dcf.get(it, "healthcheck")
-  hc: HealthcheckSpec = if dcf.kind(hc_node) == .String && hc_node.text.len > 0 {
-    .{
+  hc: HealthcheckSpec = .{ enabled: false }
+  if dcf.kind(hc_node) == .String && hc_node.text.len > 0 {
+    hc = .{
       enabled: true,
       cmd: clone_nonempty(hc_node.text),
       interval_ns: 30000000000,
@@ -542,15 +548,13 @@ fn decode_stage_node(it: *const dcf.Value, default_name: str) StageSpec in regio
       retries: 3,
     }
   } else if dcf.kind(hc_node) == .Table {
-    .{
+    hc = .{
       enabled: true,
       cmd: val_str_owned(dcf.get(hc_node, "cmd"), ""),
       interval_ns: val_u64(dcf.get(hc_node, "interval"), 30000000000),
       timeout_ns: val_u64(dcf.get(hc_node, "timeout"), 5000000000),
       retries: val_u32(dcf.get(hc_node, "retries"), 3),
     }
-  } else {
-    .{ enabled: false }
   }
   steps: [..]StageStepSpec
   snode := dcf.get(it, "steps")
@@ -579,7 +583,8 @@ fn decode_stage_node(it: *const dcf.Value, default_name: str) StageSpec in regio
     }
   }
   raw_sname := val_str_owned(dcf.get(it, "name"), "")
-  sname := if raw_sname.len > 0 { raw_sname } else { default_name }
+  sname := default_name
+  if raw_sname.len > 0 { sname = raw_sname }
   return .{
     name: sname,
     from: val_str_owned(dcf.get(it, "from"), ""),
@@ -708,10 +713,13 @@ fn decode_recipe(root: *const dcf.Value) LoadRecipeResult in region {
         if vcmd.len > 0 {
           vexp := val_str_owned(dcf.get(vit, "expect"), "")
           vcode_n := dcf.get(vit, "expect_exit")
-          vcode: i32 = if dcf.kind(vcode_n) == .Integer {
-            if vcode_n.negative { -(#cast(i32, vcode_n.magnitude)) } else { #cast(i32, vcode_n.magnitude) }
-          } else {
-            0
+          vcode: i32 = 0
+          if dcf.kind(vcode_n) == .Integer {
+            if vcode_n.negative {
+              vcode = -(#cast(i32, vcode_n.magnitude))
+            } else {
+              vcode = #cast(i32, vcode_n.magnitude)
+            }
           }
           #push(&ver_list, .{ cmd: vcmd, expect: vexp, expect_exit: vcode })
         }

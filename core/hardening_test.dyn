@@ -2,7 +2,7 @@
 // key, the context hash / ignore rules and the SBOM gates.
 
 use "core/slice"
-use "heap/strings"
+use "core/strings"
 use "std/fs"
 use "std/testing"
 
@@ -30,7 +30,7 @@ fn test_verify_trust_root_digest_and_signed_sbom() {
     empty_kp := SigningKeypair{}
     kp := ensure_signing_key(key_path) catch empty_kp
     testing.expect(kp.public_b64.len > 0, "signing key generated")
-    _ = fs.write_text(pub_path, "c3RhbGUtcHVibGljLWtleS1mcm9tLWFub3RoZXIta2V5IQ==\n") catch {}
+    fs.write_text(pub_path, "c3RhbGUtcHVibGljLWtleS1mcm9tLWFub3RoZXIta2V5IQ==\n") catch {}
     _ = ensure_signing_key(key_path) catch empty_kp
     testing.expect(strings.trim(read_text(pub_path)) == kp.public_b64, "stale .pub regenerated from the private key")
 
@@ -70,7 +70,7 @@ fn test_verify_trust_root_digest_and_signed_sbom() {
     testing.expect(contains(read_text(sig), TestDigest), "envelope payload carries the image digest")
 
     // A signed SBOM that has gone missing fails, unless the caller opts out.
-    _ = fs.remove(res.sbom_path) catch {}
+    fs.remove(res.sbom_path) catch {}
     gone := verify_signature_file(sig, pub_path, true)
     testing.expect(!gone.ok && contains(gone.error, "not found"), "missing signed SBOM fails verify")
     skipped := verify_signature_file(sig, pub_path, false)
@@ -218,8 +218,8 @@ fn test_render_hash_covers_build_inputs() {
 fn write_file_in(dir: str, rel: str, body: str) in region {
   full := strings.format("{}/{}", dir, rel)
   slash := strings.find_last_byte(full, '/') catch 0
-  _ = fs.make_directory_all(full[..slash]) catch {}
-  _ = fs.write_text(full, body) catch {}
+  fs.make_directory_all(full[..slash]) catch {}
+  fs.write_text(full, body) catch {}
 }
 
 fn ctx_hash(dir: str, extra: []const str) str in region {
@@ -299,10 +299,10 @@ fn test_context_ignore_semantics_depth_and_symlinks() {
 
     // A symlink is hashed by its target text.
     link := strings.format("{}/current", dir)
-    _ = fs.symbolic_link("app.txt", link) catch {}
+    fs.symbolic_link("app.txt", link) catch {}
     h6 := ctx_hash(dir, rules)
-    _ = fs.remove(link) catch {}
-    _ = fs.symbolic_link("sub/debug.log", link) catch {}
+    fs.remove(link) catch {}
+    fs.symbolic_link("sub/debug.log", link) catch {}
     testing.expect(h6 != ctx_hash(dir, rules), "retargeting a symlink changes the context hash")
 
     // The builder gets the same list draw hashed with.
@@ -346,7 +346,7 @@ fn test_attachment_push_failure_is_reported() {
   region {
     sc := scratch_enter("draw-push-fail-test")
     defer scratch_leave(&sc)
-    _ = fs.write_text("a.sig.json", "{}") catch {}
+    fs.write_text("a.sig.json", "{}") catch {}
     err := push_oci_attestation("127.0.0.1:1/app:v1", TestDigest, "a.sig.json", false)
     testing.expect(err.len > 0, "push to an unreachable registry fails")
     testing.expect(push_oci_sbom("127.0.0.1:1/app:v1", TestDigest, "missing.json", false).len > 0, "push of a missing file fails")
@@ -488,7 +488,7 @@ fn test_raw_public_key_with_slash() {
     }
     testing.expect(strings.contains(kp.public_b64, "/"), "found a key whose base64 has a slash")
     key_path := scratch_path(&sc, "k")
-    _ = fs.write_text(key_path, strings.format("{}\n", kp.private_b64)) catch {}
+    fs.write_text(key_path, strings.format("{}\n", kp.private_b64)) catch {}
     res := BuildResult{ ok: true, target: "oci", primary_tag: "localhost/slash:v1", image_digest: TestDigest, recipe_hash: "r", context_hash: "c" }
     sig := sign_build_result("slash-unit", &res, key_path) catch ""
     testing.expect(sig.len > 0, "signed")
@@ -518,7 +518,7 @@ fn test_vm_builds_sign() {
     testing.expect(vr.ok && vr.digest == "ami-0123456789abcdef0", vr.error)
 
     // A qemu disk is signed by the SHA-256 of the disk file.
-    _ = fs.write_text(disk, "disk") catch {}
+    fs.write_text(disk, "disk") catch {}
     q := BuildResult{ target: "qemu", artifact_id: disk }
     testing.expect(signed_subject_digest(&q) == strings.format("sha256:{}", sha256_hex("disk")), "qemu disk digest")
     none := BuildResult{ target: "oci", artifact_id: "abc" }
@@ -573,13 +573,13 @@ fn test_key_in_read_only_dir() {
     sc := scratch_enter("draw-ro-key-test")
     defer scratch_leave(&sc)
     dir := scratch_path(&sc, "ro")
-    _ = fs.make_directory_all(dir) catch {}
+    fs.make_directory_all(dir) catch {}
     // Runs before scratch_leave, which could not empty a read-only directory.
     defer { _ = chmod_dir(dir, 0o755) }
     empty_kp := SigningKeypair{}
     kp := generate_ed25519_keypair() catch empty_kp
     key_path := strings.format("{}/k", dir)
-    _ = fs.write_text(key_path, strings.format("{}\n", kp.private_b64)) catch {}
+    fs.write_text(key_path, strings.format("{}\n", kp.private_b64)) catch {}
     testing.expect(chmod_dir(dir, 0o555), "directory made read-only")
     loaded := ensure_signing_key(key_path) catch empty_kp
     testing.expect(loaded.public_b64 == kp.public_b64, "the key loads although its .pub cannot be written")
@@ -620,7 +620,7 @@ fn test_bake_targets_have_own_files() {
     p1 := private_temp_file("app.push-digest", "")
     p2 := private_temp_file("app.push-digest", "")
     testing.expect(p1.len > 0 && p2.len > 0 && p1 != p2, "each push gets its own digest file")
-    meta := fs.metadata(p1) catch fs.Metadata{}
+    meta := fs.metadata(p1) catch .{}
     testing.expect((meta.mode & 0o077) == 0, "the digest file is private")
   }
 }

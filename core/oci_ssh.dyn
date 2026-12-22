@@ -2,7 +2,7 @@
 // sends, the remote build and push command, and the digest the remote push reports.
 
 use "core/parse"
-use "heap/strings"
+use "core/strings"
 use "std/fs"
 use "std/process"
 use "std/time"
@@ -181,7 +181,8 @@ pub fn render_remote_ssh_build_script(
 
   if recipe.push || opts.force_push {
     tls_v := recipe.tls_verify && !opts.no_tls_verify
-    tls_f := if !tls_v { " --tls-verify=false" } else { "" }
+    tls_f: str = ""
+    if !tls_v { tls_f = " --tls-verify=false" }
     dig_file := strings.format("{}/.draw-push-digest", rdir)
     strings.push(&b, " && case \"$B\" in *podman) \"$B\" push")
     strings.push(&b, tls_f)
@@ -243,7 +244,7 @@ fn build_oci_remote_ssh(
         in out { return .{ ok: false, error: "cannot create the build context file list in .draw/" } }
       }
       fs.write_text(list_rel, tar_file_list(send_paths)) catch {
-        _ = fs.remove(list_rel) catch {}
+        fs.remove(list_rel) catch {}
         in out { return .{ ok: false, error: strings.format("cannot write the build context file list '{}'", list_rel) } }
       }
       cwd := process.current_directory() catch ""
@@ -251,19 +252,21 @@ fn build_oci_remote_ssh(
     }
     defer {
       if list_rel.len > 0 {
-        _ = fs.remove(list_rel) catch {}
+        fs.remove(list_rel) catch {}
       }
     }
 
     rdir := strings.format("/tmp/draw-remote-{}-{}", recipe.recipe_hash, random_hex(8))
-    port_arg := if ssh_port.len > 0 { strings.format(" -p {}", ssh_port) } else { "" }
+    port_arg: str = ""
+    if ssh_port.len > 0 { port_arg = strings.format(" -p {}", ssh_port) }
 
     // Build every remote command separately and single-quote it for the local shell so local `/bin/sh`
     // never expands `$()`, backticks, or quotes from tags, platforms, args, or paths.
-    prep_remote := if send_paths.len > 0 {
-      strings.format("umask 077 && mkdir -p '{}' && tar -xf - -C '{}'", sh_escape_sq(rdir), sh_escape_sq(rdir))
+    prep_remote: str = ""
+    if send_paths.len > 0 {
+      prep_remote = strings.format("umask 077 && mkdir -p '{}' && tar -xf - -C '{}'", sh_escape_sq(rdir), sh_escape_sq(rdir))
     } else {
-      strings.format("umask 077 && mkdir -p '{}'", sh_escape_sq(rdir))
+      prep_remote = strings.format("umask 077 && mkdir -p '{}'", sh_escape_sq(rdir))
     }
     cf_remote := strings.format("cat > '{}/Containerfile'", sh_escape_sq(rdir))
     build_remote := render_remote_ssh_build_script(rdir, recipe, opts, tags, plats)
@@ -309,7 +312,8 @@ fn build_oci_remote_ssh(
     }
     if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
       err_raw := strings.trim(cap.errors)
-      err := if err_raw.len > 0 { err_raw } else { strings.trim(cap.output) }
+      err := err_raw
+      if err.len == 0 { err = strings.trim(cap.output) }
       in out { ssh_err = strings.format("remote SSH build on '{}' failed: {}", host_spec, err) }
     } else if recipe.push || opts.force_push {
       dig := parse_remote_pushed_digest(cap.output, primary_tag)
