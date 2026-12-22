@@ -858,7 +858,7 @@ fn clone_str_list(items: []const str) []str in region {
 /// Reusable cache of parsed & compiled `.containerignore`/`.dockerignore`/`.drawignore` rules,
 /// validated via stat metadata (mtime, ctime, size, inode, mode) instead of re-reading and
 /// recompiling ignore files on every `draw watch` tick.
-pub struct ContextIgnoreCache {
+pub nocopy struct ContextIgnoreCache {
   mem: region = region(label: "draw.ignore_cache", limit: 16 * MiB),
   valid: bool,
   context_dir: str,

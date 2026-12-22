@@ -254,7 +254,7 @@ pub fn plan_bake_waves(bake: *const BakeSpec, selected: []const str) BakePlan in
 
 const MaxBakeWorkers: usize = 8
 
-struct BakeWorkerOut {
+nocopy struct BakeWorkerOut {
   mem: region = region(label: "draw.bake.worker", limit: 256 * MiB),
   res: BuildResult,
 }
@@ -266,7 +266,7 @@ struct BakeWorkerCtx {
   out: *BakeWorkerOut,
 }
 
-struct BakeWavePool {
+nocopy struct BakeWavePool {
   ctxs: []BakeWorkerCtx,
   next: atomic.AtomicUsize,
 }

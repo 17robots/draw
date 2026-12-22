@@ -16,7 +16,7 @@ pub const WatchWaitFallback: u8 = 3
 // falls back cleanly to adaptive polling instead of exhausting the user's inotify quota.
 const MaxOsWatchDirs: usize = 4096
 
-pub struct ContextWatcher {
+pub nocopy struct ContextWatcher {
   mem: region = region(label: "draw.watcher", limit: 256 * 1024),
   os_active: bool,
   watcher: watch.Watcher,

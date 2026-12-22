@@ -1510,12 +1510,12 @@ struct ArchBuildResult {
   error: str,
 }
 
-struct ArchBuildWorkerOut {
+nocopy struct ArchBuildWorkerOut {
   mem: region = region(label: "draw.oci.arch_out", limit: 16 * MiB),
   results: [..]ArchBuildResult,
 }
 
-struct ArchBuildPool {
+nocopy struct ArchBuildPool {
   cli: str,
   cf_path: str,
   recipe: *const RecipeSpec,
@@ -2073,12 +2073,12 @@ struct TagPushResult {
   error: str,
 }
 
-struct TagPushWorkerOut {
+nocopy struct TagPushWorkerOut {
   mem: region = region(label: "draw.oci.push_out", limit: 4 * MiB),
   results: [..]TagPushResult,
 }
 
-struct TagPushPool {
+nocopy struct TagPushPool {
   cli: str,
   tags: []const str,
   indices: []const usize,
