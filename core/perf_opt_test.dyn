@@ -97,8 +97,11 @@ fn test_os_context_watcher_detects_edits_and_falls_back_cleanly() {
     testing.expect(ok && context_watcher_os_active(&cw), "OS file watcher activated for small context")
     testing.expect(context_watcher_dir_count(&cw) == 2, "watches root and src/ (pruning .git/)")
 
-    // Idle wait times out cleanly without walking the filesystem.
-    _ = context_watcher_drain(&cw)
+    // Drain any asynchronous setup events (e.g. macOS FSEvents coalescing initial writes),
+    // then verify idle wait times out cleanly without walking the filesystem.
+    for _ in 0..5 {
+      if context_watcher_wait(&cw, 20) == WatchWaitTimeout { break }
+    }
     idle_ev := context_watcher_wait(&cw, 30)
     testing.expect(idle_ev == WatchWaitTimeout, "idle watcher returns timeout when nothing changed")
 
