@@ -1156,7 +1156,7 @@ fn gcp_status(body: str) str in region {
   return json.get<str>(doc, "status") catch ""
 }
 
-struct GcpInstanceWait {
+nocopy struct GcpInstanceWait {
   api: *const GcpApi,
   inst_url: str,
   vm_name: str,

@@ -271,7 +271,7 @@ fn transient_status(status: u16) bool {
 }
 
 // One Spaces request retried by `poll_until` until it succeeds or fails for good.
-struct SpacesCall {
+nocopy struct SpacesCall {
   api: *const SpacesApi,
   method: str,
   key: str,
@@ -447,12 +447,12 @@ struct SpacesPartResult {
   error: str,
 }
 
-struct SpacesUploadWorkerOut {
+nocopy struct SpacesUploadWorkerOut {
   mem: region = region(label: "draw.spaces.part_out", limit: 4 * MiB),
   results: [..]SpacesPartResult,
 }
 
-struct SpacesUploadPool {
+nocopy struct SpacesUploadPool {
   api: *const SpacesApi,
   key: str,
   id_q: str,
