@@ -474,3 +474,64 @@ fn test_aws_session_token_block_device_zone_and_userdata_limit() {
     testing.expect(contains(glog, "\"diskSizeGb\":\"25\""), "GCP boot disk includes diskSizeGb")
   }
 }
+
+fn test_loopback_host_bypass_and_root_jail_hardening() {
+  region {
+    // Loopback host validation must reject userinfo / domain-suffix / non-numeric port spoofing.
+    testing.expect(is_loopback_host("localhost"), "localhost ok")
+    testing.expect(is_loopback_host("localhost:5000"), "localhost:5000 ok")
+    testing.expect(is_loopback_host("127.0.0.1:8080"), "127.0.0.1:8080 ok")
+    testing.expect(is_loopback_host("[::1]:5000"), "[::1]:5000 ok")
+    testing.expect(!is_loopback_host("localhost:80@evil.com"), "userinfo spoofing rejected")
+    testing.expect(!is_loopback_host("127.0.0.1:80.evil.com"), "domain suffix after port rejected")
+    testing.expect(!is_loopback_host("[::1]:99999"), "out-of-range port rejected")
+    testing.expect(!is_loopback_host("localhost:0"), "port 0 rejected")
+    testing.expect(!is_loopback_host("localhost:"), "empty port rejected")
+    testing.expect(is_unsafe_plaintext_endpoint("http://localhost:80@evil.com/token"), "spoofed loopback plaintext endpoint rejected")
+    testing.expect(is_unsafe_plaintext_endpoint("http://127.0.0.1:80?x=1") == false, "loopback with query allowed")
+    testing.expect(is_unsafe_plaintext_endpoint("http://127.0.0.1:80@evil.com?x=1"), "spoofed loopback with query rejected")
+
+    http_local := parse_oci_ref("127.0.0.1:5000/org/app:v1", false)
+    testing.expect(!realm_allows_credentials(&http_local, "http://localhost:80@evil.com/token"), "realm userinfo spoofing rejected")
+    testing.expect(!parse_oci_ref(":5000/org/app:v1", true).ok, "empty host :port OCI ref rejected")
+
+    // prune_draw_dir must NEVER follow a symlinked *-seed dir or symlink inside *-seed.
+    sc := scratch_enter("draw-root-jail-test")
+    defer scratch_leave(&sc)
+    fs.make_directory_all("outside") catch {}
+    fs.write_text("outside/keep.txt", "precious") catch {}
+    fs.make_directory_all(".draw/real-seed") catch {}
+    fs.write_text(".draw/real-seed/user-data", "ok") catch {}
+    fs.symbolic_link("../../outside", ".draw/real-seed/escape") catch {}
+    fs.symbolic_link("../outside", ".draw/link-seed") catch {}
+    pr := prune_draw_dir(".draw", 10, false)
+    testing.expect(pr.files_removed >= 2, "pruned both real-seed and link-seed")
+    testing.expect(fs.exists("outside/keep.txt"), "symlink target outside .draw was NOT deleted")
+    testing.expect(!fs.exists(".draw/real-seed"), "real-seed removed")
+    testing.expect(!fs.exists(".draw/link-seed"), "link-seed symlink itself removed")
+
+    // check_signed_sbom rejects symlinked .draw/*.sbom.json via fs.Root.
+    fs.write_text("outside/real.sbom.json", "{}") catch {}
+    fs.symbolic_link("../outside/real.sbom.json", ".draw/evil.sbom.json") catch {}
+    verified := false
+    skipped := false
+    serr := check_signed_sbom(".draw/evil.sbom.json", sha256_hex("{}"), true, nil, &verified, &skipped)
+    testing.expect(serr.len > 0 && contains(serr, "not a regular file"), serr)
+
+    // Context ignore files under fs.Root reject symlinks while still allowing a symlinked context root.
+    fs.make_directory_all("ctx") catch {}
+    fs.write_text("ctx/app.txt", "hello") catch {}
+    fs.write_text("outside/ignore.txt", "app.txt\n") catch {}
+    fs.symbolic_link("../outside/ignore.txt", "ctx/.dockerignore") catch {}
+    pats := load_ignore_patterns("ctx", [])
+    testing.expect(pats.len == 0, "symlinked .dockerignore inside context root rejected by fs.Root")
+
+    // scan_serial_log_file with overlapping carry boundary (300 bytes > 256 overlap window).
+    pad := strings.make_builder(360)
+    for _ in 0..300 { strings.push_byte(&pad, 'x') }
+    strings.push(&pad, "\ndraw-provision-result: ok exit=0\n")
+    fs.write_text(".draw/overlap-serial.log", strings.text(&pad)) catch {}
+    scan := scan_serial_log_file(".draw/overlap-serial.log")
+    testing.expect(scan.has_ok && scan.failure_line.len == 0, "serial log overlap scan found ok marker")
+  }
+}

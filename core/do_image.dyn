@@ -24,7 +24,6 @@ use "core/strings"
 use "std/fs"
 use "std/net/http"
 use "std/process"
-use "std/thread/posix"
 use "std/time"
 use kit "../deps/kit"
 
@@ -568,13 +567,18 @@ fn spaces_upload_worker(ctx: *SpacesUploadWorkerCtx) {
 // Every request is retried on transient errors until `wait` has passed. A failed multipart upload
 // stops remaining workers cleanly and aborts the upload.
 fn spaces_upload(api: *const SpacesApi, key: str, path: str, part_size: u64, wait: i64, interval: i64) UploadOutcome in region out {
-  info := fs.metadata(path) catch {
-    return .{ error: strings.format("cannot read the flattened disk '{}'", path) }
-  }
-  size := info.size
   f := fs.open(path) catch {
     return .{ error: strings.format("cannot read the flattened disk '{}'", path) }
   }
+  info := fs.file_metadata(&f) catch {
+    fs.close(&f)
+    return .{ error: strings.format("cannot read the flattened disk '{}'", path) }
+  }
+  if !fs.is_file(info) {
+    fs.close(&f)
+    return .{ error: strings.format("cannot read the flattened disk '{}'", path) }
+  }
+  size := info.size
   deadline := time.deadline_after(wait)
 
   if size <= part_size {
@@ -651,19 +655,7 @@ fn spaces_upload(api: *const SpacesApi, key: str, path: str, part_size: u64, wai
       ctxs[w] = .{ pool: pool, out: &outs[w] }
     }
 
-    helpers := n_workers - 1
-    threads: [SpacesUploadWorkers]*posix.Thread
-    no_t: *posix.Thread = nil
-    for w in 0..helpers {
-      threads[w] = posix.spawn<SpacesUploadWorkerCtx>(spaces_upload_worker, &ctxs[w + 1], .{ stack_size: 512 * KiB }) catch no_t
-    }
-    // Main thread participates as worker 0 (and handles all parts if thread spawn failed).
-    spaces_upload_worker(&ctxs[0])
-    for w in 0..helpers {
-      if threads[w] != nil {
-        posix.join(threads[w]) catch {}
-      }
-    }
+    run_scoped_slice(ctxs, 512 * KiB, spaces_upload_worker)
 
     // Collate worker results into deterministic ascending part order (1..=total_parts).
     etags := #alloc([]str, total_parts)
@@ -990,6 +982,7 @@ fn bake_do_image(recipe: *const RecipeSpec, opts: *const BuildOptions, creds: *c
     url := s3_presign_get(sp_ep, spaces_object_path(&spaces, key), sp_region, creds.spaces_key, creds.spaces_secret, &t, presign_expiry_secs(img_wait))
     all_secrets: [4]str = [url, creds.token, creds.spaces_secret, creds.spaces_key]
     auth_val := strings.format("Bearer {}", creds.token)
+    import_body := do_import_body(recipe, img_name, url)
     api := DoApi{
       endpoint: ep,
       headers: [
@@ -999,7 +992,7 @@ fn bake_do_image(recipe: *const RecipeSpec, opts: *const BuildOptions, creds: *c
       pool: &do_pool,
     }
     in out {
-      r := curl_request_pooled(api.pool, "POST", strings.format("{}/v2/images", ep), api.headers, do_import_body(recipe, img_name, url))
+      r := curl_request_pooled(api.pool, "POST", strings.format("{}/v2/images", ep), api.headers, import_body)
       if !r.ok {
         fs.remove(partial) catch {}
         why2 := http_failure_detail("DigitalOcean POST /v2/images", &r)

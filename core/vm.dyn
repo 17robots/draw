@@ -5,6 +5,7 @@
 // - `target = qemu`: local qcow2 overlay + NoCloud cloud-init seed ISO + optional headless QEMU live boot baking
 // - `target = do_image`: the qemu boot, flattened, uploaded to Spaces and imported as a DigitalOcean custom image (do_image.dyn)
 
+use crypto_core "core/crypto/core"
 use "core/crypto/hmac"
 use "core/crypto/sha256"
 use "core/io"
@@ -60,7 +61,16 @@ fn check_vm_file_provisioners(recipe: *const RecipeSpec) str in region {
     f := fs.open(p.src) catch {
       return strings.format("file provisioner #{} source '{}' cannot be read", i + 1, p.src)
     }
-    fs.close(&f)
+    defer fs.close(&f)
+    fmeta := fs.file_metadata(&f) catch {
+      return strings.format("file provisioner #{} source '{}' cannot be read", i + 1, p.src)
+    }
+    if !fs.is_file(fmeta) {
+      return strings.format("file provisioner #{} source '{}' is not a regular file", i + 1, p.src)
+    }
+    if fmeta.size > 1 * MiB {
+      return strings.format("file provisioner #{} source '{}' exceeds the 1 MiB inline limit ({} bytes)", i + 1, p.src, fmeta.size)
+    }
   }
   return ""
 }
@@ -164,8 +174,21 @@ pub fn render_cloud_init_user_data(recipe: *const RecipeSpec, script: str) str i
   )
 }
 
+fn build_url_unreserved_table() [256]u8 {
+  t: [256]u8
+  for i in 0..256 {
+    c := #cast(u8, i)
+    if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' {
+      t[i] = 1
+    }
+  }
+  return t
+}
+
+const UrlUnreservedTable: [256]u8 = build_url_unreserved_table()
+
 fn is_url_unreserved(ch: u8) bool {
-  return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.' || ch == '~'
+  return UrlUnreservedTable[ch] != 0
 }
 
 fn url_encode_form(s: str) str in region {
@@ -297,6 +320,7 @@ fn aws_sigv4_post_pooled(pool: *http.ClientPool, endpoint: str, region: str, ser
     if has_tok { signed_headers = "content-type;host;x-amz-date;x-amz-security-token" }
 
     st := sha256.make()
+    defer crypto_core.zeroize_value(&st)
     sha256.update(&st, "POST\n")
     sha256.update(&st, path)
     sha256.update(&st, "\n\ncontent-type:application/x-www-form-urlencoded\nhost:")
@@ -312,9 +336,10 @@ fn aws_sigv4_post_pooled(pool: *http.ClientPool, endpoint: str, region: str, ser
     sha256.update(&st, "\n")
     sha256.update(&st, payload_hash)
     cdig: [32]u8
+    defer crypto_core.zeroize(cdig[..])
     _ = sha256.finish(&st, cdig[..])
-    _ = st
     chex: [64]u8
+    defer crypto_core.zeroize(chex[..])
     _ = hex_encode_n(chex[..], cdig[..], 32)
 
     scope := sigv4_scope(&t, region, service)
@@ -374,6 +399,10 @@ fn qemu_base_image_problem(target: str, path: str) str in region {
     return strings.format("base image '{}' cannot be read", path)
   }
   defer fs.close(&f)
+  finfo := fs.file_metadata(&f) catch {
+    return strings.format("base image '{}' cannot be read", path)
+  }
+  if !fs.is_file(finfo) { return strings.format("base image '{}' is not a regular file", path) }
   probe: [1]u8 = [0]
   read_failed: usize = 2
   got := fs.read(&f, probe[..]) catch read_failed
@@ -470,7 +499,7 @@ fn scan_serial_log_file(path: str) SerialScanResult in region {
     if fl.len > 0 { return .{ has_ok: false, failure_line: #clone(fl) } }
     if strings.contains(chunk, ProvisionOkMarker) { has_ok = true }
     if carry + n > 256 {
-      _ = slice.copy(buf[..256], buf[carry + n - 256..carry + n])
+      _ = slice.move(buf[..256], buf[carry + n - 256..carry + n])
       carry = 256
     } else {
       carry += n

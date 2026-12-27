@@ -1,0 +1,64 @@
+#raw
+// Scoped worker thread helpers isolated under #raw so callers across core/ stay safe Dyn.
+// `run_scoped_pool` and `run_scoped_slice` unconditionally join all spawned workers via
+// `defer thread.scope_join(&scope)` before borrowed parent-region contexts leave scope.
+
+use "std/thread"
+
+fn run_scoped_pool<T>(pool: *T, workers: usize, stack_size: usize, entry: fn(*T)) {
+  if pool == nil || entry == nil { return }
+  if workers <= 1 {
+    entry(pool)
+    return
+  }
+  region scope_mem(label: "draw.scoped_pool", limit: 64 * 1024) {
+    scope := thread.scope()
+    defer thread.scope_join(&scope)
+    for _ in 0..workers - 1 {
+      thread.scope_spawn_raw(
+        &scope,
+        #cast(fn(rawptr), entry),
+        #cast(rawptr, pool),
+        .{ stack_size: stack_size },
+      ) catch {}
+    }
+    entry(pool)
+  }
+}
+
+fn run_scoped_slice<T>(ctxs: []T, stack_size: usize, entry: fn(*T)) {
+  if ctxs.len == 0 || entry == nil { return }
+  if ctxs.len == 1 {
+    entry(&ctxs[0])
+    return
+  }
+  region scope_mem(label: "draw.scoped_slice", limit: 64 * 1024) {
+    scope := thread.scope()
+    defer thread.scope_join(&scope)
+    unspawned: [..]usize
+    for w in 1..ctxs.len {
+      thread.scope_spawn_raw(
+        &scope,
+        #cast(fn(rawptr), entry),
+        #cast(rawptr, &ctxs[w]),
+        .{ stack_size: stack_size },
+      ) catch {
+        #push(&unspawned, w)
+      }
+    }
+    entry(&ctxs[0])
+    for w in unspawned[..] {
+      entry(&ctxs[w])
+    }
+  }
+}
+
+fn spawn_borrowed_thread<T>(entry: fn(*T), ctx: *T, stack_size: usize) *thread.Thread in region {
+  no_t: *thread.Thread = nil
+  if entry == nil || ctx == nil { return no_t }
+  return thread.spawn_raw(
+    #cast(fn(rawptr), entry),
+    #cast(rawptr, ctx),
+    .{ stack_size: stack_size },
+  ) catch no_t
+}

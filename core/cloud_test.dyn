@@ -10,7 +10,7 @@ use "core/strings"
 use "std/fs"
 use net "std/net"
 use socket "std/net/socket"
-use "std/thread/posix"
+use "std/thread"
 use "std/time"
 use "std/testing"
 
@@ -272,8 +272,8 @@ fn mock_serve(m: *MockCloud) {
 }
 
 // Starts the mock cloud for `scenario`; nil when it cannot listen.
-fn mock_start(scenario: str, m: *MockCloud) *posix.Thread in region {
-  no_t: *posix.Thread = nil
+fn mock_start(scenario: str, m: *MockCloud) *thread.Thread in region {
+  no_t: *thread.Thread = nil
   addr := socket.ipv4(127, 0, 0, 1, 0)
   listener := net.listen_tcp_ipv4(&addr, 16) catch { return no_t }
   bound := socket.Address{}
@@ -288,7 +288,7 @@ fn mock_start(scenario: str, m: *MockCloud) *posix.Thread in region {
     log_buf: #alloc([]u8, 512 * 1024),
     storage: #alloc([]u8, 4 * 1024 * 1024),
   }
-  t := posix.spawn<MockCloud>(mock_serve, m, .{ stack_size: 512 * KiB }) catch no_t
+  t := spawn_borrowed_thread(mock_serve, m, 512 * KiB)
   if t == nil {
     net.listener_close(&m.listener)
   }
@@ -296,9 +296,9 @@ fn mock_start(scenario: str, m: *MockCloud) *posix.Thread in region {
 }
 
 // Stops the mock and returns its request log (copied into the active region).
-fn mock_stop(m: *MockCloud, t: *posix.Thread) str in region out {
+fn mock_stop(m: *MockCloud, t: *thread.Thread) str in region out {
   _ = curl_request("GET", strings.format("http://127.0.0.1:{}/__stop", m.port), [], "")
-  posix.join(t) catch {}
+  thread.join(t) catch {}
   log := #clone(mock_log_text(m))
   net.listener_close(&m.listener)
   return log
