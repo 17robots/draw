@@ -421,8 +421,7 @@ fn push_purl_escaped(b: *strings.Builder, s: str) in region {
   run: usize = 0
   for i in 0..s.len {
     c := s[i]
-    safe := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' || c == '~'
-    if !safe {
+    if !is_url_unreserved(c) {
       if i > run { strings.push(b, s[run..i]) }
       strings.push_bytes(b, ['%', HexUpper[(c >> 4) & 0x0F], HexUpper[c & 0x0F]])
       run = i + 1
@@ -877,27 +876,6 @@ pub struct PruneResult {
   images_pruned: bool,
 }
 
-fn remove_dir_recursive(dir: str) bool in region {
-  entries := fs.list(dir) catch { return false }
-  ok := true
-  for ent in entries {
-    region scratch(label: "draw.prune.rm", limit: 1 * MiB, block: 8 * 1024) {
-      child := strings.format("{}/{}", dir, ent.name)
-      meta := fs.metadata(child) catch {
-        ok = false
-        continue
-      }
-      if fs.is_directory(meta) {
-        if !remove_dir_recursive(child) { ok = false }
-      } else {
-        fs.remove(child) catch { ok = false }
-      }
-    }
-  }
-  fs.remove_directory(dir) catch { ok = false }
-  return ok
-}
-
 // Cleans temporary scratch files inside `draw_dir` (default `.draw`), trims `history.log` to `keep_history` entries,
 // and optionally runs `<podman|docker> image prune -f --filter label=draw.managed=true`.
 pub fn prune_draw_dir(draw_dir: str, keep_history: usize, prune_images: bool) PruneResult {
@@ -924,19 +902,17 @@ pub fn prune_draw_dir(draw_dir: str, keep_history: usize, prune_images: bool) Pr
           full_p := strings.text(&pb)
           removed := true
           if is_seed_dir {
-            removed = remove_dir_recursive(full_p)
+            // Descriptor-relative removal never follows symlinks inside or at `*-seed`.
+            fs.remove_tree_in(full_p) catch { removed = false }
           } else {
             fs.remove(full_p) catch { removed = false }
           }
           if removed { res.files_removed += 1 }
         }
       }
-      strings.clear(&pb)
-      strings.push(&pb, draw_dir)
-      strings.push(&pb, "/history.log")
-      hist_path := strings.text(&pb)
-      if fs.exists(hist_path) {
-        raw := fs.read_text_bounded(hist_path, 16 * MiB) catch ""
+      raw_bytes := fs.read_in(fs.Root{ path: draw_dir }, "history.log", 16 * MiB) catch []
+      if raw_bytes.len > 0 {
+        raw := strings.from_bytes(raw_bytes)
         lines: [..]str
         pos: usize = 0
         for pos < raw.len {
@@ -952,7 +928,10 @@ pub fn prune_draw_dir(draw_dir: str, keep_history: usize, prune_images: bool) Pr
             strings.push(&b, lines[i])
             strings.push_byte(&b, '\n')
           }
-          fs.write_text(hist_path, strings.text(&b)) catch {}
+          strings.clear(&pb)
+          strings.push(&pb, draw_dir)
+          strings.push(&pb, "/history.log")
+          fs.write_text(strings.text(&pb), strings.text(&b)) catch {}
           res.history_trimmed = drop_n
         }
       }

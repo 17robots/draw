@@ -1,5 +1,6 @@
 // Multi-stage OCI Containerfile compiler, content-addressed cache check, builder & registry pusher.
 
+use crypto_core "core/crypto/core"
 use "core/crypto/sha256"
 use "core/io"
 use "core/parse"
@@ -10,7 +11,6 @@ use "core/strings"
 use "std/fs"
 use "std/process"
 use "std/sync"
-use "std/thread/posix"
 use "std/time"
 use kit "../deps/kit"
 
@@ -828,30 +828,27 @@ pub fn detect_oci_runner(cli: str) str in region {
 
 fn oci_inspect_field(cli: str, tag: str, format: str) str in region out {
   if cli.len == 0 || tag.len == 0 { return "" }
-  args: [6]str
+  full: [7]str
   n: usize = 0
-  args[n] = cli
+  full[n] = cli
   n += 1
   if is_buildah_cli(cli) {
-    args[n] = "inspect"
+    full[n] = "inspect"
     n += 1
-    args[n] = "--type"
+    full[n] = "--type"
     n += 1
-    args[n] = "image"
+    full[n] = "image"
     n += 1
   } else {
-    args[n] = "image"
+    full[n] = "image"
     n += 1
-    args[n] = "inspect"
+    full[n] = "inspect"
     n += 1
   }
-  args[n] = "--format"
+  full[n] = "--format"
   n += 1
-  args[n] = format
+  full[n] = format
   n += 1
-  // Note: `tag` is passed via a 7-slot buffer below to fit buildah's extra `--type image`.
-  full: [7]str
-  for i in 0..n { full[i] = args[i] }
   full[n] = tag
   n += 1
   region scratch(label: "draw.oci.inspect", limit: 256 * 1024, block: 16 * 1024) {
@@ -1078,6 +1075,17 @@ pub fn record_push(tag: str, image_id: str, digest: str) in region {
   fs.write_text(push_record_path(tag), strings.format("{} {} {}\n", image_id, digest, tag)) catch {}
 }
 
+fn read_draw_temp_text(path: str, max_bytes: usize) str in region {
+  if path.len == 0 { return "" }
+  raw: []u8
+  if strings.starts_with(path, ".draw/") && path.len > 6 {
+    raw = fs.read_in(fs.Root{ path: ".draw" }, path[6..], max_bytes) catch { return "" }
+  } else {
+    raw = fs.read_in(fs.Root{ path: dir_of(path) }, base_name(path), max_bytes) catch { return "" }
+  }
+  return strings.from_bytes(raw)
+}
+
 /// The registry manifest digest the local image `tag` was pushed as: draw's push record when it is
 /// for the image `tag` names now, else (docker) its `RepoDigests` entry. "" when there is no local
 /// image or no evidence of what it was pushed as.
@@ -1085,7 +1093,10 @@ pub fn local_pushed_digest(cli: str, tag: str) str in region out {
   id := local_image_id(cli, tag)
   if id.len == 0 { return "" }
   region scratch(label: "draw.oci.push_rec", limit: 128 * 1024, block: 16 * 1024) {
-    rec := strings.trim(fs.read_text_bounded(push_record_path(tag), 64 * 1024) catch "")
+    hbuf: [16]u8
+    rec_name := sha256_short_hex_buf(hbuf[..], tag)
+    raw := fs.read_in(fs.Root{ path: ".draw/pushed" }, rec_name, 64 * 1024) catch []
+    rec := strings.trim(strings.from_bytes(raw))
     sp := strings.find_byte(rec, ' ') catch rec.len
     if sp < rec.len && rec[..sp] == id {
       rest := rec[sp + 1..]
@@ -1105,7 +1116,7 @@ pub fn local_pushed_digest(cli: str, tag: str) str in region out {
 pub fn registry_tag_mismatch(tag: str, local_digest: str, tls_verify: bool) str in region {
   reg := oci_resolve_manifest_digest(tag, tls_verify)
   if reg.len == 0 { return strings.format("cannot resolve the registry digest of '{}'; refusing to sign", tag) }
-  if reg != local_digest {
+  if !crypto_core.equal_constant_time(reg, local_digest) {
     return strings.format("registry tag {} now points at {}, but the local image is {}; refusing to sign", tag, reg, local_digest)
   }
   return ""
@@ -1647,18 +1658,7 @@ fn build_podman_multi_arch(
     for w in 0..n_workers {
       ctxs[w] = .{ pool: pool, out: &outs[w] }
     }
-    helpers := n_workers - 1
-    threads: [MaxMultiArchWorkers]*posix.Thread
-    no_t: *posix.Thread = nil
-    for w in 0..helpers {
-      threads[w] = posix.spawn<ArchBuildWorkerCtx>(arch_build_worker, &ctxs[w + 1], .{ stack_size: 512 * KiB }) catch no_t
-    }
-    arch_build_worker(&ctxs[0])
-    for w in 0..helpers {
-      if threads[w] != nil {
-        posix.join(threads[w]) catch {}
-      }
-    }
+    run_scoped_slice(ctxs, 512 * KiB, arch_build_worker)
 
     ok_flags := #alloc([]bool, plats.len)
     errs := #alloc([]str, plats.len)
@@ -1710,7 +1710,7 @@ fn build_podman_multi_arch(
   }
   for i in 0..plats.len {
     region add_mem(label: "draw.oci.manifest_add", limit: 256 * 1024, block: 16 * 1024) {
-      iid := strings.trim(fs.read_text_bounded(iid_files[i], 4096) catch "")
+      iid := strings.trim(read_draw_temp_text(iid_files[i], 4096))
       if iid.len == 0 {
         in out { return strings.format("OCI multi-arch build ({}) produced no image ID", plats[i]) }
       }
@@ -1868,25 +1868,29 @@ pub fn build_oci_recipe(recipe: *const RecipeSpec, opts_in: *const BuildOptions)
     }
   }
 
-  build_env := inherit_env_for_opts(opts)
   timeout_s := effective_build_timeout_secs(opts)
-  if is_multi_arch && !is_docker {
-    // Podman / Buildah native OCI manifest list build across all target platforms (built in parallel,
-    // then assembled into the manifest list sequentially in deterministic platform order).
-    merr := build_podman_multi_arch(cli, cf_path, recipe, opts, stem, primary_tag, plats, build_env, timeout_s)
-    if merr.len > 0 { return .{ ok: false, error: merr } }
-    if !(recipe.push || opts.force_push) {
-      for ti in 1..tags.len {
-        oci_tag_local(cli, primary_tag, tags[ti])
+  region env_sec(label: "draw.oci.build_env", limit: 64 * 1024, zero_on_exit: true) {
+    build_env := inherit_env_for_opts(opts)
+    in out {
+      if is_multi_arch && !is_docker {
+        // Podman / Buildah native OCI manifest list build across all target platforms (built in parallel,
+        // then assembled into the manifest list sequentially in deterministic platform order).
+        merr := build_podman_multi_arch(cli, cf_path, recipe, opts, stem, primary_tag, plats, build_env, timeout_s)
+        if merr.len > 0 { return .{ ok: false, error: merr } }
+        if !(recipe.push || opts.force_push) {
+          for ti in 1..tags.len {
+            oci_tag_local(cli, primary_tag, tags[ti])
+          }
+        }
+      } else {
+        bargs := build_oci_command_args(cli, cf_path, recipe, opts, "", "")
+        berr: str = ""
+        if !run_build_subprocess(cli, bargs, build_env, timeout_s, opts.verbose, &berr) {
+          return .{ ok: false, error: strings.format("OCI build failed: {}", berr) }
+        }
+        already_pushed = pushes_unloaded
       }
     }
-  } else {
-    bargs := build_oci_command_args(cli, cf_path, recipe, opts, "", "")
-    berr: str = ""
-    if !run_build_subprocess(cli, bargs, build_env, timeout_s, opts.verbose, &berr) {
-      return .{ ok: false, error: strings.format("OCI build failed: {}", berr) }
-    }
-    already_pushed = pushes_unloaded
   }
 
   img_id := ""
@@ -1922,7 +1926,7 @@ pub fn build_oci_recipe(recipe: *const RecipeSpec, opts_in: *const BuildOptions)
   if already_pushed {
     // The digest buildx pushed; if it did not say, there is nothing trustworthy to sign.
     region meta_mem(label: "draw.oci.buildx_meta", limit: 2 * MiB, block: 16 * 1024) {
-      meta := fs.read_text_bounded(opts.buildx_metadata_file, 1 * MiB) catch ""
+      meta := read_draw_temp_text(opts.buildx_metadata_file, 1 * MiB)
       dig := buildx_metadata_digest(meta)
       if dig.len > 0 {
         in out { res.image_digest = #clone(dig) }
@@ -2054,7 +2058,7 @@ fn push_one_oci_tag(
       return false
     }
     if digest_file.len > 0 {
-      raw := fs.read_text_bounded(digest_file, 4096) catch ""
+      raw := read_draw_temp_text(digest_file, 4096)
       in out { digest_out.* = normalize_image_digest(strings.trim(raw)) }
     }
     if !pcap.exit.finished || pcap.exit.code != 0 {
@@ -2169,18 +2173,7 @@ fn run_tag_push_wave(
     for w in 0..n_workers {
       ctxs[w] = .{ pool: pool, out: &outs[w] }
     }
-    helpers := n_workers - 1
-    threads: [MaxTagPushWorkers]*posix.Thread
-    no_t: *posix.Thread = nil
-    for w in 0..helpers {
-      threads[w] = posix.spawn<TagPushWorkerCtx>(tag_push_worker, &ctxs[w + 1], .{ stack_size: 512 * KiB }) catch no_t
-    }
-    tag_push_worker(&ctxs[0])
-    for w in 0..helpers {
-      if threads[w] != nil {
-        posix.join(threads[w]) catch {}
-      }
-    }
+    run_scoped_slice(ctxs, 512 * KiB, tag_push_worker)
 
     best_err_idx := tags.len
     best_err: str = ""
@@ -2211,17 +2204,21 @@ fn run_tag_push_wave(
 // `digest_out` receives the registry manifest digest of the first tag: podman/buildah writes it to
 // a `--digestfile` (a private temporary file per push, so parallel builds never read each other's),
 // and docker records it in `RepoDigests`. The digest is also recorded for `draw sign --push`.
-fn push_oci_tags(cli: str, recipe: *const RecipeSpec, opts: *const BuildOptions, stem: str, tags: []const str, is_manifest: bool, digest_out: *str, err_out: *str) bool in region {
+fn push_oci_tags(cli: str, recipe: *const RecipeSpec, opts: *const BuildOptions, stem: str, tags: []const str, is_manifest: bool, digest_out: *str, err_out: *str) bool in region out {
   if tags.len == 0 { return true }
   is_podman_like := strings.ends_with(cli, "podman") || is_buildah_cli(cli)
   tls_v := recipe.tls_verify && !opts.no_tls_verify
-  env := inherit_env_for_opts(opts)
   waves := plan_tag_push_waves(tags)
-  if !run_tag_push_wave(cli, tags, waves.wave1, is_manifest, is_podman_like, tls_v, stem, env, digest_out, err_out) {
-    return false
-  }
-  if !run_tag_push_wave(cli, tags, waves.wave2, is_manifest, is_podman_like, tls_v, stem, env, digest_out, err_out) {
-    return false
+  region env_sec(label: "draw.oci.push_env", limit: 64 * 1024, zero_on_exit: true) {
+    env := inherit_env_for_opts(opts)
+    in out {
+      if !run_tag_push_wave(cli, tags, waves.wave1, is_manifest, is_podman_like, tls_v, stem, env, digest_out, err_out) {
+        return false
+      }
+      if !run_tag_push_wave(cli, tags, waves.wave2, is_manifest, is_podman_like, tls_v, stem, env, digest_out, err_out) {
+        return false
+      }
+    }
   }
   if tags.len > 0 && digest_out.*.len > 0 {
     rec_id := local_image_id(cli, tags[0])
@@ -2256,12 +2253,16 @@ pub fn finalize_build(recipe: *const RecipeSpec, opts: *const BuildOptions, res_
 
 // Checks whether an existing SPDX 2.3 SBOM file on disk is a regular file matching this exact
 // cached build (`primary_tag`, `recipe_hash`, `context_hash`, `target`, and subject `digest`).
+// Opens through a kernel-jailed `fs.Root` (`openat2` on Linux) so symlink races are impossible.
 // When `sha_out` is non-nil (for `--sign`), writes the SHA-256 hex digest of the exact file bytes.
 fn try_reuse_cached_sbom(sbom_path: str, res: *const BuildResult, sha_out: *str) bool in region out {
-  meta := fs.link_metadata(sbom_path) catch { return false }
-  if !fs.is_file(meta) || fs.is_symbolic_link(meta) { return false }
+  if sbom_path.len == 0 { return false }
+  f := fs.open_in(fs.Root{ path: dir_of(sbom_path) }, base_name(sbom_path)) catch { return false }
+  defer fs.close(&f)
+  meta := fs.file_metadata(&f) catch { return false }
+  if !fs.is_file(meta) { return false }
   region scratch(label: "draw.oci.sbom_reuse", limit: 80 * MiB, block: 64 * 1024) {
-    raw := fs.read_all(sbom_path, 64 * MiB) catch { return false }
+    raw := fs.read_contents(&f, 64 * MiB) catch { return false }
     if raw.len == 0 { return false }
     doc := json.parse_borrowed(strings.from_bytes(raw)) catch { return false }
     ver := json.get<str>(doc, "spdxVersion") catch ""

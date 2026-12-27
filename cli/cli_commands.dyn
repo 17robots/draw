@@ -841,15 +841,15 @@ fn cmd_history(args: []const str) i32 in region {
     console.eprintln("error: {}", ferr)
     return 2
   }
-  raw := fs.read_text_bounded(".draw/history.log", 16 * 1024 * 1024) catch {
+  raw_bytes := fs.read_in(fs.Root{ path: ".draw" }, "history.log", 16 * 1024 * 1024) catch {
     console.println("No builds recorded.")
     return 0
   }
-  if raw.len == 0 {
+  if raw_bytes.len == 0 {
     console.println("No builds recorded.")
     return 0
   }
-  console.print("{}", raw)
+  console.print("{}", strings.from_bytes(raw_bytes))
   return 0
 }
 
@@ -957,7 +957,7 @@ fn cmd_sbom(args: []const str) i32 in region {
       console.eprintln("error: {}", merr)
       return 1
     }
-    perr := core.push_oci_sbom(tag, pushed_dig, sb.path, tls_v)
+    perr := core.oci_session_push_sbom(&sess, tag, pushed_dig, sb.path)
     if perr.len > 0 {
       console.eprintln("error: failed to push CycloneDX SBOM for '{}': {}", tag, perr)
       return 1

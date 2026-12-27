@@ -160,6 +160,15 @@ fn dir_of(path: str) str {
   return "."
 }
 
+fn base_name(path: str) str {
+  i := path.len
+  for i > 0 {
+    i -= 1
+    if path[i] == '/' { return path[i + 1..] }
+  }
+  return path
+}
+
 fn normalize_path_dots(raw: str) str in region {
   is_abs := raw.len > 0 && raw[0] == '/'
   seg_cap: usize = 1
@@ -213,7 +222,7 @@ struct ImportRecorder {
   paths: [..]str,
 }
 
-fn fs_loader_fn(user: rawptr, base_path: str, import_path: str) dcf.SchemaLoadResult in region {
+fn fs_loader_fn(rec: *ImportRecorder, base_path: str, import_path: str) dcf.SchemaLoadResult in region {
   resolved := join_path(dir_of(base_path), import_path)
   data := fs.read_text_bounded(resolved, 4 * MiB) catch {
     return .{
@@ -222,8 +231,7 @@ fn fs_loader_fn(user: rawptr, base_path: str, import_path: str) dcf.SchemaLoadRe
       error_message: strings.format("cannot read imported file '{}'", resolved),
     }
   }
-  if user != nil {
-    rec := #cast(*ImportRecorder, user)
+  if rec != nil {
     seen := false
     for p in rec.paths {
       if p == resolved {
@@ -289,7 +297,7 @@ pub fn parse_recipe_source(source: str, virtual_path: str) LoadRecipeResult in r
   region scratch(label: "draw.spec.parse", limit: 32 * MiB, block: 64 * 1024) {
     problem: dcf.Problem
     rec := ImportRecorder{}
-    loader := dcf.SchemaLoader{ load: fs_loader_fn, user: #cast(rawptr, &rec) }
+    loader := dcf.schema_loader(&rec, fs_loader_fn, nil)
     raw := dcf.parse_tree_with_loader(source, virtual_path, &loader, &problem) catch {
       err := dcf.describe(&problem)
       in out { return .{ ok: false, error: #clone(err) } }
@@ -934,10 +942,21 @@ pub fn is_safe_recipe_name(name: str) bool {
   return true
 }
 
+fn is_valid_port_str(port: str) bool {
+  if port.len == 0 || port.len > 5 { return false }
+  val: u32 = 0
+  for ch in port {
+    if ch < '0' || ch > '9' { return false }
+    val = val * 10 + (ch - '0')
+  }
+  return val >= 1 && val <= 65535
+}
+
 fn is_loopback_host(host: str) bool {
-  if host == "localhost" || strings.starts_with(host, "localhost:") { return true }
-  if host == "127.0.0.1" || strings.starts_with(host, "127.0.0.1:") { return true }
-  if host == "[::1]" || strings.starts_with(host, "[::1]:") { return true }
+  if host == "localhost" || host == "127.0.0.1" || host == "[::1]" { return true }
+  if strings.starts_with(host, "localhost:") { return is_valid_port_str(host[10..]) }
+  if strings.starts_with(host, "127.0.0.1:") { return is_valid_port_str(host[10..]) }
+  if strings.starts_with(host, "[::1]:") { return is_valid_port_str(host[6..]) }
   return false
 }
 
@@ -945,8 +964,15 @@ fn is_unsafe_plaintext_endpoint(url: str) bool {
   if url.len < 7 { return false }
   if !strings.equal_ascii_fold(url[..7], "http://") { return false }
   rest := url[7..]
-  slash := strings.find_byte(rest, '/') catch rest.len
-  host := rest[..slash]
+  end := rest.len
+  for i in 0..rest.len {
+    c := rest[i]
+    if c == '/' || c == '?' || c == '#' {
+      end = i
+      break
+    }
+  }
+  host := rest[..end]
   return !is_loopback_host(host)
 }
 

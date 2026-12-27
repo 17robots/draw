@@ -13,5 +13,8 @@ fn fuzz_oci_ref_and_dsse_pae(data: []const u8) {
     _ = do_image_id(s)
     _ = extract_xml_tag(s, "<UploadId>", "</UploadId>")
     _ = s3_uri_encode(s, true)
+    _ = is_unsafe_plaintext_endpoint(s)
+    _ = parse_ssh_builder_uri(s)
+    _ = parse_package_scan(s)
   }
 }

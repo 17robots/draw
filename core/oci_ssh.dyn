@@ -302,13 +302,19 @@ fn build_oci_remote_ssh(
     shell_cmd := strings.text(&cmd_b)
 
     timeout_s := effective_build_timeout_secs(opts)
-    cap := process.capture_text(
-      "/bin/sh",
-      ["/bin/sh", "-c", shell_cmd],
-      .{ environment: inherit_env_for_opts(opts), group: true },
-      .{ timeout: timeout_s * time.Second, output_limit: 8 * MiB, error_limit: 4 * MiB },
-    ) catch {
-      in out { return .{ ok: false, error: "failed to invoke remote SSH builder" } }
+    cap := process.CapturedText{}
+    region env_sec(label: "draw.oci.ssh_env", limit: 64 * 1024, zero_on_exit: true) {
+      ssh_env := inherit_env_for_opts(opts)
+      in scratch {
+        cap = process.capture_text(
+          "/bin/sh",
+          ["/bin/sh", "-c", shell_cmd],
+          .{ environment: ssh_env, group: true },
+          .{ timeout: timeout_s * time.Second, output_limit: 8 * MiB, error_limit: 4 * MiB },
+        ) catch {
+          in out { return .{ ok: false, error: "failed to invoke remote SSH builder" } }
+        }
+      }
     }
     if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 {
       err_raw := strings.trim(cap.errors)

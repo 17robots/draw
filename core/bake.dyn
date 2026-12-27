@@ -1,11 +1,12 @@
 // Parallel multi-recipe builder (`draw bake`):
 // Parses `bake.dcf`, computes dependency waves (`depends_on`), and builds independent
-// targets concurrently with `posix.spawn`, inheriting shared args/platforms/cache/push.
+// targets concurrently with scoped `std/thread` workers, inheriting shared args/platforms/cache/push.
 
+use "core/slice"
+use "core/sort"
 use atomic "core/sync/atomic"
 use "core/strings"
 use "std/fs"
-use "std/thread/posix"
 use dcf "../deps/dcf"
 use schemas "../schemas"
 
@@ -77,7 +78,8 @@ pub fn load_bake_file(path: str) LoadBakeResult in region out {
 pub fn parse_bake_source(source: str, filename: str) LoadBakeResult in region out {
   region scratch(label: "draw.bake.parse", limit: 16 * MiB, block: 64 * 1024) {
     problem: dcf.Problem
-    loader := dcf.SchemaLoader{ load: fs_loader_fn, user: nil }
+    no_rec: *ImportRecorder = nil
+    loader := dcf.schema_loader(no_rec, fs_loader_fn, nil)
     val := dcf.parse_tree_with_loader(source, filename, &loader, &problem) catch {
       err := dcf.describe(&problem)
       in out { return .{ ok: false, error: strings.format("{}: {}", filename, err) } }
@@ -199,54 +201,80 @@ pub fn plan_bake_waves(bake: *const BakeSpec, selected: []const str) BakePlan in
       }
     }
 
-    // Validate all needed dependencies exist
+    // Validate all needed dependencies and build CSR adjacency + in-degrees once: O(V + E).
+    total_edges: usize = 0
+    remaining: usize = 0
+    for i in 0..n {
+      if needed[i] {
+        remaining += 1
+        total_edges += bake.targets[i].depends_on.len
+      }
+    }
+    in_deg := #alloc([]usize, n)
+    head := #alloc([]usize, n)
+    for i in 0..n {
+      in_deg[i] = 0
+      head[i] = total_edges
+    }
+    edge_to := #alloc([]usize, total_edges)
+    edge_next := #alloc([]usize, total_edges)
+    ec: usize = 0
     for i in 0..n {
       if !needed[i] { continue }
       for dep in bake.targets[i].depends_on {
-        if find_bake_target_idx(&name_idx, dep) < 0 {
+        didx_i := find_bake_target_idx(&name_idx, dep)
+        if didx_i < 0 {
           in out { return .{ ok: false, error: strings.format("bake target '{}' depends_on unknown target '{}'", bake.targets[i].name, dep) } }
         }
+        didx := #cast(usize, didx_i)
+        in_deg[i] += 1
+        edge_to[ec] = i
+        edge_next[ec] = head[didx]
+        head[didx] = ec
+        ec += 1
       }
     }
 
-    done := #alloc([]bool, n)
-    for i in 0..n { done[i] = false }
-    remaining: usize = 0
+    cur_wave := #alloc([]usize, n)
+    next_wave := #alloc([]usize, n)
+    wlen: usize = 0
     for i in 0..n {
-      if needed[i] { remaining += 1 }
-    }
-
-    wave_scratch := #alloc([]usize, n)
-    for remaining > 0 {
-      wlen: usize = 0
-      for i in 0..n {
-        if !needed[i] || done[i] { continue }
-        ready := true
-        for dep in bake.targets[i].depends_on {
-          didx := #cast(usize, find_bake_target_idx(&name_idx, dep))
-          if !done[didx] {
-            ready = false
-            break
-          }
-        }
-        if ready {
-          wave_scratch[wlen] = i
-          wlen += 1
-        }
+      if needed[i] && in_deg[i] == 0 {
+        cur_wave[wlen] = i
+        wlen += 1
       }
+    }
+    for remaining > 0 {
       if wlen == 0 {
         in out { return .{ ok: false, error: "cyclic `depends_on` detected in bake targets" } }
       }
       in out {
         wave_idxs := #alloc([]usize, wlen)
-        for k in 0..wlen {
-          idx := wave_scratch[k]
-          wave_idxs[k] = idx
-          done[idx] = true
-          remaining -= 1
-        }
+        _ = slice.copy(wave_idxs, cur_wave[..wlen])
         #push(&waves, .{ target_indices: wave_idxs })
       }
+      remaining -= wlen
+      nlen: usize = 0
+      for k in 0..wlen {
+        u := cur_wave[k]
+        e := head[u]
+        for e < total_edges {
+          v := edge_to[e]
+          in_deg[v] -= 1
+          if in_deg[v] == 0 {
+            next_wave[nlen] = v
+            nlen += 1
+          }
+          e = edge_next[e]
+        }
+      }
+      if nlen > 1 {
+        sort.sort_by<usize>(next_wave[..nlen], fn(a: usize, b: usize) bool { return a < b })
+      }
+      tmp := cur_wave
+      cur_wave = next_wave
+      next_wave = tmp
+      wlen = nlen
     }
   }
   return .{ waves: waves[..], ok: true }
@@ -427,19 +455,7 @@ pub fn run_bake(bake: *const BakeSpec, selected: []const str, opts: *const Build
         if wn > MaxBakeWorkers { n_workers = MaxBakeWorkers }
         pool := #alloc(BakeWavePool)
         pool.* = .{ ctxs: ctxs, next: atomic.atomic_usize(0) }
-        helpers := n_workers - 1
-        threads: [8]*posix.Thread
-        no_t: *posix.Thread = nil
-        for i in 0..helpers {
-          threads[i] = posix.spawn<BakeWavePool>(bake_pool_worker, pool, .{ stack_size: 512 * KiB }) catch no_t
-        }
-        // Main thread participates as one of the workers (and drains all targets if spawn failed).
-        bake_pool_worker(pool)
-        for i in 0..helpers {
-          if threads[i] != nil {
-            posix.join(threads[i]) catch {}
-          }
-        }
+        run_scoped_pool(pool, n_workers, 512 * KiB, bake_pool_worker)
       }
 
       for i in 0..wn {

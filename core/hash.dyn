@@ -83,12 +83,8 @@ pub fn trim_ascii(s: str) str {
   return strings.trim(s)
 }
 
-fn str_less(a: str, b: str) bool {
-  return strings.compare(a, b) < 0
-}
-
 fn sort_names(names: []str) {
-  sort.sort_by<str>(names, str_less)
+  sort.sort_by<str>(names, fn(a: str, b: str) bool { return strings.compare(a, b) < 0 })
 }
 
 
@@ -378,9 +374,9 @@ fn escape_glob(s: str) str in region {
   return strings.text(&b)
 }
 
-fn read_pattern_file(path: str, list: *[..]str) bool in region {
-  if !fs.exists(path) { return false }
-  raw := fs.read_text_bounded(path, 1 * MiB) catch ""
+fn read_pattern_file_in(root: fs.Root, name: str, list: *[..]str) bool in region {
+  raw_bytes := fs.read_in(root, name, 1 * MiB) catch { return false }
+  raw := strings.from_bytes(raw_bytes)
   pos: usize = 0
   for pos < raw.len {
     nl := pos
@@ -399,19 +395,11 @@ fn read_pattern_file(path: str, list: *[..]str) bool in region {
 pub fn load_ignore_patterns(context_dir: str, extra: []const str) []str in region {
   list: [..]str
   #reserve(&list, extra.len + 8)
-  pb := strings.make_builder(context_dir.len + 20)
-  strings.push(&pb, context_dir)
-  strings.push(&pb, "/.containerignore")
-  if !read_pattern_file(strings.text(&pb), &list) {
-    strings.clear(&pb)
-    strings.push(&pb, context_dir)
-    strings.push(&pb, "/.dockerignore")
-    _ = read_pattern_file(strings.text(&pb), &list)
+  root := fs.Root{ path: context_dir }
+  if !read_pattern_file_in(root, ".containerignore", &list) {
+    _ = read_pattern_file_in(root, ".dockerignore", &list)
   }
-  strings.clear(&pb)
-  strings.push(&pb, context_dir)
-  strings.push(&pb, "/.drawignore")
-  _ = read_pattern_file(strings.text(&pb), &list)
+  _ = read_pattern_file_in(root, ".drawignore", &list)
   for p in extra {
     trimmed := strings.trim(p)
     if trimmed.len > 0 && trimmed[0] != '#' {
@@ -494,15 +482,11 @@ pub fn context_ignore_lines(context_dir: str, exclude_path: str, extra: []const 
   return list[..]
 }
 
-/// The full SHA-256 hex digest of the file at `path`, read in 32 KiB chunks (so a multi-GB disk
-/// image is fine); "" when it cannot be read.
-pub fn sha256_file_stream_hex(path: str) str in region {
-  f := fs.open(path) catch { return "" }
-  defer fs.close(&f)
+fn sha256_open_file_hex(f: *fs.File) str in region {
   st := sha256.make()
   buf: [32768]u8
   for {
-    n := fs.read(&f, buf[..]) catch { return "" }
+    n := fs.read(f, buf[..]) catch { return "" }
     if n == 0 { break }
     sha256.update(&st, buf[..n])
   }
@@ -512,15 +496,19 @@ pub fn sha256_file_stream_hex(path: str) str in region {
   return hex_encode(digest[..])
 }
 
-// Writes the 16-char lowercase hex prefix of `path`'s SHA-256 into `out` (must be >= 16 bytes),
-// returning 16 on success or 0 when the file cannot be read. Zero heap allocations.
-fn sha256_file_short_hex_buf(out: []u8, path: str) usize {
-  f := fs.open(path) catch { return 0 }
+/// The full SHA-256 hex digest of the file at `path`, read in 32 KiB chunks (so a multi-GB disk
+/// image is fine); "" when it cannot be read.
+pub fn sha256_file_stream_hex(path: str) str in region {
+  f := fs.open(path) catch { return "" }
   defer fs.close(&f)
+  return sha256_open_file_hex(&f)
+}
+
+fn sha256_open_file_short_hex_buf(out: []u8, f: *fs.File) usize {
   st := sha256.make()
   buf: [32768]u8
   for {
-    n := fs.read(&f, buf[..]) catch { return 0 }
+    n := fs.read(f, buf[..]) catch { return 0 }
     if n == 0 { break }
     sha256.update(&st, buf[..n])
   }
@@ -530,11 +518,25 @@ fn sha256_file_short_hex_buf(out: []u8, path: str) usize {
   return hex_encode_n(out, digest[..], 8)
 }
 
-fn sha256_file_short_hex(path: str) str in region {
-  buf: [16]u8
-  n := sha256_file_short_hex_buf(buf[..], path)
-  if n == 0 { return "" }
-  return #clone(strings.from_bytes(buf[..n]))
+// Opens `rel` confined under `root` via `fs.open_in` (kernel `openat2` on Linux) when `rel` is a
+// plain relative name, eliminating symlink-swap TOCTOU during context hashing. Falls back to
+// `(device, inode)`-verified `fs.open(full)` only for unusual Unix filenames rejected by
+// `fs.check_name` (such as names containing `:` or trailing `.`).
+fn sha256_context_file_short_hex_buf(out: []u8, root: fs.Root, rel: str, full: str, expect: *const fs.Metadata) usize {
+  name_ok := true
+  fs.check_name(rel) catch { name_ok = false }
+  if name_ok {
+    f := fs.open_in(root, rel) catch { return 0 }
+    defer fs.close(&f)
+    fm := fs.file_metadata(&f) catch { return 0 }
+    if !fs.is_file(fm) { return 0 }
+    return sha256_open_file_short_hex_buf(out, &f)
+  }
+  f := fs.open(full) catch { return 0 }
+  defer fs.close(&f)
+  fm := fs.file_metadata(&f) catch { return 0 }
+  if !fs.is_file(fm) || fm.device != expect.device || fm.inode != expect.inode { return 0 }
+  return sha256_open_file_short_hex_buf(out, &f)
 }
 
 fn sha256_update_str(st: *sha256.State, s: str) {
@@ -589,6 +591,7 @@ fn hash_file_meta(st: *sha256.State, meta: *const fs.Metadata) {
 // later `!` rule can match underneath. A per-directory 64 KiB scratch region with hoisted path
 // builders keeps peak memory O(depth) with zero per-entry allocations.
 fn walk_context_dir(
+  root: fs.Root,
   dir_path: str,
   prefix: str,
   rules: []const IgnoreRule,
@@ -679,7 +682,7 @@ fn walk_context_dir(
           }
           if sink.max_dirs > 0 && sink.paths.len > sink.max_dirs { return }
           in out {
-            walk_context_dir(full, rel, rules, has_negations, sink)
+            walk_context_dir(root, full, rel, rules, has_negations, sink)
           }
           continue
         }
@@ -699,7 +702,7 @@ fn walk_context_dir(
           }
         }
         in out {
-          walk_context_dir(full, rel, rules, has_negations, sink)
+          walk_context_dir(root, full, rel, rules, has_negations, sink)
         }
       } else if sink.mode == WalkModeDirs || excluded {
         continue
@@ -729,7 +732,7 @@ fn walk_context_dir(
           sha256_update_str(sink.hasher, "\n")
         } else {
           h_buf: [16]u8
-          hn := sha256_file_short_hex_buf(h_buf[..], full)
+          hn := sha256_context_file_short_hex_buf(h_buf[..], root, rel, full, &meta)
           h: str = "unreadable"
           if hn > 0 { h = strings.from_bytes(h_buf[..hn]) }
           x: str = "-"
@@ -784,7 +787,7 @@ pub fn context_entries(context_dir: str, exclude_path: str, extra_ignores: []con
     rules := compile_ignore_rules(context_ignore_lines(context_dir, exclude_path, extra_ignores))
     sink := WalkSink{ mode: WalkModeEntries, entries: &tmp }
     in out {
-      walk_context_dir(context_dir, "", rules, rules_have_negations(rules), &sink)
+      walk_context_dir(fs.Root{ path: context_dir }, context_dir, "", rules, rules_have_negations(rules), &sink)
     }
   }
   return tmp[..]
@@ -799,7 +802,7 @@ pub fn context_send_paths(context_dir: str, exclude_path: str, extra_ignores: []
     rules := compile_ignore_rules(context_ignore_lines(context_dir, exclude_path, extra_ignores))
     sink := WalkSink{ mode: WalkModePaths, paths: &tmp }
     in out {
-      walk_context_dir(context_dir, "", rules, rules_have_negations(rules), &sink)
+      walk_context_dir(fs.Root{ path: context_dir }, context_dir, "", rules, rules_have_negations(rules), &sink)
     }
   }
   return tmp[..]
@@ -817,8 +820,8 @@ struct IgnoreFileStat {
   changed_nanoseconds: i64,
 }
 
-fn stat_ignore_file(path: str) IgnoreFileStat {
-  m := fs.metadata(path) catch { return .{} }
+fn stat_ignore_file_in(root: fs.Root, name: str) IgnoreFileStat {
+  m := fs.metadata_in(root, name) catch { return .{} }
   return .{
     exists: true,
     size: m.size,
@@ -896,20 +899,10 @@ fn ensure_ignore_cache(
   extra_ignores: []const str,
 ) {
   region scratch(label: "draw.hash.cache_stat", limit: 1 * MiB, block: 8 * 1024) {
-    pb := strings.make_builder(context_dir.len + 20)
-    strings.push(&pb, context_dir)
-    strings.push(&pb, "/.containerignore")
-    ci_stat := stat_ignore_file(strings.text(&pb))
-
-    strings.clear(&pb)
-    strings.push(&pb, context_dir)
-    strings.push(&pb, "/.dockerignore")
-    di_stat := stat_ignore_file(strings.text(&pb))
-
-    strings.clear(&pb)
-    strings.push(&pb, context_dir)
-    strings.push(&pb, "/.drawignore")
-    dr_stat := stat_ignore_file(strings.text(&pb))
+    root := fs.Root{ path: context_dir }
+    ci_stat := stat_ignore_file_in(root, ".containerignore")
+    di_stat := stat_ignore_file_in(root, ".dockerignore")
+    dr_stat := stat_ignore_file_in(root, ".drawignore")
 
     cur_cwd: str = ""
     if exclude_path.len > 0 { cur_cwd = process.current_directory() catch "" }
@@ -960,7 +953,7 @@ pub fn hash_context_dir_with_ignores_cached(
   ensure_ignore_cache(cache, context_dir, exclude_path, extra_ignores)
   st := sha256.make()
   sink := WalkSink{ mode: WalkModeHash, hasher: &st }
-  walk_context_dir(context_dir, "", cache.rules, cache.has_negations, &sink)
+  walk_context_dir(fs.Root{ path: context_dir }, context_dir, "", cache.rules, cache.has_negations, &sink)
   digest: [32]u8
   _ = sha256.finish(&st, digest[..])
   _ = st
@@ -978,7 +971,7 @@ pub fn hash_context_dir_with_ignores(context_dir: str, exclude_path: str, extra_
     rules := compile_ignore_rules(context_ignore_lines(context_dir, exclude_path, extra_ignores))
     sink := WalkSink{ mode: WalkModeHash, hasher: &st }
     in out {
-      walk_context_dir(context_dir, "", rules, rules_have_negations(rules), &sink)
+      walk_context_dir(fs.Root{ path: context_dir }, context_dir, "", rules, rules_have_negations(rules), &sink)
     }
   }
   digest: [32]u8
@@ -1006,7 +999,7 @@ pub fn context_stat_signature_cached(
   }
   sha256_update_str(&st, "\x01")
   sink := WalkSink{ mode: WalkModeStatSig, hasher: &st }
-  walk_context_dir(context_dir, "", cache.rules, cache.has_negations, &sink)
+  walk_context_dir(fs.Root{ path: context_dir }, context_dir, "", cache.rules, cache.has_negations, &sink)
   digest: [32]u8
   _ = sha256.finish(&st, digest[..])
   _ = st
@@ -1029,7 +1022,7 @@ pub fn context_stat_signature(context_dir: str, exclude_path: str, extra_ignores
     rules := compile_ignore_rules(lines)
     sink := WalkSink{ mode: WalkModeStatSig, hasher: &st }
     in out {
-      walk_context_dir(context_dir, "", rules, rules_have_negations(rules), &sink)
+      walk_context_dir(fs.Root{ path: context_dir }, context_dir, "", rules, rules_have_negations(rules), &sink)
     }
   }
   digest: [32]u8
@@ -1054,7 +1047,7 @@ pub fn context_watch_dirs_cached(
   #push(&tmp, #clone(context_dir))
   if max_dirs == 0 || tmp.len <= max_dirs {
     sink := WalkSink{ mode: WalkModeDirs, paths: &tmp, max_dirs: max_dirs }
-    walk_context_dir(context_dir, "", cache.rules, cache.has_negations, &sink)
+    walk_context_dir(fs.Root{ path: context_dir }, context_dir, "", cache.rules, cache.has_negations, &sink)
   }
   return tmp[..]
 }
