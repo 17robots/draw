@@ -48,6 +48,9 @@ recipes {
       {{dyn}} test core
       {{dyn}} test core --check-memory
       {{dyn}} test core --race
+      {{dyn}} test cli
+      {{dyn}} test cli --check-memory
+      {{dyn}} test cli --race
       {{dyn}} fuzz core --iterations 2000 --check-memory
     """
   }

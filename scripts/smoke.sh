@@ -941,4 +941,22 @@ printf '%s\n' "$RENDER_EQ" | grep 'LABEL draw.context_hash="0000000000000000"' >
 MISSING_VER_OUT=$("$DRAW" verify "$HELP_DIR/does-not-exist.sig.json" --pub "$TMP/ci.key.pub" 2>&1 || true)
 printf '%s\n' "$MISSING_VER_OUT" | grep -E "not found|cannot read" >/dev/null || fail "verify of missing local file misrouted: $MISSING_VER_OUT"
 
+# Rich --help, did-you-mean, default ./image.dcf, --force, --json, history --limit.
+"$DRAW" build --help | grep -e "--secret" >/dev/null || fail "build --help missing --secret"
+"$DRAW" build --help | grep -e "--builder" >/dev/null || fail "build --help missing --builder"
+"$DRAW" build --help | grep -e "--emit-dcf" >/dev/null || fail "build --help missing --emit-dcf"
+"$DRAW" build --help | grep -e "--json" >/dev/null || fail "build --help missing --json"
+"$DRAW" sbom --help | grep -e "--no-inspect" >/dev/null || fail "sbom --help missing --no-inspect"
+"$DRAW" history --help | grep -e "--limit" >/dev/null || fail "history --help missing --limit"
+expect_fail "unknown command suggestion" "did you mean 'build'" "$DRAW" biuld
+expect_fail "validate without ./image.dcf" "no recipe given and ./image.dcf not found" sh -c "cd '$HELP_DIR' && '$DRAW' validate"
+(cd "$TMP/app" && "$DRAW" validate --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] and d["name"]=="smoke-oci"')
+(cd "$TMP/app" && "$DRAW" inspect --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] and d["recipe"]=="smoke-oci"')
+(cd "$TMP/app" && "$DRAW" build --dry-run --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] and d["dry_run"] and d["status"]=="dry-run"')
+(cd "$TMP" && "$DRAW" bake --dry-run --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] and len(d["targets"])==2')
+(cd "$TMP/app" && "$DRAW" history --limit 1 --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d, list) and len(d)==1')
+expect_fail "import -o without --force refuses overwrite" "already exists" sh -c "cd '$TMP' && '$DRAW' import Dockerfile -o imported.dcf --name overwrite-test"
+(cd "$TMP" && "$DRAW" import Dockerfile -o imported.dcf --name overwrite-test --force >/dev/null)
+grep -q "name = \"overwrite-test\"" "$TMP/imported.dcf" || grep -q "name = overwrite-test" "$TMP/imported.dcf" || fail "import --force did not overwrite imported.dcf"
+
 echo "DRAW SMOKE TEST PASSED!"

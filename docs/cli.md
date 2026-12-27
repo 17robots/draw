@@ -4,18 +4,18 @@
 
 | Command | Description |
 | --- | --- |
-| `draw init [image.dcf] [--target oci\|aws_ami\|gcp_image\|qemu\|do_image]` | Scaffold a starter recipe (`//@schema $draw/recipe`). |
-| `draw import <Dockerfile> [-o\|--out image.dcf] [--name NAME]` | Convert a multi-stage Dockerfile into a typed DCF recipe. |
-| `draw validate <image.dcf>` | Validate DCF schemas, stage graph references, and compute recipe hash. |
-| `draw render <image.dcf> [build flags] [--no-context-hash]` | Print the compiled Containerfile (for `oci`) or cloud-init provisioning script (for VM targets). |
-| `draw build <image.dcf> [build flags]` | Build an OCI (single or multi-arch) or golden VM image, emit `output_dcf`, write the SPDX 2.3 SBOM, and optionally sign and push. A build that cannot produce the image exits non-zero and writes no image file or `output_dcf`. |
-| `draw bake [bake.dcf] [--target NAME] [build flags]` | Build multiple recipes in dependency-ordered parallel waves (`--target` is repeatable). |
-| `draw sign <image.dcf> [--key PATH] [--push] [--no-tls-verify]` | Sign the built image's content digest, its SPDX SBOM and DSSE SLSA v1.0 provenance with Ed25519. Fails when the image has no resolvable digest (build it first; with `--push`, push it first). |
+| `draw init [image.dcf] [--target oci\|aws_ami\|gcp_image\|qemu\|do_image] [-f\|--force]` | Scaffold a starter recipe (`//@schema $draw/recipe`). |
+| `draw import <Dockerfile> [-o\|--out image.dcf] [--name NAME] [-f\|--force]` | Convert a multi-stage Dockerfile into a typed DCF recipe (refuses to overwrite existing `-o` unless `--force`). |
+| `draw validate [image.dcf] [--json]` | Validate DCF schemas, stage graph references, and compute recipe hash (defaults to `./image.dcf`). |
+| `draw render [image.dcf] [build flags] [--no-context-hash]` | Print the compiled Containerfile (for `oci`) or cloud-init provisioning script (for VM targets; defaults to `./image.dcf`). |
+| `draw build [image.dcf] [build flags] [--json]` | Build an OCI (single or multi-arch) or golden VM image (defaults to `./image.dcf`), emit `output_dcf`, write the SPDX 2.3 SBOM, and optionally sign and push. A build that cannot produce the image exits non-zero and writes no image file or `output_dcf`. |
+| `draw bake [bake.dcf] [--target NAME] [build flags] [--json]` | Build multiple recipes in dependency-ordered parallel waves (`--target` is repeatable) with live wave/target progress. |
+| `draw sign [image.dcf] [--key PATH] [--push] [--no-tls-verify]` | Sign the built image's content digest, its SPDX SBOM and DSSE SLSA v1.0 provenance with Ed25519 (defaults to `./image.dcf`). Fails when the image has no resolvable digest (build it first; with `--push`, push it first). |
 | `draw verify <sig.json\|slsa.intoto.json\|registry/repo:tag> --pub KEY_OR_B64 [--provenance] [--skip-sbom] [--no-tls-verify]` | Verify a signature or DSSE SLSA v1.0 provenance against a trusted key (`--pub`, or `$DRAW_PUB_KEY`) and the signed SBOM. See [what is signed, and how it is verified](oci-images.md#what-is-signed-and-how-it-is-verified). |
-| `draw sbom <image.dcf> [-o\|--out FILE] [--push] [--no-tls-verify] [--no-inspect] [--deny-pkg P] [--max-components N] [--require-packages]` | Write a CycloneDX 1.5 SBOM and apply the recipe's `sbom` gate plus the given rules (`--deny-pkg` is repeatable). |
-| `draw watch <image.dcf> [--interval MS] [--push] [--emit-dcf PATH] [--once]` | Poll recipe & context hashes and rebuild automatically on change. |
-| `draw inspect <image.dcf> [build flags]` | Show target, primary tag, recipe/context hashes, resolved `Output DCF:`, and OCI cache HIT/MISS status for the given build flags (`--arg`, `--platform`, `--cache-from`, ...). |
-| `draw history` | Show past builds recorded in `.draw/history.log`. |
+| `draw sbom [image.dcf] [-o\|--out FILE] [--push] [--no-tls-verify] [--no-inspect] [--deny-pkg P] [--max-components N] [--require-packages]` | Write a CycloneDX 1.5 SBOM and apply the recipe's `sbom` gate plus the given rules (`--deny-pkg` is repeatable; defaults to `./image.dcf`). |
+| `draw watch [image.dcf] [--interval MS] [build flags] [--once]` | Poll recipe & context hashes and rebuild automatically on change (defaults to `./image.dcf`). |
+| `draw inspect [image.dcf] [build flags] [--json]` | Show target, primary tag, recipe/context hashes, resolved `Output DCF:`, and OCI cache HIT/MISS status for the given build flags (`--arg`, `--platform`, `--cache-from`, ...; defaults to `./image.dcf`). |
+| `draw history [--limit N] [--json]` | Show past builds recorded in `.draw/history.log` as an aligned table (or JSON array). |
 | `draw prune [--keep 20] [--images]` | Remove stale `.draw` scratch files, keep the newest history entries, and with `--images` prune dangling draw-built images (`label=draw.managed=true`). |
 | `draw schemas` | Reinstall `~/.draw/schemas` and register `$draw` in `~/.config/dcf/prefixes.dcf`. |
 | `draw completions <bash\|zsh\|fish>` | Print a shell tab-completion script (`bash`, `zsh`, or `fish`). |

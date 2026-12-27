@@ -7,6 +7,8 @@ use "core/sort"
 use atomic "core/sync/atomic"
 use "core/strings"
 use "std/fs"
+use "std/sync"
+use "std/time"
 use dcf "../deps/dcf"
 use schemas "../schemas"
 
@@ -54,12 +56,30 @@ pub struct BakePlan {
 pub struct BakeTargetResult {
   target_name: str,
   result: BuildResult,
+  duration_ms: i64,
 }
 
 pub struct BakeRunResult {
   ok: bool,
   results: []BakeTargetResult,
   error: str,
+}
+
+pub enum BakeEventKind {
+  WaveStart,
+  TargetStart,
+  TargetDone,
+}
+
+pub struct BakeEvent {
+  kind: BakeEventKind,
+  wave_index: usize,
+  wave_total: usize,
+  wave_targets: []const str,
+  target_name: str,
+  recipe_path: str,
+  duration_ms: i64,
+  result: *const BuildResult,
 }
 
 pub fn load_bake_file(path: str) LoadBakeResult in region out {
@@ -285,6 +305,7 @@ const MaxBakeWorkers: usize = 8
 nocopy struct BakeWorkerOut {
   mem: region = region(label: "draw.bake.worker", limit: 256 * MiB),
   res: BuildResult,
+  duration_ms: i64,
 }
 
 struct BakeWorkerCtx {
@@ -292,6 +313,10 @@ struct BakeWorkerCtx {
   target: *const BakeTargetSpec,
   base_opts: *const BuildOptions,
   out: *BakeWorkerOut,
+  wave_index: usize,
+  wave_total: usize,
+  on_event: fn(*const BakeEvent),
+  event_lock: *sync.Locked<u8>,
 }
 
 nocopy struct BakeWavePool {
@@ -326,8 +351,32 @@ fn resolve_bake_out(base_dir: str, out_dcf: str) str in region {
   return join_path(base_dir, out_dcf)
 }
 
+fn noop_bake_event(_: *const BakeEvent) {}
+
+fn emit_bake_event(lock: *sync.Locked<u8>, cb: fn(*const BakeEvent), ev: *const BakeEvent) {
+  if lock != nil {
+    _ = sync.acquire(lock)
+    defer sync.release(lock)
+    cb(ev)
+  } else {
+    cb(ev)
+  }
+}
+
 fn bake_run_target(ctx: *BakeWorkerCtx) {
   out := ctx.out
+  t0 := time.monotonic_now()
+  no_res: *const BuildResult = nil
+  start_ev := BakeEvent{
+    kind: .TargetStart,
+    wave_index: ctx.wave_index,
+    wave_total: ctx.wave_total,
+    target_name: ctx.target.name,
+    recipe_path: ctx.target.recipe_path,
+    result: no_res,
+  }
+  emit_bake_event(ctx.event_lock, ctx.on_event, &start_ev)
+
   in out.mem {
     t := ctx.target
     b := ctx.bake
@@ -335,73 +384,86 @@ fn bake_run_target(ctx: *BakeWorkerCtx) {
     loaded := load_recipe_file(recipe_full)
     if !loaded.ok {
       out.res = .{ ok: false, error: loaded.error }
-      return
-    }
-
-    // Merge args: bake global -> target -> CLI
-    total_args := b.args.len + t.args.len + ctx.base_opts.cli_args.len
-    merged_args := #alloc([]KvPair, total_args)
-    ak: usize = 0
-    for kv in b.args {
-      merged_args[ak] = kv
-      ak += 1
-    }
-    for kv in t.args {
-      merged_args[ak] = kv
-      ak += 1
-    }
-    for kv in ctx.base_opts.cli_args {
-      merged_args[ak] = kv
-      ak += 1
-    }
-
-    plats := b.platforms
-    if ctx.base_opts.cli_platforms.len > 0 {
-      plats = ctx.base_opts.cli_platforms
-    } else if t.platforms.len > 0 {
-      plats = t.platforms
-    }
-
-    c_from := merge_str_slices(merge_str_slices(b.cache_from, t.cache_from), ctx.base_opts.cli_cache_from)
-    c_to := merge_str_slices(merge_str_slices(b.cache_to, t.cache_to), ctx.base_opts.cli_cache_to)
-
-    target_push := b.push
-    if t.has_push { target_push = t.push }
-    push_flag := ctx.base_opts.force_push || target_push
-    bake_out := resolve_bake_out(b.base_dir, t.output_dcf)
-
-    opts := BuildOptions{
-      cli_args: merged_args,
-      cli_secrets: ctx.base_opts.cli_secrets,
-      cli_platforms: plats,
-      cli_cache_from: c_from,
-      cli_cache_to: c_to,
-      cli_tags_override: t.tags,
-      remote_builder: ctx.base_opts.remote_builder,
-      force_push: push_flag,
-      force_sign: ctx.base_opts.force_sign,
-      sign_key: ctx.base_opts.sign_key,
-      no_cache: ctx.base_opts.no_cache,
-      dry_run: ctx.base_opts.dry_run,
-      emit_dcf_override: ctx.base_opts.emit_dcf_override,
-      bake_output_dcf: bake_out,
-      allow_unenforced_policy: ctx.base_opts.allow_unenforced_policy,
-      artifact_stem: bake_artifact_stem(loaded.recipe.name, t.name),
-      vm_tool_path: ctx.base_opts.vm_tool_path,
-      cloud_poll_interval: ctx.base_opts.cloud_poll_interval,
-      cloud_wait: ctx.base_opts.cloud_wait,
-      upload_part_size: ctx.base_opts.upload_part_size,
-      no_tls_verify: ctx.base_opts.no_tls_verify,
-      build_timeout_secs: ctx.base_opts.build_timeout_secs,
-      verbose: ctx.base_opts.verbose,
-    }
-
-    if loaded.recipe.target == "oci" {
-      out.res = build_oci_recipe(&loaded.recipe, &opts)
     } else {
-      out.res = build_vm_recipe(&loaded.recipe, &opts)
+      // Merge args: bake global -> target -> CLI
+      total_args := b.args.len + t.args.len + ctx.base_opts.cli_args.len
+      merged_args := #alloc([]KvPair, total_args)
+      ak: usize = 0
+      for kv in b.args {
+        merged_args[ak] = kv
+        ak += 1
+      }
+      for kv in t.args {
+        merged_args[ak] = kv
+        ak += 1
+      }
+      for kv in ctx.base_opts.cli_args {
+        merged_args[ak] = kv
+        ak += 1
+      }
+
+      plats := b.platforms
+      if ctx.base_opts.cli_platforms.len > 0 {
+        plats = ctx.base_opts.cli_platforms
+      } else if t.platforms.len > 0 {
+        plats = t.platforms
+      }
+
+      c_from := merge_str_slices(merge_str_slices(b.cache_from, t.cache_from), ctx.base_opts.cli_cache_from)
+      c_to := merge_str_slices(merge_str_slices(b.cache_to, t.cache_to), ctx.base_opts.cli_cache_to)
+
+      target_push := b.push
+      if t.has_push { target_push = t.push }
+      push_flag := ctx.base_opts.force_push || target_push
+      bake_out := resolve_bake_out(b.base_dir, t.output_dcf)
+
+      opts := BuildOptions{
+        cli_args: merged_args,
+        cli_secrets: ctx.base_opts.cli_secrets,
+        cli_platforms: plats,
+        cli_cache_from: c_from,
+        cli_cache_to: c_to,
+        cli_tags_override: t.tags,
+        remote_builder: ctx.base_opts.remote_builder,
+        force_push: push_flag,
+        force_sign: ctx.base_opts.force_sign,
+        sign_key: ctx.base_opts.sign_key,
+        no_cache: ctx.base_opts.no_cache,
+        dry_run: ctx.base_opts.dry_run,
+        emit_dcf_override: ctx.base_opts.emit_dcf_override,
+        bake_output_dcf: bake_out,
+        allow_unenforced_policy: ctx.base_opts.allow_unenforced_policy,
+        artifact_stem: bake_artifact_stem(loaded.recipe.name, t.name),
+        vm_tool_path: ctx.base_opts.vm_tool_path,
+        cloud_poll_interval: ctx.base_opts.cloud_poll_interval,
+        cloud_wait: ctx.base_opts.cloud_wait,
+        upload_part_size: ctx.base_opts.upload_part_size,
+        no_tls_verify: ctx.base_opts.no_tls_verify,
+        build_timeout_secs: ctx.base_opts.build_timeout_secs,
+        verbose: ctx.base_opts.verbose,
+      }
+
+      if loaded.recipe.target == "oci" {
+        out.res = build_oci_recipe(&loaded.recipe, &opts)
+      } else {
+        out.res = build_vm_recipe(&loaded.recipe, &opts)
+      }
     }
   }
+
+  dur_ms := time.since(t0) / time.Millisecond
+  if dur_ms < 0 { dur_ms = 0 }
+  out.duration_ms = dur_ms
+  done_ev := BakeEvent{
+    kind: .TargetDone,
+    wave_index: ctx.wave_index,
+    wave_total: ctx.wave_total,
+    target_name: ctx.target.name,
+    recipe_path: ctx.target.recipe_path,
+    duration_ms: dur_ms,
+    result: &out.res,
+  }
+  emit_bake_event(ctx.event_lock, ctx.on_event, &done_ev)
 }
 
 fn bake_pool_worker(pool: *BakeWavePool) {
@@ -414,6 +476,16 @@ fn bake_pool_worker(pool: *BakeWavePool) {
 
 // Executes all selected bake targets in topological parallel waves (capped at MaxBakeWorkers threads).
 pub fn run_bake(bake: *const BakeSpec, selected: []const str, opts: *const BuildOptions) BakeRunResult in region outer {
+  return run_bake_with_progress(bake, selected, opts, noop_bake_event)
+}
+
+// Like `run_bake`, notifying `on_event` (serialized across parallel workers) as each wave and target starts/finishes.
+pub fn run_bake_with_progress(
+  bake: *const BakeSpec,
+  selected: []const str,
+  opts: *const BuildOptions,
+  on_event: fn(*const BakeEvent),
+) BakeRunResult in region outer {
   plan := plan_bake_waves(bake, selected)
   if !plan.ok { return .{ ok: false, error: plan.error } }
 
@@ -424,12 +496,28 @@ pub fn run_bake(bake: *const BakeSpec, selected: []const str, opts: *const Build
   }
   all_res := #alloc([]BakeTargetResult, total_targets)
   res_count: usize = 0
+  event_lock := sync.locked<u8>(0)
 
-  for w in plan.waves {
+  for wi in 0..plan.waves.len {
+    w := plan.waves[wi]
     wave_ok := true
     wave_err: str = ""
     region wave_mem(label: "draw.bake.wave", limit: 16 * MiB, block: 64 * 1024) {
       wn := w.target_indices.len
+      wave_names := #alloc([]str, wn)
+      for i in 0..wn {
+        wave_names[i] = bake.targets[w.target_indices[i]].name
+      }
+      no_res: *const BuildResult = nil
+      wave_ev := BakeEvent{
+        kind: .WaveStart,
+        wave_index: wi + 1,
+        wave_total: plan.waves.len,
+        wave_targets: wave_names[..],
+        result: no_res,
+      }
+      emit_bake_event(&event_lock, on_event, &wave_ev)
+
       outs: [..]BakeWorkerOut
       #reserve(&outs, wn)
       for _ in 0..wn {
@@ -443,6 +531,10 @@ pub fn run_bake(bake: *const BakeSpec, selected: []const str, opts: *const Build
           target: &bake.targets[tidx],
           base_opts: opts,
           out: &outs[i],
+          wave_index: wi + 1,
+          wave_total: plan.waves.len,
+          on_event: on_event,
+          event_lock: &event_lock,
         }
       }
 
@@ -460,6 +552,7 @@ pub fn run_bake(bake: *const BakeSpec, selected: []const str, opts: *const Build
 
       for i in 0..wn {
         o := ctxs[i].out
+        dur_ms := o.duration_ms
         copied := BuildResult{}
         in o.mem {
           r := o.res
@@ -493,7 +586,7 @@ pub fn run_bake(bake: *const BakeSpec, selected: []const str, opts: *const Build
         }
         #clear(&o.mem)
         tname := bake.targets[w.target_indices[i]].name
-        all_res[res_count] = .{ target_name: tname, result: copied }
+        all_res[res_count] = .{ target_name: tname, result: copied, duration_ms: dur_ms }
         res_count += 1
         if !copied.ok {
           wave_ok = false

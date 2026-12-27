@@ -5,6 +5,7 @@ use "core/parse"
 use "core/strings"
 use "std/console"
 use "std/fs"
+use "std/time"
 use core "../core"
 use kit "../deps/kit"
 
@@ -17,6 +18,18 @@ const BuildBoolFlags: []const str = [
   "--no-tls-verify",
   "-v",
   "--verbose",
+]
+
+const BuildJsonBoolFlags: []const str = [
+  "--push",
+  "--sign",
+  "--no-cache",
+  "--dry-run",
+  "--allow-unenforced-policy",
+  "--no-tls-verify",
+  "-v",
+  "--verbose",
+  "--json",
 ]
 
 const BuildValFlags: []const str = [
@@ -33,24 +46,25 @@ const BuildValFlags: []const str = [
 
 fn cmd_init(args: []const str) i32 in region {
   if want_help(args) {
-    console.println("usage: draw init [image.dcf] [--target oci|aws_ami|gcp_image|qemu|do_image]")
+    help_init()
     return 0
   }
-  ferr := validate_flags("init", args, [], ["--target"])
+  ferr := validate_flags("init", args, ["-f", "--force"], ["--target"])
   if ferr.len > 0 {
-    console.eprintln("error: {}", ferr)
+    console.eprintln("{} {}", err_red("error:"), ferr)
     return 2
   }
   out_path := first_positional(args)
   if out_path.len == 0 { out_path = "image.dcf" }
-  if fs.exists(out_path) {
-    console.eprintln("error: '{}' already exists", out_path)
+  force := kit.has_flag(args, "--force") || kit.has_flag(args, "-f")
+  if fs.exists(out_path) && !force {
+    console.eprintln("{} '{}' already exists (pass --force to overwrite)", err_red("error:"), out_path)
     return 1
   }
   schema_path := "$draw/recipe"
   tgt := flag_or(args, "--target", "oci")
   if tgt != "oci" && tgt != "aws_ami" && tgt != "gcp_image" && tgt != "qemu" && tgt != "do_image" {
-    console.eprintln("error: unknown --target '{}' (expected oci, aws_ami, gcp_image, qemu, or do_image)", tgt)
+    console.eprintln("{} unknown --target '{}' (expected oci, aws_ami, gcp_image, qemu, or do_image)", err_red("error:"), tgt)
     return 2
   }
   body: str = ""
@@ -63,81 +77,111 @@ fn cmd_init(args: []const str) i32 in region {
   }
   content := strings.format("//@schema {}\n{}", schema_path, body)
   fs.write_text(out_path, content) catch {
-    console.eprintln("error: failed to write '{}'", out_path)
+    console.eprintln("{} failed to write '{}'", err_red("error:"), out_path)
     return 1
   }
-  console.println("created '{}' (target={}, schemas installed for dcf lsp; run: draw validate {} && draw build {})", out_path, tgt, out_path, out_path)
+  console.println("{} '{}' (target={}, schemas installed for dcf lsp; run: draw validate {} && draw build {})", out_green("created"), out_path, tgt, out_path, out_path)
   return 0
 }
 
 fn cmd_import(args: []const str) i32 in region {
   if want_help(args) {
-    console.println("usage: draw import <Dockerfile> [-o|--out image.dcf] [--name NAME]")
+    help_import()
     return 0
   }
-  ferr := validate_flags("import", args, [], ["-o", "--out", "--name"])
+  ferr := validate_flags("import", args, ["-f", "--force"], ["-o", "--out", "--name"])
   if ferr.len > 0 {
-    console.eprintln("error: {}", ferr)
+    console.eprintln("{} {}", err_red("error:"), ferr)
     return 2
   }
   in_path := first_positional(args)
   if in_path.len == 0 {
-    console.eprintln("usage: draw import <Dockerfile> [-o|--out image.dcf] [--name NAME]")
+    console.eprintln("usage: draw import <Dockerfile> [-o|--out image.dcf] [--name NAME] [-f|--force]")
     return 2
   }
   out_path := kit.find_flag(args, "-o")
   if out_path.len == 0 { out_path = kit.find_flag(args, "--out") }
+  force := kit.has_flag(args, "--force") || kit.has_flag(args, "-f")
   rname := flag_or(args, "--name", "imported-app")
   if !core.is_safe_recipe_name(rname) {
-    console.eprintln("error: invalid --name '{}': only letters, digits, '.', '_' and '-' are allowed (cannot start with '.' or contain '..')", rname)
+    console.eprintln("{} invalid --name '{}': only letters, digits, '.', '_' and '-' are allowed (cannot start with '.' or contain '..')", err_red("error:"), rname)
     return 2
   }
+  if out_path.len > 0 && fs.exists(out_path) && !force {
+    console.eprintln("{} '{}' already exists (pass --force to overwrite)", err_red("error:"), out_path)
+    return 1
+  }
   raw := fs.read_text_bounded(in_path, 4 * 1024 * 1024) catch {
-    console.eprintln("error: cannot read '{}'", in_path)
+    console.eprintln("{} cannot read '{}'", err_red("error:"), in_path)
     return 1
   }
   schema_path := "$draw/recipe"
   dcf_text := core.convert_dockerfile_to_dcf(raw, rname, schema_path)
   if out_path.len > 0 {
     fs.write_text(out_path, dcf_text) catch {
-      console.eprintln("error: failed to write '{}'", out_path)
+      console.eprintln("{} failed to write '{}'", err_red("error:"), out_path)
       return 1
     }
-    console.println("converted '{}' -> '{}' (run: draw validate {} && draw build {})", in_path, out_path, out_path, out_path)
+    console.println("{} '{}' -> '{}' (run: draw validate {} && draw build {})", out_green("converted"), in_path, out_path, out_path, out_path)
   } else {
     console.print("{}", dcf_text)
   }
   return 0
 }
 
+fn format_validate_json(path: str, loaded: *const core.LoadRecipeResult) str in region {
+  b := strings.make_builder(256)
+  strings.push_byte(&b, '{')
+  push_json_kv_bool(&b, false, "ok", loaded.ok)
+  push_json_kv_str(&b, true, "path", path)
+  if loaded.ok {
+    r := &loaded.recipe
+    push_json_kv_str(&b, true, "name", r.name)
+    push_json_kv_str(&b, true, "target", r.target)
+    push_json_kv_usize(&b, true, "stages", r.stages.len)
+    push_json_kv_usize(&b, true, "provisioners", r.provisioners.len)
+    push_json_kv_str(&b, true, "recipe_hash", r.recipe_hash)
+  } else {
+    push_json_kv_str(&b, true, "error", loaded.error)
+  }
+  strings.push_byte(&b, '}')
+  return strings.text(&b)
+}
+
 fn cmd_validate(args: []const str) i32 in region {
   if want_help(args) {
-    console.println("usage: draw validate <image.dcf>")
+    help_validate()
     return 0
   }
-  ferr := validate_flags("validate", args, [], [])
+  ferr := validate_flags("validate", args, ["--json"], [])
   if ferr.len > 0 {
-    console.eprintln("error: {}", ferr)
+    console.eprintln("{} {}", err_red("error:"), ferr)
     return 2
   }
-  path := first_positional(args)
+  as_json := kit.has_flag(args, "--json")
+  path := resolve_recipe_path(args)
   if path.len == 0 {
-    console.eprintln("usage: draw validate <image.dcf>")
+    print_missing_recipe_error()
     return 2
   }
   loaded := core.load_recipe_file(path)
+  if as_json {
+    console.println("{}", format_validate_json(path, &loaded))
+    if loaded.ok { return 0 }
+    return 1
+  }
   if !loaded.ok {
-    console.eprintln("invalid recipe '{}':\n{}", path, loaded.error)
+    console.eprintln("{} '{}':\n{}", err_red("invalid recipe"), path, loaded.error)
     return 1
   }
   r := &loaded.recipe
-  console.println("valid: recipe '{}' (target={}, stages={}, provisioners={}, hash={})", r.name, r.target, r.stages.len, r.provisioners.len, r.recipe_hash)
+  console.println("{}: recipe '{}' (target={}, stages={}, provisioners={}, hash={})", out_green("valid"), r.name, r.target, r.stages.len, r.provisioners.len, r.recipe_hash)
   return 0
 }
 
 fn cmd_render(args: []const str) i32 in region {
   if want_help(args) {
-    console.println("usage: draw render <image.dcf> [build flags] [--no-context-hash]")
+    help_render()
     return 0
   }
   render_bools: []const str = [
@@ -153,17 +197,17 @@ fn cmd_render(args: []const str) i32 in region {
   ]
   ferr := validate_flags("render", args, render_bools, BuildValFlags)
   if ferr.len > 0 {
-    console.eprintln("error: {}", ferr)
+    console.eprintln("{} {}", err_red("error:"), ferr)
     return 2
   }
-  path := first_positional(args)
+  path := resolve_recipe_path(args)
   if path.len == 0 {
-    console.eprintln("usage: draw render <image.dcf> [build flags] [--no-context-hash]")
+    print_missing_recipe_error()
     return 2
   }
   loaded := core.load_recipe_file(path)
   if !loaded.ok {
-    console.eprintln("error: {}", loaded.error)
+    console.eprintln("{} {}", err_red("error:"), loaded.error)
     return 1
   }
   if loaded.recipe.target == "oci" {
@@ -181,14 +225,62 @@ fn cmd_render(args: []const str) i32 in region {
   return 0
 }
 
+fn build_status_code(res: *const core.BuildResult, dry_run: bool) str {
+  if !res.ok { return "failed" }
+  if dry_run { return "dry-run" }
+  if res.cached { return "cached" }
+  return "built"
+}
+
+fn push_build_result_json_fields(b: *strings.Builder, res: *const core.BuildResult, dry_run: bool, duration_ms: i64, first_comma: bool) in region {
+  push_json_kv_bool(b, first_comma, "ok", res.ok)
+  push_json_kv_str(b, true, "status", build_status_code(res, dry_run))
+  push_json_kv_bool(b, true, "cached", res.cached)
+  push_json_kv_bool(b, true, "dry_run", dry_run)
+  push_json_kv_bool(b, true, "pushed", res.pushed)
+  push_json_kv_str(b, true, "target", res.target)
+  push_json_kv_str(b, true, "primary_tag", res.primary_tag)
+  push_json_kv_str(b, true, "artifact_id", res.artifact_id)
+  if res.image_digest.len > 0 { push_json_kv_str(b, true, "image_digest", res.image_digest) }
+  push_json_kv_str(b, true, "recipe_hash", res.recipe_hash)
+  push_json_kv_str(b, true, "context_hash", res.context_hash)
+  if res.emitted_dcf_path.len > 0 { push_json_kv_str(b, true, "emitted_dcf_path", res.emitted_dcf_path) }
+  if res.dry_run_dcf_path.len > 0 { push_json_kv_str(b, true, "dry_run_dcf_path", res.dry_run_dcf_path) }
+  if res.sbom_path.len > 0 { push_json_kv_str(b, true, "sbom_path", res.sbom_path) }
+  if res.signature_path.len > 0 { push_json_kv_str(b, true, "signature_path", res.signature_path) }
+  if res.provenance_path.len > 0 { push_json_kv_str(b, true, "provenance_path", res.provenance_path) }
+  if res.warning.len > 0 { push_json_kv_str(b, true, "warning", res.warning) }
+  if res.error.len > 0 { push_json_kv_str(b, true, "error", res.error) }
+  push_json_kv_i64(b, true, "duration_ms", duration_ms)
+}
+
+fn format_build_json(res: *const core.BuildResult, dry_run: bool, duration_ms: i64) str in region {
+  b := strings.make_builder(512)
+  strings.push_byte(&b, '{')
+  push_build_result_json_fields(&b, res, dry_run, duration_ms, false)
+  strings.push_byte(&b, '}')
+  return strings.text(&b)
+}
+
+fn format_error_json(path: str, err: str, duration_ms: i64) str in region {
+  b := strings.make_builder(256)
+  strings.push_byte(&b, '{')
+  push_json_kv_bool(&b, false, "ok", false)
+  push_json_kv_str(&b, true, "path", path)
+  push_json_kv_str(&b, true, "error", err)
+  push_json_kv_i64(&b, true, "duration_ms", duration_ms)
+  strings.push_byte(&b, '}')
+  return strings.text(&b)
+}
+
 fn cmd_build(args: []const str) i32 in region {
   if want_help(args) {
-    console.println("usage: draw build <image.dcf> [--arg K=V] [--secret SPEC] [--platform P] [--cache-from C] [--cache-to C] [--builder ssh://...] [--sign] [--key PATH] [--push] [--no-cache] [--no-tls-verify] [--timeout SECS] [--verbose] [--emit-dcf PATH] [--dry-run] [--allow-unenforced-policy]")
+    help_build()
     return 0
   }
-  ferr := validate_flags("build", args, BuildBoolFlags, BuildValFlags)
+  ferr := validate_flags("build", args, BuildJsonBoolFlags, BuildValFlags)
   if ferr.len > 0 {
-    console.eprintln("error: {}", ferr)
+    console.eprintln("{} {}", err_red("error:"), ferr)
     return 2
   }
   terr := validate_build_timeout(args)
@@ -196,14 +288,20 @@ fn cmd_build(args: []const str) i32 in region {
     console.eprintln("{}", terr)
     return 2
   }
-  path := first_positional(args)
+  as_json := kit.has_flag(args, "--json")
+  path := resolve_recipe_path(args)
   if path.len == 0 {
-    console.eprintln("usage: draw build <image.dcf> [--arg k=v] [--push] [--no-cache] [--emit-dcf PATH] [--dry-run]")
+    print_missing_recipe_error()
     return 2
   }
+  t0 := time.monotonic_now()
   loaded := core.load_recipe_file(path)
   if !loaded.ok {
-    console.eprintln("error: {}", loaded.error)
+    if as_json {
+      console.println("{}", format_error_json(path, loaded.error, 0))
+    } else {
+      console.eprintln("{} {}", err_red("error:"), loaded.error)
+    }
     return 1
   }
   opts := build_opts_from_args(args)
@@ -213,20 +311,30 @@ fn cmd_build(args: []const str) i32 in region {
   } else {
     res = core.build_vm_recipe(&loaded.recipe, &opts)
   }
-  if res.warning.len > 0 {
-    console.eprintln("warning: {}", res.warning)
-  }
-  if !res.ok {
-    console.eprintln("build failed: {}", res.error)
+  dur_ms := time.since(t0) / time.Millisecond
+  if dur_ms < 0 { dur_ms = 0 }
+
+  if as_json {
+    console.println("{}", format_build_json(&res, opts.dry_run, dur_ms))
+    if res.ok { return 0 }
     return 1
   }
-  status_s: str = "built"
-  if opts.dry_run {
-    status_s = "dry-run"
-  } else if res.cached {
-    status_s = "cached (up-to-date)"
+
+  if res.warning.len > 0 {
+    console.eprintln("{} {}", err_yellow("warning:"), res.warning)
   }
-  console.println("{}: {} [{}] -> {} (recipe={}, ctx={}, pushed={})", status_s, res.primary_tag, res.target, res.artifact_id, res.recipe_hash, res.context_hash, res.pushed)
+  if !res.ok {
+    console.eprintln("{} {} ({})", err_red("build failed:"), res.error, format_duration_ms(dur_ms))
+    return 1
+  }
+  status_s: str = out_green("built")
+  if opts.dry_run {
+    status_s = out_yellow("dry-run")
+  } else if res.cached {
+    status_s = out_green("cached (up-to-date)")
+  }
+  dur_label := out_dim(strings.format("in {}", format_duration_ms(dur_ms)))
+  console.println("{}: {} [{}] -> {} (recipe={}, ctx={}, pushed={}) {}", status_s, res.primary_tag, res.target, res.artifact_id, res.recipe_hash, res.context_hash, res.pushed, dur_label)
   if res.emitted_dcf_path.len > 0 {
     console.println("emitted artifact DCF -> {}", res.emitted_dcf_path)
   }
@@ -240,9 +348,59 @@ fn cmd_build(args: []const str) i32 in region {
   return 0
 }
 
+fn print_bake_progress(ev: *const core.BakeEvent) {
+  region scratch(label: "draw.bake.progress", limit: 64 * 1024) {
+    case ev.kind {
+      .WaveStart => {
+        names := strings.join(ev.wave_targets, ", ")
+        console.println("{} wave {}/{}: {}", out_cyan("==>"), ev.wave_index, ev.wave_total, names)
+      }
+      .TargetStart => {
+        console.println("  {} {} {}", out_dim("[..]"), ev.target_name, out_dim(strings.format("({})", ev.recipe_path)))
+      }
+      .TargetDone => {
+        if ev.result == nil { return }
+        r := ev.result
+        dur := format_duration_ms(ev.duration_ms)
+        if r.warning.len > 0 {
+          console.eprintln("  {} {}: {}", err_yellow("[warn]"), ev.target_name, r.warning)
+        }
+        if r.ok {
+          state_tag: str = ""
+          if r.cached { state_tag = " (cached)" }
+          console.println("  {} {} -> {} ({}){} {}", out_green("[ok]"), ev.target_name, r.primary_tag, r.artifact_id, state_tag, out_dim(strings.format("in {}", dur)))
+          print_dry_run_dcf("  ", r)
+        } else {
+          console.eprintln("  {} {}: {} ({})", err_red("[FAIL]"), ev.target_name, r.error, dur)
+        }
+      }
+    }
+  }
+}
+
+fn format_bake_json(name: str, run_res: *const core.BakeRunResult, dry_run: bool, duration_ms: i64) str in region {
+  b := strings.make_builder(512 + run_res.results.len * 320)
+  strings.push_byte(&b, '{')
+  push_json_kv_bool(&b, false, "ok", run_res.ok)
+  push_json_kv_str(&b, true, "name", name)
+  push_json_kv_i64(&b, true, "duration_ms", duration_ms)
+  if run_res.error.len > 0 { push_json_kv_str(&b, true, "error", run_res.error) }
+  strings.push(&b, ",\"targets\":[")
+  for i in 0..run_res.results.len {
+    if i > 0 { strings.push_byte(&b, ',') }
+    tr := &run_res.results[i]
+    strings.push_byte(&b, '{')
+    push_json_kv_str(&b, false, "name", tr.target_name)
+    push_build_result_json_fields(&b, &tr.result, dry_run, tr.duration_ms, true)
+    strings.push_byte(&b, '}')
+  }
+  strings.push(&b, "]}")
+  return strings.text(&b)
+}
+
 fn cmd_bake(args: []const str) i32 in region {
   if want_help(args) {
-    console.println("usage: draw bake [bake.dcf] [--target NAME]... [build flags]")
+    help_bake()
     return 0
   }
   bake_vals: []const str = [
@@ -257,9 +415,9 @@ fn cmd_bake(args: []const str) i32 in region {
     "--emit-dcf",
     "--timeout",
   ]
-  ferr := validate_flags("bake", args, BuildBoolFlags, bake_vals)
+  ferr := validate_flags("bake", args, BuildJsonBoolFlags, bake_vals)
   if ferr.len > 0 {
-    console.eprintln("error: {}", ferr)
+    console.eprintln("{} {}", err_red("error:"), ferr)
     return 2
   }
   terr := validate_build_timeout(args)
@@ -267,48 +425,57 @@ fn cmd_bake(args: []const str) i32 in region {
     console.eprintln("{}", terr)
     return 2
   }
+  as_json := kit.has_flag(args, "--json")
   path := first_positional(args)
   if path.len == 0 { path = "bake.dcf" }
+  t0 := time.monotonic_now()
   loaded := core.load_bake_file(path)
   if !loaded.ok {
-    console.eprintln("error: {}", loaded.error)
+    if as_json {
+      console.println("{}", format_error_json(path, loaded.error, 0))
+    } else {
+      console.eprintln("{} {}", err_red("error:"), loaded.error)
+    }
     return 1
   }
   selected := collect_multi_flag(args, "--target")
   opts := build_opts_from_args(args)
-  run_res := core.run_bake(&loaded.bake, selected, &opts)
-  for tr in run_res.results {
-    if tr.result.warning.len > 0 {
-      console.eprintln("  [warn] {}: {}", tr.target_name, tr.result.warning)
-    }
-    if tr.result.ok {
-      console.println("  [ok] {} -> {} ({})", tr.target_name, tr.result.primary_tag, tr.result.artifact_id)
-      print_dry_run_dcf("  ", &tr.result)
-    } else {
-      console.eprintln("  [FAIL] {}: {}", tr.target_name, tr.result.error)
-    }
+  run_res := core.BakeRunResult{}
+  if as_json {
+    run_res = core.run_bake(&loaded.bake, selected, &opts)
+  } else {
+    run_res = core.run_bake_with_progress(&loaded.bake, selected, &opts, print_bake_progress)
   }
-  if !run_res.ok {
-    console.eprintln("bake failed: {}", run_res.error)
+  total_ms := time.since(t0) / time.Millisecond
+  if total_ms < 0 { total_ms = 0 }
+
+  if as_json {
+    console.println("{}", format_bake_json(loaded.bake.name, &run_res, opts.dry_run, total_ms))
+    if run_res.ok { return 0 }
     return 1
   }
-  console.println("bake '{}' complete ({} target(s))", loaded.bake.name, run_res.results.len)
+  if !run_res.ok {
+    console.eprintln("{} {} ({})", err_red("bake failed:"), run_res.error, format_duration_ms(total_ms))
+    return 1
+  }
+  dur_label := out_dim(strings.format("in {}", format_duration_ms(total_ms)))
+  console.println("{} '{}' complete ({} target(s)) {}", out_green("bake"), loaded.bake.name, run_res.results.len, dur_label)
   return 0
 }
 
 fn cmd_sign(args: []const str) i32 in region out {
   if want_help(args) {
-    console.println("usage: draw sign <image.dcf> [--key PATH] [--push] [--no-tls-verify]")
+    help_sign()
     return 0
   }
   ferr := validate_flags("sign", args, ["--push", "--no-tls-verify"], ["--key"])
   if ferr.len > 0 {
-    console.eprintln("error: {}", ferr)
+    console.eprintln("{} {}", err_red("error:"), ferr)
     return 2
   }
-  path := first_positional(args)
+  path := resolve_recipe_path(args)
   if path.len == 0 {
-    console.eprintln("usage: draw sign <image.dcf> [--key PATH] [--push] [--no-tls-verify]")
+    print_missing_recipe_error()
     return 2
   }
   loaded := core.load_recipe_file(path)
@@ -446,17 +613,17 @@ fn looks_like_local_file_path(s: str) bool {
 
 fn cmd_verify(args: []const str) i32 in region {
   if want_help(args) {
-    console.println("usage: draw verify <sig.json|slsa.intoto.json|registry/repo:tag> --pub KEY_PATH_OR_B64 [--provenance] [--skip-sbom] [--no-tls-verify]")
+    help_verify()
     return 0
   }
   ferr := validate_flags("verify", args, ["--provenance", "--skip-sbom", "--no-tls-verify"], ["--pub"])
   if ferr.len > 0 {
-    console.eprintln("error: {}", ferr)
+    console.eprintln("{} {}", err_red("error:"), ferr)
     return 2
   }
   sig_path := first_positional(args)
   if sig_path.len == 0 {
-    console.eprintln("usage: draw verify <sig.json|slsa.intoto.json|registry/repo:tag> --pub KEY_PATH_OR_B64 [--provenance] [--skip-sbom] [--no-tls-verify]")
+    console.eprintln("usage: draw verify <sig.json|slsa.intoto.json|registry/repo:tag> --pub KEY [--provenance] [--skip-sbom] [--no-tls-verify]")
     return 2
   }
   // The trust root comes from the caller: --pub, else $DRAW_PUB_KEY. Never from the signature itself.
@@ -465,7 +632,7 @@ fn cmd_verify(args: []const str) i32 in region {
     pub_arg = kit.env_or(core.TrustedKeyEnv, "")
   }
   if pub_arg.len == 0 {
-    console.eprintln("VERIFY FAILED: no trusted public key given: pass --pub <key.pub|base64> (or set {}); draw never trusts the key embedded in a signature", core.TrustedKeyEnv)
+    console.eprintln("{} no trusted public key given: pass --pub <key.pub|base64> (or set {}); draw never trusts the key embedded in a signature", err_red("VERIFY FAILED:"), core.TrustedKeyEnv)
     return 1
   }
   want_prov := kit.has_flag(args, "--provenance")
@@ -485,7 +652,7 @@ fn cmd_verify(args: []const str) i32 in region {
     vr = core.verify_signature_file(sig_path, pub_arg, require_sbom)
   }
   if !vr.ok {
-    console.eprintln("VERIFY FAILED: {}", vr.error)
+    console.eprintln("{} {}", err_red("VERIFY FAILED:"), vr.error)
     return 1
   }
   sbom_s: str = "not checked"
@@ -495,9 +662,9 @@ fn cmd_verify(args: []const str) i32 in region {
     sbom_s = "SPDX SHA-256 verified"
   }
   if vr.slsa_verified {
-    console.println("VERIFIED (DSSE SLSA v1.0): {} [{}] digest={} (ed25519 ok, sbom={})", vr.artifact, vr.primary_tag, vr.digest, sbom_s)
+    console.println("{} {} [{}] digest={} (ed25519 ok, sbom={})", out_green("VERIFIED (DSSE SLSA v1.0):"), vr.artifact, vr.primary_tag, vr.digest, sbom_s)
   } else {
-    console.println("VERIFIED: {} [{}] digest={} (ed25519 ok, sbom={})", vr.artifact, vr.primary_tag, vr.digest, sbom_s)
+    console.println("{} {} [{}] digest={} (ed25519 ok, sbom={})", out_green("VERIFIED:"), vr.artifact, vr.primary_tag, vr.digest, sbom_s)
   }
   return 0
 }
@@ -545,7 +712,7 @@ fn collect_watch_extra_paths(r: *const core.RecipeSpec) []str in region {
 
 fn cmd_watch(args: []const str) i32 in region {
   if want_help(args) {
-    console.println("usage: draw watch <image.dcf> [--interval MS] [build flags] [--once]")
+    help_watch()
     return 0
   }
   watch_bools: []const str = [
@@ -573,7 +740,7 @@ fn cmd_watch(args: []const str) i32 in region {
   ]
   ferr := validate_flags("watch", args, watch_bools, watch_vals)
   if ferr.len > 0 {
-    console.eprintln("error: {}", ferr)
+    console.eprintln("{} {}", err_red("error:"), ferr)
     return 2
   }
   terr := validate_build_timeout(args)
@@ -581,9 +748,9 @@ fn cmd_watch(args: []const str) i32 in region {
     console.eprintln("{}", terr)
     return 2
   }
-  path := first_positional(args)
+  path := resolve_recipe_path(args)
   if path.len == 0 {
-    console.eprintln("usage: draw watch <image.dcf> [--interval MS] [--push] [--emit-dcf PATH] [--once]")
+    print_missing_recipe_error()
     return 2
   }
   iv_raw := kit.find_flag(args, "--interval")
@@ -775,24 +942,54 @@ fn cmd_watch(args: []const str) i32 in region {
   return 0
 }
 
+fn format_inspect_json(
+  r: *const core.RecipeSpec,
+  primary_tag: str,
+  ctx_h: str,
+  emit_p: str,
+  render_h: str,
+  cache_status: str,
+  cache_id: str,
+) str in region {
+  b := strings.make_builder(384)
+  strings.push_byte(&b, '{')
+  push_json_kv_bool(&b, false, "ok", true)
+  push_json_kv_str(&b, true, "recipe", r.name)
+  push_json_kv_str(&b, true, "target", r.target)
+  push_json_kv_str(&b, true, "primary_tag", primary_tag)
+  push_json_kv_str(&b, true, "recipe_hash", r.recipe_hash)
+  push_json_kv_str(&b, true, "context_hash", ctx_h)
+  if emit_p.len > 0 { push_json_kv_str(&b, true, "output_dcf", emit_p) }
+  if render_h.len > 0 { push_json_kv_str(&b, true, "render_hash", render_h) }
+  if cache_status.len > 0 { push_json_kv_str(&b, true, "cache_status", cache_status) }
+  if cache_id.len > 0 { push_json_kv_str(&b, true, "cache_id", cache_id) }
+  strings.push_byte(&b, '}')
+  return strings.text(&b)
+}
+
 fn cmd_inspect(args: []const str) i32 in region {
   if want_help(args) {
-    console.println("usage: draw inspect <image.dcf> [build flags]")
+    help_inspect()
     return 0
   }
-  ferr := validate_flags("inspect", args, BuildBoolFlags, BuildValFlags)
+  ferr := validate_flags("inspect", args, BuildJsonBoolFlags, BuildValFlags)
   if ferr.len > 0 {
-    console.eprintln("error: {}", ferr)
+    console.eprintln("{} {}", err_red("error:"), ferr)
     return 2
   }
-  path := first_positional(args)
+  as_json := kit.has_flag(args, "--json")
+  path := resolve_recipe_path(args)
   if path.len == 0 {
-    console.eprintln("usage: draw inspect <image.dcf> [build flags]")
+    print_missing_recipe_error()
     return 2
   }
   loaded := core.load_recipe_file(path)
   if !loaded.ok {
-    console.eprintln("error: {}", loaded.error)
+    if as_json {
+      console.println("{}", format_error_json(path, loaded.error, 0))
+    } else {
+      console.eprintln("{} {}", err_red("error:"), loaded.error)
+    }
     return 1
   }
   r := &loaded.recipe
@@ -807,65 +1004,295 @@ fn cmd_inspect(args: []const str) i32 in region {
     ctx_h = core.sha256_short_hex(core.render_vm_provision_script(r))
   }
   primary_tag := core.effective_tags(r, &opts)[0]
-  console.println("Recipe:       {}", r.name)
-  console.println("Target:       {}", r.target)
-  console.println("Primary Tag:  {}", primary_tag)
-  console.println("Recipe Hash:  {}", r.recipe_hash)
-  console.println("Context Hash: {}", ctx_h)
-  if emit_p.len > 0 {
-    console.println("Output DCF:   {}", emit_p)
-  }
+  render_h: str = ""
+  cache_status: str = ""
+  cache_id: str = ""
   if r.target == "oci" {
-    render_h := core.containerfile_render_hash(r, ctx_h, &opts)
-    console.println("Render Hash:  {}", render_h)
+    render_h = core.containerfile_render_hash(r, ctx_h, &opts)
     cli := core.detect_oci_builder()
     if cli.len > 0 {
       cid := core.check_oci_cache(cli, primary_tag, r.recipe_hash, ctx_h, render_h)
       if cid.len > 0 {
-        console.println("Cache Status: HIT ({})", cid)
+        cache_status = "HIT"
+        cache_id = cid
       } else {
-        console.println("Cache Status: MISS (rebuild required)")
+        cache_status = "MISS"
       }
+    }
+  }
+  if as_json {
+    console.println("{}", format_inspect_json(r, primary_tag, ctx_h, emit_p, render_h, cache_status, cache_id))
+    return 0
+  }
+  console.println("{}       {}", out_cyan("Recipe:"), r.name)
+  console.println("{}       {}", out_cyan("Target:"), r.target)
+  console.println("{}  {}", out_cyan("Primary Tag:"), primary_tag)
+  console.println("{}  {}", out_cyan("Recipe Hash:"), r.recipe_hash)
+  console.println("{} {}", out_cyan("Context Hash:"), ctx_h)
+  if emit_p.len > 0 {
+    console.println("{}   {}", out_cyan("Output DCF:"), emit_p)
+  }
+  if r.target == "oci" {
+    console.println("{}  {}", out_cyan("Render Hash:"), render_h)
+    if cache_status == "HIT" {
+      console.println("{} {} ({})", out_cyan("Cache Status:"), out_green("HIT"), cache_id)
+    } else if cache_status == "MISS" {
+      console.println("{} {} (rebuild required)", out_cyan("Cache Status:"), out_yellow("MISS"))
     }
   }
   return 0
 }
 
+struct HistoryEntry {
+  timestamp: i64,
+  time_iso: str,
+  time_display: str,
+  name: str,
+  target: str,
+  status: str,
+  tag: str,
+  id: str,
+  recipe: str,
+  ctx: str,
+}
+
+fn parse_history_line(line: str) HistoryEntry in region {
+  e := HistoryEntry{}
+  pos: usize = 0
+  tok_idx: usize = 0
+  has_kv := false
+  for pos < line.len {
+    for pos < line.len && (line[pos] == ' ' || line[pos] == '\t') { pos += 1 }
+    if pos >= line.len { break }
+    end := pos
+    for end < line.len && line[end] != ' ' && line[end] != '\t' { end += 1 }
+    tok := line[pos..end]
+    pos = end
+    c := strings.cut(tok, "=")
+    if c.found {
+      has_kv = true
+      case c.before {
+        "name" => { e.name = c.after }
+        "target" => { e.target = c.after }
+        "status" => { e.status = c.after }
+        "tag" => { e.tag = c.after }
+        "id" => { e.id = c.after }
+        "recipe" => { e.recipe = c.after }
+        "ctx" => { e.ctx = c.after }
+        _ => {}
+      }
+    } else if tok_idx == 0 {
+      ts := parse.value<i64>(tok) catch -1
+      if ts >= 0 {
+        e.timestamp = ts
+        dt := time.date_time(time.Instant{ seconds: ts, nanoseconds: 0 }, 0)
+        e.time_iso = strings.format("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
+        e.time_display = strings.format("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
+      }
+    }
+    tok_idx += 1
+  }
+  if !has_kv && e.name.len == 0 {
+    e.name = line
+  }
+  return e
+}
+
+fn parse_history_entries(raw: str, limit: usize) []HistoryEntry in region {
+  line_count: usize = 0
+  for i in 0..raw.len {
+    if raw[i] == '\n' { line_count += 1 }
+  }
+  if raw.len > 0 && raw[raw.len - 1] != '\n' { line_count += 1 }
+  entries: [..]HistoryEntry
+  #reserve(&entries, line_count)
+  pos: usize = 0
+  for pos < raw.len {
+    nl := pos
+    for nl < raw.len && raw[nl] != '\n' { nl += 1 }
+    line := raw[pos..nl]
+    pos = nl + 1
+    if line.len > 0 && line[line.len - 1] == '\r' { line = line[..line.len - 1] }
+    if strings.trim(line).len == 0 { continue }
+    #push(&entries, parse_history_line(line))
+  }
+  all := entries[..]
+  if limit > 0 && all.len > limit {
+    return all[all.len - limit..]
+  }
+  return all
+}
+
+fn short_artifact_id(id: str) str in region {
+  if strings.starts_with(id, "sha256:") && id.len > 19 {
+    return id[..19]
+  }
+  if id.len > 32 {
+    return strings.format("{}...", id[..29])
+  }
+  return id
+}
+
+fn push_padded(b: *strings.Builder, display: str, rendered: str, width: usize) in region {
+  strings.push(b, rendered)
+  if width > display.len {
+    pad := width - display.len
+    for _ in 0..pad {
+      strings.push_byte(b, ' ')
+    }
+  }
+}
+
+fn format_history_table(entries: []const HistoryEntry, color: bool) str in region {
+  w_time: usize = 4
+  w_name: usize = 4
+  w_target: usize = 6
+  w_status: usize = 6
+  w_tag: usize = 3
+  w_id: usize = 2
+  short_ids := #alloc([]str, entries.len)
+  for i in 0..entries.len {
+    e := &entries[i]
+    sid := short_artifact_id(e.id)
+    short_ids[i] = sid
+    if e.time_display.len > w_time { w_time = e.time_display.len }
+    if e.name.len > w_name { w_name = e.name.len }
+    if e.target.len > w_target { w_target = e.target.len }
+    if e.status.len > w_status { w_status = e.status.len }
+    if e.tag.len > w_tag { w_tag = e.tag.len }
+    if sid.len > w_id { w_id = sid.len }
+  }
+  b := strings.make_builder(128 + entries.len * 128)
+  push_padded(&b, "TIME", paint(color, AnsiCyan, "TIME"), w_time)
+  strings.push(&b, "  ")
+  push_padded(&b, "NAME", paint(color, AnsiCyan, "NAME"), w_name)
+  strings.push(&b, "  ")
+  push_padded(&b, "TARGET", paint(color, AnsiCyan, "TARGET"), w_target)
+  strings.push(&b, "  ")
+  push_padded(&b, "STATUS", paint(color, AnsiCyan, "STATUS"), w_status)
+  strings.push(&b, "  ")
+  push_padded(&b, "TAG", paint(color, AnsiCyan, "TAG"), w_tag)
+  strings.push(&b, "  ")
+  push_padded(&b, "ID", paint(color, AnsiCyan, "ID"), w_id)
+  strings.push(&b, "  ")
+  strings.push(&b, paint(color, AnsiCyan, "RECIPE"))
+  strings.push_byte(&b, '\n')
+  for i in 0..entries.len {
+    e := &entries[i]
+    sid := short_ids[i]
+    st_rendered := e.status
+    if e.status == "built" {
+      st_rendered = paint(color, AnsiGreen, e.status)
+    } else if e.status == "cached" {
+      st_rendered = paint(color, AnsiCyan, e.status)
+    }
+    push_padded(&b, e.time_display, paint(color, AnsiDim, e.time_display), w_time)
+    strings.push(&b, "  ")
+    push_padded(&b, e.name, e.name, w_name)
+    strings.push(&b, "  ")
+    push_padded(&b, e.target, e.target, w_target)
+    strings.push(&b, "  ")
+    push_padded(&b, e.status, st_rendered, w_status)
+    strings.push(&b, "  ")
+    push_padded(&b, e.tag, e.tag, w_tag)
+    strings.push(&b, "  ")
+    push_padded(&b, sid, sid, w_id)
+    strings.push(&b, "  ")
+    strings.push(&b, e.recipe)
+    strings.push_byte(&b, '\n')
+  }
+  return strings.text(&b)
+}
+
+fn format_history_json(entries: []const HistoryEntry) str in region {
+  b := strings.make_builder(64 + entries.len * 220)
+  strings.push_byte(&b, '[')
+  for i in 0..entries.len {
+    if i > 0 { strings.push_byte(&b, ',') }
+    e := &entries[i]
+    strings.push_byte(&b, '{')
+    push_json_kv_i64(&b, false, "timestamp", e.timestamp)
+    push_json_kv_str(&b, true, "time", e.time_iso)
+    push_json_kv_str(&b, true, "name", e.name)
+    push_json_kv_str(&b, true, "target", e.target)
+    push_json_kv_str(&b, true, "status", e.status)
+    push_json_kv_str(&b, true, "tag", e.tag)
+    push_json_kv_str(&b, true, "id", e.id)
+    push_json_kv_str(&b, true, "recipe", e.recipe)
+    push_json_kv_str(&b, true, "ctx", e.ctx)
+    strings.push_byte(&b, '}')
+  }
+  strings.push_byte(&b, ']')
+  return strings.text(&b)
+}
+
 fn cmd_history(args: []const str) i32 in region {
   if want_help(args) {
-    console.println("usage: draw history")
+    help_history()
     return 0
   }
-  ferr := validate_flags("history", args, [], [])
+  ferr := validate_flags("history", args, ["--json"], ["--limit"])
   if ferr.len > 0 {
-    console.eprintln("error: {}", ferr)
+    console.eprintln("{} {}", err_red("error:"), ferr)
     return 2
   }
+  as_json := kit.has_flag(args, "--json")
+  lim_raw := kit.find_flag(args, "--limit")
+  limit: usize = 0
+  if lim_raw.len > 0 {
+    parsed_lim := parse.value<isize>(lim_raw) catch -1
+    if parsed_lim <= 0 {
+      console.eprintln("{} --limit must be a positive integer (got '{}')", err_red("error:"), lim_raw)
+      return 2
+    }
+    limit = #cast(usize, parsed_lim)
+  }
   raw_bytes := fs.read_in(fs.Root{ path: ".draw" }, "history.log", 16 * 1024 * 1024) catch {
-    console.println("No builds recorded.")
+    if as_json {
+      console.println("[]")
+    } else {
+      console.println("No builds recorded.")
+    }
     return 0
   }
   if raw_bytes.len == 0 {
-    console.println("No builds recorded.")
+    if as_json {
+      console.println("[]")
+    } else {
+      console.println("No builds recorded.")
+    }
     return 0
   }
-  console.print("{}", strings.from_bytes(raw_bytes))
+  entries := parse_history_entries(strings.from_bytes(raw_bytes), limit)
+  if entries.len == 0 {
+    if as_json {
+      console.println("[]")
+    } else {
+      console.println("No builds recorded.")
+    }
+    return 0
+  }
+  if as_json {
+    console.println("{}", format_history_json(entries))
+    return 0
+  }
+  console.print("{}", format_history_table(entries, stdout_color()))
   return 0
 }
 
 fn cmd_sbom(args: []const str) i32 in region {
   if want_help(args) {
-    console.println("usage: draw sbom <image.dcf> [-o|--out FILE] [--push] [--no-inspect] [--no-tls-verify] [--deny-pkg PAT]... [--max-components N] [--require-packages]")
+    help_sbom()
     return 0
   }
   ferr := validate_flags("sbom", args, ["--push", "--no-inspect", "--no-tls-verify", "--require-packages"], ["-o", "--out", "--deny-pkg", "--max-components"])
   if ferr.len > 0 {
-    console.eprintln("error: {}", ferr)
+    console.eprintln("{} {}", err_red("error:"), ferr)
     return 2
   }
-  path := first_positional(args)
+  path := resolve_recipe_path(args)
   if path.len == 0 {
-    console.eprintln("usage: draw sbom <image.dcf> [-o|--out FILE] [--push] [--no-inspect] [--no-tls-verify] [--deny-pkg PAT]... [--max-components N] [--require-packages]")
+    print_missing_recipe_error()
     return 2
   }
   max_c_raw := kit.find_flag(args, "--max-components")
@@ -930,17 +1357,18 @@ fn cmd_sbom(args: []const str) i32 in region {
   if deny_pkgs.len > 0 || max_c > 0 || require_pkgs {
     // A policy is never judged on a partial package list.
     if sb.scan_error.len > 0 {
-      console.eprintln("SBOM POLICY VIOLATION: package scan of '{}' did not complete, so the policy cannot be enforced: {}", tag, sb.scan_error)
+      console.eprintln("{} package scan of '{}' did not complete, so the policy cannot be enforced: {}", err_red("SBOM POLICY VIOLATION:"), tag, sb.scan_error)
       return 1
     }
     pol := core.check_sbom_policy_ext(sb.path, deny_pkgs, max_c, require_pkgs)
     if !pol.ok {
+      viol_prefix := err_red("SBOM POLICY VIOLATION:")
       for v in pol.violations {
-        console.eprintln("SBOM POLICY VIOLATION: {}", v)
+        console.eprintln("{} {}", viol_prefix, v)
       }
       return 1
     }
-    console.println("SBOM policy check PASSED ({} component(s))", pol.components)
+    console.println("SBOM policy check {} ({} component(s))", out_green("PASSED"), pol.components)
   }
   if kit.has_flag(args, "--push") {
     tls_v := r.tls_verify && !kit.has_flag(args, "--no-tls-verify")
@@ -969,12 +1397,12 @@ fn cmd_sbom(args: []const str) i32 in region {
 
 fn cmd_prune(args: []const str) i32 in region {
   if want_help(args) {
-    console.println("usage: draw prune [--keep N] [--images]")
+    help_prune()
     return 0
   }
   ferr := validate_flags("prune", args, ["--images"], ["--keep"])
   if ferr.len > 0 {
-    console.eprintln("error: {}", ferr)
+    console.eprintln("{} {}", err_red("error:"), ferr)
     return 2
   }
   keep_raw := kit.find_flag(args, "--keep")

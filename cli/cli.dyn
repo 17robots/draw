@@ -4,6 +4,7 @@
 use "core/parse"
 use "core/strings"
 use "std/console"
+use "std/fs"
 use core "../core"
 use kit "../deps/kit"
 use schemas "../schemas"
@@ -11,6 +12,27 @@ use schemas "../schemas"
 // The first draw release with a signed SHA256SUMS.txt: self-update refuses it and every
 // later release unless SHA256SUMS.txt.minisig verifies against kit's release keys.
 const SelfUpdateMinSigned: str = "0.13.3"
+
+const AllCommands: []const str = [
+  "init",
+  "import",
+  "schemas",
+  "validate",
+  "render",
+  "build",
+  "bake",
+  "sign",
+  "verify",
+  "sbom",
+  "prune",
+  "watch",
+  "inspect",
+  "history",
+  "completions",
+  "version",
+  "self-update",
+  "help",
+]
 
 pub fn run(args: []const str) i32 in region {
   if args.len < 2 {
@@ -20,7 +42,21 @@ pub fn run(args: []const str) i32 in region {
   cmd := args[1]
   rest := args[2..]
 
-  if cmd == "help" || cmd == "-h" || cmd == "--help" {
+  if cmd == "help" {
+    if rest.len > 0 && rest[0] != "-h" && rest[0] != "--help" {
+      if print_subcommand_help(rest[0]) { return 0 }
+      console.eprintln("{} unknown command '{}'", err_red("error:"), rest[0])
+      hint := suggest_command(rest[0], AllCommands)
+      if hint.len > 0 {
+        console.eprintln("did you mean '{}'?", hint)
+      }
+      console.eprintln("run 'draw --help' to see available commands")
+      return 2
+    }
+    print_usage()
+    return 0
+  }
+  if cmd == "-h" || cmd == "--help" {
     print_usage()
     return 0
   }
@@ -99,34 +135,53 @@ pub fn run(args: []const str) i32 in region {
       }
     }
     _ => {
-      console.eprintln("error: unknown command '{}'", cmd)
-      print_usage()
+      console.eprintln("{} unknown command '{}'", err_red("error:"), cmd)
+      hint := suggest_command(cmd, AllCommands)
+      if hint.len > 0 {
+        console.eprintln("did you mean '{}'?", hint)
+      }
+      console.eprintln("run 'draw --help' to see available commands")
       return 2
     }
   }
 }
 
-fn print_usage() {
-  console.println("draw {} — DCF-native container & golden VM image baker", core.draw_version())
+fn print_usage() in region {
+  console.println("{} {} — DCF-native container & golden VM image baker", out_bold("draw"), core.draw_version())
   console.println("")
-  console.println("Usage:")
-  console.println("  draw init     [image.dcf] [--target oci|aws_ami|gcp_image|qemu|do_image]  Scaffold a starter recipe")
-  console.println("  draw import   <Dockerfile> [-o|--out image.dcf] [--name NAME]    Convert Dockerfile to image.dcf")
-  console.println("  draw schemas  [DIR]                                              Install DCF schemas for dcf lsp")
-  console.println("  draw validate <image.dcf>                                        Validate recipe & stage graph")
-  console.println("  draw render   <image.dcf> [build flags] [--no-context-hash]      Print compiled Containerfile / cloud-init")
-  console.println("  draw build    <image.dcf> [--arg K=V] [--platform P] [--cache-from C] [--cache-to C] [--sign] [--key K] [--push] [--no-cache] [--no-tls-verify] [--timeout S] [--verbose] [--dry-run] [--allow-unenforced-policy]")
-  console.println("  draw bake     [bake.dcf] [--target NAME] [build flags]           Build multiple recipes in parallel waves")
-  console.println("  draw sign     <image.dcf> [--key PATH] [--push] [--no-tls-verify]  Sign the built image's digest & DSSE SLSA v1.0 provenance")
-  console.println("  draw verify   <sig|slsa.intoto.json|image> --pub KEY [--provenance] [--skip-sbom] [--no-tls-verify]  Verify Ed25519 signature / DSSE SLSA v1.0")
-  console.println("  draw sbom     <image.dcf> [-o|--out FILE] [--push] [--deny-pkg P] [--max-components N] [--require-packages]  CycloneDX 1.5 SBOM & policy gate")
-  console.println("  draw prune    [--keep 20] [--images]                             Clean stale .draw scratch files & history")
-  console.println("  draw watch    <image.dcf> [--interval MS] [build flags] [--once]")
-  console.println("  draw inspect  <image.dcf> [build flags]                          Show hashes & cache status")
-  console.println("  draw history                                                     Show past builds (.draw/history.log)")
+  console.println("{}", out_cyan("Usage:"))
+  console.println("  draw init        [image.dcf] [--target oci|aws_ami|gcp_image|qemu|do_image] [-f|--force]")
+  console.println("                                                                   Scaffold a starter recipe")
+  console.println("  draw import      <Dockerfile> [-o|--out image.dcf] [--name NAME] [-f|--force]")
+  console.println("                                                                   Convert Dockerfile to image.dcf")
+  console.println("  draw schemas     [DIR]                                           Install DCF schemas for dcf lsp")
+  console.println("  draw validate    [image.dcf] [--json]                            Validate recipe & stage graph")
+  console.println("  draw render      [image.dcf] [build flags] [--no-context-hash]   Print compiled Containerfile / cloud-init")
+  console.println("  draw build       [image.dcf] [build flags] [--json]              Build an OCI or golden VM image")
+  console.println("  draw bake        [bake.dcf] [--target NAME]... [build flags] [--json]")
+  console.println("                                                                   Build multiple recipes in parallel waves")
+  console.println("  draw sign        [image.dcf] [--key PATH] [--push] [--no-tls-verify]")
+  console.println("                                                                   Sign built image digest & SLSA provenance")
+  console.println("  draw verify      <sig|slsa.intoto.json|image> --pub KEY [--provenance] [--skip-sbom] [--no-tls-verify]")
+  console.println("                                                                   Verify Ed25519 signature / DSSE SLSA v1.0")
+  console.println("  draw sbom        [image.dcf] [-o|--out FILE] [--push] [--no-inspect] [--no-tls-verify]")
+  console.println("                   [--deny-pkg PAT]... [--max-components N] [--require-packages]")
+  console.println("                                                                   CycloneDX 1.5 SBOM & policy gate")
+  console.println("  draw prune       [--keep 20] [--images]                          Clean stale .draw scratch files & history")
+  console.println("  draw watch       [image.dcf] [--interval MS] [build flags] [--once]")
+  console.println("                                                                   Rebuild automatically on change")
+  console.println("  draw inspect     [image.dcf] [build flags] [--json]              Show hashes & cache status")
+  console.println("  draw history     [--limit N] [--json]                            Show past builds (.draw/history.log)")
   console.println("  draw completions <bash|zsh|fish>                                 Print shell tab-completion script")
-  console.println("  draw version  (-V, --version)                                    Print version")
+  console.println("  draw version     (-V, --version)                                 Print version")
   console.println("  draw self-update [VERSION] [--check] [--force]                   Upgrade draw to the latest release")
+  console.println("")
+  console.println("{}", out_cyan("Build Flags (build, bake, render, inspect, watch):"))
+  console.println("  --arg K=V  --secret SPEC  --platform P  --cache-from REF  --cache-to REF")
+  console.println("  --builder ssh://...  --emit-dcf PATH  --push  --sign  --key PATH")
+  console.println("  --no-cache  --no-tls-verify  --timeout SECS  --dry-run  --allow-unenforced-policy  -v|--verbose")
+  console.println("")
+  console.println("Recipe commands default to ./image.dcf when omitted. Run 'draw <command> --help' for details.")
 }
 
 fn cmd_completions(args: []const str) i32 {
@@ -185,10 +240,13 @@ fn cmd_completions(args: []const str) i32 {
       "--max-components",
       "--require-packages",
       "--keep",
+      "--limit",
       "--images",
       "--interval",
       "--once",
+      "--json",
       "--check",
+      "-f",
       "--force",
     ],
   }
@@ -254,7 +312,19 @@ fn flag_or(args: []const str, flag: str, fallback: str) str {
 }
 
 fn is_value_flag(arg: str) bool {
-  return arg == "--target" || arg == "-o" || arg == "--out" || arg == "--keep" || arg == "--arg" || arg == "--secret" || arg == "--emit-dcf" || arg == "--name" || arg == "--interval" || arg == "--platform" || arg == "--cache-from" || arg == "--cache-to" || arg == "--key" || arg == "--pub" || arg == "--builder" || arg == "--deny-pkg" || arg == "--max-components" || arg == "--timeout"
+  return arg == "--target" || arg == "-o" || arg == "--out" || arg == "--keep" || arg == "--limit" || arg == "--arg" || arg == "--secret" || arg == "--emit-dcf" || arg == "--name" || arg == "--interval" || arg == "--platform" || arg == "--cache-from" || arg == "--cache-to" || arg == "--key" || arg == "--pub" || arg == "--builder" || arg == "--deny-pkg" || arg == "--max-components" || arg == "--timeout"
+}
+
+// Resolves the recipe path from positional args, falling back to `./image.dcf` if present.
+fn resolve_recipe_path(args: []const str) str {
+  path := first_positional(args)
+  if path.len > 0 { return path }
+  if fs.exists("image.dcf") { return "image.dcf" }
+  return ""
+}
+
+fn print_missing_recipe_error() in region {
+  console.eprintln("{} no recipe given and ./image.dcf not found; run 'draw init' or pass <image.dcf>", err_red("error:"))
 }
 
 fn collect_multi_flag(args: []const str, flag: str) []str in region {

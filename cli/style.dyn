@@ -1,0 +1,218 @@
+// Terminal styling (TTY-aware ANSI accents respecting NO_COLOR & TERM=dumb),
+// duration formatting, JSON output helpers, and Levenshtein command suggestion.
+
+use "core/strings"
+use "std/process"
+use "std/terminal"
+
+const AnsiReset: str = "\x1b[0m"
+const AnsiBold: str = "\x1b[1m"
+const AnsiDim: str = "\x1b[2m"
+const AnsiRed: str = "\x1b[1;31m"
+const AnsiGreen: str = "\x1b[1;32m"
+const AnsiYellow: str = "\x1b[33m"
+const AnsiCyan: str = "\x1b[1;36m"
+
+// Pure decision function so tests can verify NO_COLOR, TERM=dumb, and TTY handling directly.
+fn should_use_color(is_tty: bool, no_color: str, term: str) bool {
+  if !is_tty { return false }
+  if no_color.len > 0 { return false }
+  if term == "dumb" { return false }
+  return true
+}
+
+fn stream_uses_color(descriptor: isize) bool {
+  if !terminal.is_attached(descriptor) { return false }
+  region scratch(label: "draw.cli.color_env", limit: 16 * 1024) {
+    no_color := process.environment("NO_COLOR") catch ""
+    term := process.environment("TERM") catch ""
+    return should_use_color(true, no_color, term)
+  }
+}
+
+fn stdout_color() bool {
+  return stream_uses_color(1)
+}
+
+fn stderr_color() bool {
+  return stream_uses_color(2)
+}
+
+fn paint(enabled: bool, code: str, text: str) str in region {
+  if !enabled || text.len == 0 { return text }
+  return strings.format("{}{}{}", code, text, AnsiReset)
+}
+
+fn out_green(text: str) str in region {
+  return paint(stdout_color(), AnsiGreen, text)
+}
+
+fn out_yellow(text: str) str in region {
+  return paint(stdout_color(), AnsiYellow, text)
+}
+
+fn out_red(text: str) str in region {
+  return paint(stdout_color(), AnsiRed, text)
+}
+
+fn out_cyan(text: str) str in region {
+  return paint(stdout_color(), AnsiCyan, text)
+}
+
+fn out_bold(text: str) str in region {
+  return paint(stdout_color(), AnsiBold, text)
+}
+
+fn out_dim(text: str) str in region {
+  return paint(stdout_color(), AnsiDim, text)
+}
+
+fn err_red(text: str) str in region {
+  return paint(stderr_color(), AnsiRed, text)
+}
+
+fn err_yellow(text: str) str in region {
+  return paint(stderr_color(), AnsiYellow, text)
+}
+
+// Formats an elapsed duration in milliseconds as a concise human-readable string (e.g. `42ms`, `1.2s`, `2m5s`).
+fn format_duration_ms(ms: i64) str in region {
+  v := ms
+  if v < 0 { v = 0 }
+  if v < 1000 {
+    return strings.format("{}ms", v)
+  }
+  if v < 60000 {
+    secs := v / 1000
+    tenths := (v % 1000) / 100
+    return strings.format("{}.{}s", secs, tenths)
+  }
+  mins := v / 60000
+  rem_secs := (v % 60000) / 1000
+  return strings.format("{}m{}s", mins, rem_secs)
+}
+
+const JsonHexLower: str = "0123456789abcdef"
+
+fn push_json_escaped(b: *strings.Builder, s: str) in region {
+  run: usize = 0
+  for i in 0..s.len {
+    c := s[i]
+    if c == '"' || c == '\\' || c < 0x20 {
+      if i > run { strings.push(b, s[run..i]) }
+      if c == '"' {
+        strings.push(b, "\\\"")
+      } else if c == '\\' {
+        strings.push(b, "\\\\")
+      } else if c == 0x08 {
+        strings.push(b, "\\b")
+      } else if c == 0x0c {
+        strings.push(b, "\\f")
+      } else if c == '\n' {
+        strings.push(b, "\\n")
+      } else if c == '\r' {
+        strings.push(b, "\\r")
+      } else if c == '\t' {
+        strings.push(b, "\\t")
+      } else {
+        strings.push_bytes(b, ['\\', 'u', '0', '0', JsonHexLower[(c >> 4) & 0x0F], JsonHexLower[c & 0x0F]])
+      }
+      run = i + 1
+    }
+  }
+  if run < s.len { strings.push(b, s[run..]) }
+}
+
+fn push_json_str(b: *strings.Builder, s: str) in region {
+  strings.push_byte(b, '"')
+  push_json_escaped(b, s)
+  strings.push_byte(b, '"')
+}
+
+fn push_json_key(b: *strings.Builder, comma: bool, key: str) in region {
+  if comma { strings.push_byte(b, ',') }
+  push_json_str(b, key)
+  strings.push_byte(b, ':')
+}
+
+fn push_json_kv_str(b: *strings.Builder, comma: bool, key: str, val: str) in region {
+  push_json_key(b, comma, key)
+  push_json_str(b, val)
+}
+
+fn push_json_kv_bool(b: *strings.Builder, comma: bool, key: str, val: bool) in region {
+  push_json_key(b, comma, key)
+  if val {
+    strings.push(b, "true")
+  } else {
+    strings.push(b, "false")
+  }
+}
+
+fn push_json_kv_i64(b: *strings.Builder, comma: bool, key: str, val: i64) in region {
+  push_json_key(b, comma, key)
+  strings.push_format(b, "{}", val)
+}
+
+fn push_json_kv_usize(b: *strings.Builder, comma: bool, key: str, val: usize) in region {
+  push_json_key(b, comma, key)
+  strings.push_format(b, "{}", val)
+}
+
+fn ascii_lower(c: u8) u8 {
+  if c >= 'A' && c <= 'Z' { return c + 32 }
+  return c
+}
+
+// Case-insensitive Levenshtein edit distance for short CLI command names (<= 64 bytes).
+fn levenshtein_ascii_fold(a: str, b: str) usize {
+  if a.len == 0 { return b.len }
+  if b.len == 0 { return a.len }
+  if a.len > 64 || b.len > 64 { return 65 }
+
+  prev: [65]usize
+  curr: [65]usize
+  for j in 0..b.len + 1 {
+    prev[j] = j
+  }
+  for i in 0..a.len {
+    curr[0] = i + 1
+    ca := ascii_lower(a[i])
+    for j in 0..b.len {
+      cost: usize = 1
+      if ca == ascii_lower(b[j]) { cost = 0 }
+      del := prev[j + 1] + 1
+      ins := curr[j] + 1
+      sub := prev[j] + cost
+      best := del
+      if ins < best { best = ins }
+      if sub < best { best = sub }
+      curr[j + 1] = best
+    }
+    for j in 0..b.len + 1 {
+      prev[j] = curr[j]
+    }
+  }
+  return prev[b.len]
+}
+
+// Finds the closest known command to `input`, or "" if no candidate is close enough.
+fn suggest_command(input: str, candidates: []const str) str {
+  if input.len == 0 || input.len > 64 { return "" }
+  max_dist: usize = 2
+  if input.len <= 2 {
+    max_dist = 1
+  } else if input.len >= 7 {
+    max_dist = 3
+  }
+  best_cmd: str = ""
+  best_dist: usize = max_dist + 1
+  for cand in candidates {
+    d := levenshtein_ascii_fold(input, cand)
+    if d < best_dist && d < cand.len {
+      best_dist = d
+      best_cmd = cand
+    }
+  }
+  return best_cmd
+}

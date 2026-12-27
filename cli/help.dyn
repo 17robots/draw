@@ -1,0 +1,319 @@
+// Rich, synchronized per-subcommand `--help` pages for draw.
+
+use "std/console"
+
+fn print_build_flags_help() {
+  console.println("  --arg K=V                  Override a build arg (repeatable; part of cache key)")
+  console.println("  --secret SPEC              Mount a BuildKit secret, e.g. id=NAME,src=PATH (repeatable)")
+  console.println("  --platform P               Target platform(s), e.g. linux/amd64,linux/arm64 (repeatable)")
+  console.println("  --cache-from REF           Remote registry cache source (repeatable)")
+  console.println("  --cache-to REF             Remote registry cache destination (repeatable)")
+  console.println("  --builder ssh://USER@HOST  Run OCI build on a remote host over SSH")
+  console.println("  --emit-dcf PATH            Override the recipe's output_dcf destination")
+  console.println("  --push                     Push the built OCI image or manifest list to its registry")
+  console.println("  --sign                     Sign the built artifact with Ed25519 (.draw/<name>.sig.json)")
+  console.println("  --key PATH                 Ed25519 private signing key path (used with --sign)")
+  console.println("  --no-cache                 Bypass content-addressed and builder layer caches")
+  console.println("  --no-tls-verify            Skip TLS certificate verification on registry push")
+  console.println("  --timeout SECS             Override OCI build timeout in seconds (default: 600)")
+  console.println("  --dry-run                  Validate and compute hashes without building or writing files")
+  console.println("  --allow-unenforced-policy  Warn instead of failing when verify/SBOM checks cannot run")
+  console.println("  -v, --verbose              Stream builder stdout/stderr live instead of buffering")
+}
+
+fn help_init() in region {
+  console.println("{} — Scaffold a starter image recipe", out_bold("draw init"))
+  console.println("")
+  console.println("{}", out_cyan("Usage:"))
+  console.println("  draw init [image.dcf] [--target oci|aws_ami|gcp_image|qemu|do_image] [-f|--force]")
+  console.println("")
+  console.println("{}", out_cyan("Flags:"))
+  console.println("  --target KIND  Recipe target: oci (default), aws_ami, gcp_image, qemu, do_image")
+  console.println("  -f, --force    Overwrite the output file if it already exists")
+  console.println("  -h, --help     Show this help")
+  console.println("")
+  console.println("{}", out_cyan("Examples:"))
+  console.println("  draw init")
+  console.println("  draw init worker.dcf --target aws_ami")
+  console.println("  draw init image.dcf --force")
+}
+
+fn help_import() in region {
+  console.println("{} — Convert a Dockerfile or Containerfile into a typed DCF recipe", out_bold("draw import"))
+  console.println("")
+  console.println("{}", out_cyan("Usage:"))
+  console.println("  draw import <Dockerfile> [-o|--out image.dcf] [--name NAME] [-f|--force]")
+  console.println("")
+  console.println("{}", out_cyan("Flags:"))
+  console.println("  -o, --out PATH  Write converted recipe to PATH (prints to stdout when omitted)")
+  console.println("  --name NAME     Recipe name (default: imported-app)")
+  console.println("  -f, --force     Overwrite the output file if it already exists")
+  console.println("  -h, --help      Show this help")
+  console.println("")
+  console.println("{}", out_cyan("Examples:"))
+  console.println("  draw import Dockerfile")
+  console.println("  draw import Dockerfile -o image.dcf --name my-api")
+  console.println("  draw import Dockerfile -o image.dcf --force")
+}
+
+fn help_validate() in region {
+  console.println("{} — Validate recipe schemas, stage graph, and recipe hash", out_bold("draw validate"))
+  console.println("")
+  console.println("{}", out_cyan("Usage:"))
+  console.println("  draw validate [image.dcf] [--json]")
+  console.println("")
+  console.println("  Defaults to ./image.dcf when no recipe path is given.")
+  console.println("")
+  console.println("{}", out_cyan("Flags:"))
+  console.println("  --json      Emit machine-readable JSON output")
+  console.println("  -h, --help  Show this help")
+  console.println("")
+  console.println("{}", out_cyan("Examples:"))
+  console.println("  draw validate")
+  console.println("  draw validate examples/oci_app.dcf --json")
+}
+
+fn help_render() in region {
+  console.println("{} — Print compiled Containerfile (OCI) or cloud-init script (VM)", out_bold("draw render"))
+  console.println("")
+  console.println("{}", out_cyan("Usage:"))
+  console.println("  draw render [image.dcf] [build flags] [--no-context-hash]")
+  console.println("")
+  console.println("  Defaults to ./image.dcf when no recipe path is given.")
+  console.println("")
+  console.println("{}", out_cyan("Flags:"))
+  console.println("  --no-context-hash          Skip hashing the build context (uses 0000000000000000)")
+  print_build_flags_help()
+  console.println("  -h, --help                 Show this help")
+  console.println("")
+  console.println("{}", out_cyan("Examples:"))
+  console.println("  draw render")
+  console.println("  draw render image.dcf --no-context-hash --arg VERSION=1.2.3")
+}
+
+fn help_build() in region {
+  console.println("{} — Build an OCI container or golden VM image", out_bold("draw build"))
+  console.println("")
+  console.println("{}", out_cyan("Usage:"))
+  console.println("  draw build [image.dcf] [build flags] [--json]")
+  console.println("")
+  console.println("  Defaults to ./image.dcf when no recipe path is given.")
+  console.println("")
+  console.println("{}", out_cyan("Flags:"))
+  print_build_flags_help()
+  console.println("  --json                     Emit machine-readable JSON output")
+  console.println("  -h, --help                 Show this help")
+  console.println("")
+  console.println("{}", out_cyan("Examples:"))
+  console.println("  draw build")
+  console.println("  draw build image.dcf --platform linux/amd64,linux/arm64 --push --sign")
+  console.println("  draw build image.dcf --dry-run --json")
+}
+
+fn help_bake() in region {
+  console.println("{} — Build multiple recipes in dependency-ordered parallel waves", out_bold("draw bake"))
+  console.println("")
+  console.println("{}", out_cyan("Usage:"))
+  console.println("  draw bake [bake.dcf] [--target NAME]... [build flags] [--json]")
+  console.println("")
+  console.println("  Defaults to ./bake.dcf when no bake file path is given.")
+  console.println("")
+  console.println("{}", out_cyan("Flags:"))
+  console.println("  --target NAME              Build only NAME and its dependencies (repeatable)")
+  print_build_flags_help()
+  console.println("  --json                     Emit machine-readable JSON output")
+  console.println("  -h, --help                 Show this help")
+  console.println("")
+  console.println("{}", out_cyan("Examples:"))
+  console.println("  draw bake")
+  console.println("  draw bake bake.dcf --target api --target worker --push")
+  console.println("  draw bake bake.dcf --dry-run --json")
+}
+
+fn help_sign() in region {
+  console.println("{} — Sign a built image digest, SPDX SBOM, and DSSE SLSA v1.0 provenance", out_bold("draw sign"))
+  console.println("")
+  console.println("{}", out_cyan("Usage:"))
+  console.println("  draw sign [image.dcf] [--key PATH] [--push] [--no-tls-verify]")
+  console.println("")
+  console.println("  Defaults to ./image.dcf when no recipe path is given.")
+  console.println("")
+  console.println("{}", out_cyan("Flags:"))
+  console.println("  --key PATH       Ed25519 private signing key path (default: recipe signing_key or .draw/signing.key)")
+  console.println("  --push           Attach signature, SLSA provenance, and signed SBOM to the registry")
+  console.println("  --no-tls-verify  Skip TLS certificate verification when pushing attachments")
+  console.println("  -h, --help       Show this help")
+  console.println("")
+  console.println("{}", out_cyan("Examples:"))
+  console.println("  draw sign")
+  console.println("  draw sign image.dcf --key ci.key --push")
+}
+
+fn help_verify() in region {
+  console.println("{} — Verify an Ed25519 signature or DSSE SLSA v1.0 provenance", out_bold("draw verify"))
+  console.println("")
+  console.println("{}", out_cyan("Usage:"))
+  console.println("  draw verify <sig.json|slsa.intoto.json|registry/repo:tag> --pub KEY [--provenance] [--skip-sbom] [--no-tls-verify]")
+  console.println("")
+  console.println("{}", out_cyan("Flags:"))
+  console.println("  --pub KEY        Trusted Ed25519 public key file or base64 (or set $DRAW_PUB_KEY)")
+  console.println("  --provenance     Verify DSSE SLSA v1.0 provenance instead of a digest signature")
+  console.println("  --skip-sbom      Skip verifying the signed SPDX SBOM hash")
+  console.println("  --no-tls-verify  Skip TLS certificate verification for remote registry refs")
+  console.println("  -h, --help       Show this help")
+  console.println("")
+  console.println("{}", out_cyan("Examples:"))
+  console.println("  draw verify .draw/my-app.sig.json --pub ci.key.pub")
+  console.println("  draw verify registry.example.com/app:v1 --pub ci.key.pub --provenance")
+}
+
+fn help_sbom() in region {
+  console.println("{} — Generate a CycloneDX 1.5 SBOM and enforce supply-chain policy gates", out_bold("draw sbom"))
+  console.println("")
+  console.println("{}", out_cyan("Usage:"))
+  console.println("  draw sbom [image.dcf] [-o|--out FILE] [--push] [--no-inspect] [--no-tls-verify] [--deny-pkg PAT]... [--max-components N] [--require-packages]")
+  console.println("")
+  console.println("  Defaults to ./image.dcf when no recipe path is given.")
+  console.println("")
+  console.println("{}", out_cyan("Flags:"))
+  console.println("  -o, --out FILE      Write CycloneDX JSON to FILE (default: .draw/<name>.cdx.json)")
+  console.println("  --push              Attach the CycloneDX SBOM to the pushed image in its registry")
+  console.println("  --no-inspect        Skip live OS package scanning inside the built OCI image")
+  console.println("  --no-tls-verify     Skip TLS certificate verification when pushing SBOM")
+  console.println("  --deny-pkg PAT      Fail if any package matches PAT (case-insensitive, repeatable)")
+  console.println("  --max-components N  Fail if component count exceeds N")
+  console.println("  --require-packages  Fail if no OS packages are detected in the SBOM")
+  console.println("  -h, --help          Show this help")
+  console.println("")
+  console.println("{}", out_cyan("Examples:"))
+  console.println("  draw sbom")
+  console.println("  draw sbom image.dcf -o sbom.cdx.json --deny-pkg curl --max-components 50")
+}
+
+fn help_prune() in region {
+  console.println("{} — Clean stale .draw scratch files, trim history, and optionally prune images", out_bold("draw prune"))
+  console.println("")
+  console.println("{}", out_cyan("Usage:"))
+  console.println("  draw prune [--keep N] [--images]")
+  console.println("")
+  console.println("{}", out_cyan("Flags:"))
+  console.println("  --keep N    Number of recent history entries to retain (default: 20)")
+  console.println("  --images    Also prune dangling draw-managed container images")
+  console.println("  -h, --help  Show this help")
+  console.println("")
+  console.println("{}", out_cyan("Examples:"))
+  console.println("  draw prune")
+  console.println("  draw prune --keep 50 --images")
+}
+
+fn help_watch() in region {
+  console.println("{} — Watch a recipe and build context, rebuilding automatically on change", out_bold("draw watch"))
+  console.println("")
+  console.println("{}", out_cyan("Usage:"))
+  console.println("  draw watch [image.dcf] [--interval MS] [build flags] [--once]")
+  console.println("")
+  console.println("  Defaults to ./image.dcf when no recipe path is given.")
+  console.println("")
+  console.println("{}", out_cyan("Flags:"))
+  console.println("  --interval MS              Poll/debounce interval in milliseconds (default: 500, min: 100)")
+  console.println("  --once                     Run one check/build cycle and exit")
+  print_build_flags_help()
+  console.println("  -h, --help                 Show this help")
+  console.println("")
+  console.println("{}", out_cyan("Examples:"))
+  console.println("  draw watch")
+  console.println("  draw watch image.dcf --interval 1000 --once")
+}
+
+fn help_inspect() in region {
+  console.println("{} — Show resolved tag, recipe/context/render hashes, and OCI cache status", out_bold("draw inspect"))
+  console.println("")
+  console.println("{}", out_cyan("Usage:"))
+  console.println("  draw inspect [image.dcf] [build flags] [--json]")
+  console.println("")
+  console.println("  Defaults to ./image.dcf when no recipe path is given.")
+  console.println("")
+  console.println("{}", out_cyan("Flags:"))
+  print_build_flags_help()
+  console.println("  --json                     Emit machine-readable JSON output")
+  console.println("  -h, --help                 Show this help")
+  console.println("")
+  console.println("{}", out_cyan("Examples:"))
+  console.println("  draw inspect")
+  console.println("  draw inspect image.dcf --arg ENV=prod --json")
+}
+
+fn help_history() in region {
+  console.println("{} — Show past builds recorded in .draw/history.log", out_bold("draw history"))
+  console.println("")
+  console.println("{}", out_cyan("Usage:"))
+  console.println("  draw history [--limit N] [--json]")
+  console.println("")
+  console.println("{}", out_cyan("Flags:"))
+  console.println("  --limit N   Show only the N most recent builds")
+  console.println("  --json      Emit machine-readable JSON array")
+  console.println("  -h, --help  Show this help")
+  console.println("")
+  console.println("{}", out_cyan("Examples:"))
+  console.println("  draw history")
+  console.println("  draw history --limit 10")
+  console.println("  draw history --limit 5 --json")
+}
+
+fn print_subcommand_help(cmd: str) bool in region {
+  case cmd {
+    "init" => {
+      help_init()
+      return true
+    }
+    "import" => {
+      help_import()
+      return true
+    }
+    "validate" => {
+      help_validate()
+      return true
+    }
+    "render" => {
+      help_render()
+      return true
+    }
+    "build" => {
+      help_build()
+      return true
+    }
+    "bake" => {
+      help_bake()
+      return true
+    }
+    "sign" => {
+      help_sign()
+      return true
+    }
+    "verify" => {
+      help_verify()
+      return true
+    }
+    "sbom" => {
+      help_sbom()
+      return true
+    }
+    "prune" => {
+      help_prune()
+      return true
+    }
+    "watch" => {
+      help_watch()
+      return true
+    }
+    "inspect" => {
+      help_inspect()
+      return true
+    }
+    "history" => {
+      help_history()
+      return true
+    }
+    _ => { return false }
+  }
+}

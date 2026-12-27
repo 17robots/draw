@@ -1,0 +1,307 @@
+// Unit and CLI tests for draw UX improvements:
+// default ./image.dcf discovery, rich subcommand --help, Levenshtein "did you mean",
+// TTY/NO_COLOR/TERM=dumb styling, durations, --json outputs, --force overwrite safety,
+// formatted history table with --limit, and live bake progress events.
+
+use json "core/encoding/json"
+use "core/strings"
+use atomic "core/sync/atomic"
+use "std/fs"
+use "std/process"
+use "std/testing"
+use core "../core"
+
+struct CliScratch {
+  dir: str,
+  prev_cwd: str,
+  tmp: testing.TemporaryDirectory,
+}
+
+fn cli_scratch_enter(prefix: str) CliScratch in region {
+  empty_tmp := testing.TemporaryDirectory{}
+  tmp := testing.temporary_directory(prefix) catch empty_tmp
+  testing.expect(tmp.active, "cli scratch dir created")
+  if !tmp.active { return .{} }
+  prev := process.current_directory() catch ""
+  moved := true
+  process.set_current_directory(tmp.path) catch { moved = false }
+  testing.expect(moved, "moved into cli scratch dir")
+  return .{ dir: tmp.path, prev_cwd: prev, tmp: tmp }
+}
+
+fn cli_scratch_leave(s: *CliScratch) {
+  if s.prev_cwd.len > 0 {
+    process.set_current_directory(s.prev_cwd) catch {}
+  }
+  testing.remove_temporary_in(&s.tmp) catch {}
+}
+
+fn test_levenshtein_and_did_you_mean() {
+  testing.expect(levenshtein_ascii_fold("build", "build") == 0, "identical strings have distance 0")
+  testing.expect(levenshtein_ascii_fold("BUILD", "build") == 0, "case-insensitive distance 0")
+  testing.expect(levenshtein_ascii_fold("buld", "build") == 1, "single deletion has distance 1")
+  testing.expect(levenshtein_ascii_fold("biuld", "build") == 2, "transposition has distance 2")
+
+  testing.expect(suggest_command("biuld", AllCommands) == "build", "biuld -> build")
+  testing.expect(suggest_command("buld", AllCommands) == "build", "buld -> build")
+  testing.expect(suggest_command("BUILD", AllCommands) == "build", "BUILD -> build")
+  testing.expect(suggest_command("valdate", AllCommands) == "validate", "valdate -> validate")
+  testing.expect(suggest_command("hisotry", AllCommands) == "history", "hisotry -> history")
+  testing.expect(suggest_command("inspcet", AllCommands) == "inspect", "inspcet -> inspect")
+  testing.expect(suggest_command("bke", AllCommands) == "bake", "bke -> bake")
+  testing.expect(suggest_command("xyzzy", AllCommands) == "", "unrelated command gets no suggestion")
+  testing.expect(suggest_command("", AllCommands) == "", "empty command gets no suggestion")
+}
+
+fn test_color_gating_and_duration_formatting() {
+  region {
+    testing.expect(should_use_color(true, "", "xterm-256color"), "TTY without NO_COLOR enables color")
+    testing.expect(!should_use_color(false, "", "xterm-256color"), "non-TTY disables color")
+    testing.expect(!should_use_color(true, "1", "xterm-256color"), "NO_COLOR disables color")
+    testing.expect(!should_use_color(true, "", "dumb"), "TERM=dumb disables color")
+
+    testing.expect(paint(false, AnsiGreen, "HIT") == "HIT", "paint disabled returns raw text")
+    styled := paint(true, AnsiGreen, "HIT")
+    testing.expect(strings.contains(styled, "\x1b[1;32mHIT\x1b[0m"), "paint enabled wraps with ANSI codes")
+
+    testing.expect(format_duration_ms(-5) == "0ms", "negative duration clamps to 0ms")
+    testing.expect(format_duration_ms(42) == "42ms", "sub-second formatted in ms")
+    testing.expect(format_duration_ms(1250) == "1.2s", "seconds formatted with tenths")
+    testing.expect(format_duration_ms(65000) == "1m5s", "minutes formatted as XmYs")
+  }
+}
+
+fn test_default_image_dcf_discovery() {
+  region {
+    sc := cli_scratch_enter("draw-cli-default-recipe")
+    defer cli_scratch_leave(&sc)
+
+    // Without ./image.dcf: commands return exit code 2 (missing recipe).
+    testing.expect(resolve_recipe_path([]) == "", "no ./image.dcf -> empty path")
+    testing.expect(resolve_recipe_path(["--json"]) == "", "flags only without ./image.dcf -> empty path")
+    testing.expect(resolve_recipe_path(["custom.dcf"]) == "custom.dcf", "explicit recipe path preserved")
+    testing.expect(run(["draw", "validate"]) == 2, "validate without ./image.dcf exits 2")
+    testing.expect(run(["draw", "render"]) == 2, "render without ./image.dcf exits 2")
+    testing.expect(run(["draw", "inspect"]) == 2, "inspect without ./image.dcf exits 2")
+    testing.expect(run(["draw", "build", "--dry-run"]) == 2, "build without ./image.dcf exits 2")
+    testing.expect(run(["draw", "sign"]) == 2, "sign without ./image.dcf exits 2")
+    testing.expect(run(["draw", "sbom"]) == 2, "sbom without ./image.dcf exits 2")
+    testing.expect(run(["draw", "watch", "--once"]) == 2, "watch without ./image.dcf exits 2")
+
+    // Scaffold ./image.dcf and verify automatic fallback across recipe commands.
+    testing.expect(run(["draw", "init"]) == 0, "draw init creates ./image.dcf")
+    testing.expect(resolve_recipe_path([]) == "image.dcf", "./image.dcf discovered automatically")
+    testing.expect(resolve_recipe_path(["--json"]) == "image.dcf", "./image.dcf discovered with flags")
+    testing.expect(run(["draw", "validate"]) == 0, "validate discovers ./image.dcf")
+    testing.expect(run(["draw", "validate", "--json"]) == 0, "validate --json discovers ./image.dcf")
+    testing.expect(run(["draw", "render", "--no-context-hash"]) == 0, "render discovers ./image.dcf")
+    testing.expect(run(["draw", "inspect"]) == 0, "inspect discovers ./image.dcf")
+    testing.expect(run(["draw", "inspect", "--json"]) == 0, "inspect --json discovers ./image.dcf")
+    testing.expect(run(["draw", "build", "--dry-run"]) == 0, "build --dry-run discovers ./image.dcf")
+    testing.expect(run(["draw", "build", "--dry-run", "--json"]) == 0, "build --dry-run --json discovers ./image.dcf")
+    testing.expect(run(["draw", "watch", "--dry-run", "--once"]) == 0, "watch --dry-run --once discovers ./image.dcf")
+  }
+}
+
+fn test_force_overwrite_safety_init_and_import() {
+  region {
+    sc := cli_scratch_enter("draw-cli-force")
+    defer cli_scratch_leave(&sc)
+
+    // draw init refuses overwrite without --force / -f
+    testing.expect(run(["draw", "init", "a.dcf"]) == 0, "initial init succeeds")
+    testing.expect(run(["draw", "init", "a.dcf"]) == 1, "init refuses overwrite without --force")
+    testing.expect(run(["draw", "init", "a.dcf", "--target", "qemu", "--force"]) == 0, "init --force overwrites")
+    a_text := fs.read_text_bounded("a.dcf", 64 * 1024) catch ""
+    testing.expect(strings.contains(a_text, "target = qemu"), "init --force wrote new target")
+    testing.expect(run(["draw", "init", "a.dcf", "--target", "oci", "-f"]) == 0, "init -f overwrites")
+    a_text2 := fs.read_text_bounded("a.dcf", 64 * 1024) catch ""
+    testing.expect(strings.contains(a_text2, "name = my-app"), "init -f wrote oci recipe")
+
+    // draw import -o refuses overwrite without --force / -f
+    fs.write_text("Dockerfile", "FROM docker.io/library/alpine:3.20\nRUN echo hi\n") catch {}
+    testing.expect(run(["draw", "import", "Dockerfile", "-o", "imp.dcf", "--name", "first-app"]) == 0, "initial import -o succeeds")
+    testing.expect(run(["draw", "import", "Dockerfile", "-o", "imp.dcf", "--name", "second-app"]) == 1, "import -o refuses overwrite without --force")
+    imp_orig := fs.read_text_bounded("imp.dcf", 64 * 1024) catch ""
+    testing.expect(strings.contains(imp_orig, "first-app"), "existing import target untouched when refused")
+
+    testing.expect(run(["draw", "import", "Dockerfile", "-o", "imp.dcf", "--name", "second-app", "--force"]) == 0, "import --force overwrites")
+    imp_over := fs.read_text_bounded("imp.dcf", 64 * 1024) catch ""
+    testing.expect(strings.contains(imp_over, "second-app"), "import --force wrote updated recipe")
+
+    testing.expect(run(["draw", "import", "Dockerfile", "-o", "imp.dcf", "--name", "third-app", "-f"]) == 0, "import -f overwrites")
+    imp_over2 := fs.read_text_bounded("imp.dcf", 64 * 1024) catch ""
+    testing.expect(strings.contains(imp_over2, "third-app"), "import -f wrote updated recipe")
+  }
+}
+
+fn test_history_parsing_table_limit_and_json() {
+  region {
+    raw := "1712345678  name=app-one  target=oci  status=built  tag=localhost/app-one:v1  id=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  recipe=1111222233334444  ctx=aaaa1111bbbb2222\n"
+    raw = strings.format("{}{}", raw, "1712345700  name=app-two  target=qemu  status=cached  tag=localhost/app-two:v2  id=/tmp/vm.qcow2  recipe=5555666677778888  ctx=cccc3333dddd4444\n")
+    raw = strings.format("{}{}", raw, "1712345800  name=app-three  target=oci  status=built  tag=localhost/app-three:v3  id=sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210  recipe=99990000aaaabbbb  ctx=eeee5555ffff6666\n")
+
+    all := parse_history_entries(raw, 0)
+    testing.expect(all.len == 3, "parsed 3 history entries")
+    testing.expect(all[0].name == "app-one" && all[0].status == "built", "entry 0 fields parsed")
+    testing.expect(all[0].time_iso == "2024-04-05T19:34:38Z", "ISO UTC timestamp formatted")
+
+    limited := parse_history_entries(raw, 2)
+    testing.expect(limited.len == 2, "limit 2 returns last 2 entries")
+    testing.expect(limited[0].name == "app-two" && limited[1].name == "app-three", "limit keeps newest entries")
+
+    tbl := format_history_table(limited, false)
+    testing.expect(strings.contains(tbl, "TIME") && strings.contains(tbl, "NAME") && strings.contains(tbl, "STATUS"), "table has headers")
+    testing.expect(strings.contains(tbl, "app-two") && strings.contains(tbl, "app-three"), "table has entries")
+    testing.expect(strings.contains(tbl, "sha256:fedcba987654"), "table shortens long sha256 digest")
+    testing.expect(!strings.contains(tbl, "\x1b["), "non-TTY table has zero ANSI escapes")
+
+    js := format_history_json(limited)
+    doc := json.parse_borrowed(js) catch &json.Nil
+    testing.expect(json.is_array(doc) && json.count(doc) == 2, "history JSON is a 2-element array")
+    first := doc.first
+    testing.expect(first != nil, "first JSON element present")
+    if first != nil {
+      n0 := json.get<str>(first, "name") catch ""
+      testing.expect(n0 == "app-two", "first JSON entry name matches")
+      second := first.next
+      testing.expect(second != nil, "second JSON element present")
+      if second != nil {
+        id1 := json.get<str>(second, "id") catch ""
+        testing.expect(id1 == "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210", "JSON keeps full untruncated id")
+      }
+    }
+
+    // CLI execution for history flags
+    sc := cli_scratch_enter("draw-cli-history")
+    defer cli_scratch_leave(&sc)
+    testing.expect(run(["draw", "history", "--json"]) == 0, "empty history --json succeeds")
+    testing.expect(run(["draw", "history", "--limit", "0"]) == 2, "history --limit 0 rejected")
+    testing.expect(run(["draw", "history", "--limit", "abc"]) == 2, "history --limit abc rejected")
+    fs.make_directory_all(".draw") catch {}
+    fs.write_text(".draw/history.log", raw) catch {}
+    testing.expect(run(["draw", "history", "--limit", "2"]) == 0, "history --limit 2 succeeds")
+    testing.expect(run(["draw", "history", "--limit", "2", "--json"]) == 0, "history --limit 2 --json succeeds")
+  }
+}
+
+fn test_json_formatters_produce_valid_json() {
+  region {
+    loaded := core.parse_recipe_source("name = json-app\ntarget = oci\ntags = [\"localhost/json-app:v1\"]\nfrom = \"docker.io/library/alpine:3.20\"\noutput_dcf = \"./out.dcf\"\n", "image.dcf")
+    testing.expect(loaded.ok, loaded.error)
+
+    val_js := format_validate_json("image.dcf", &loaded)
+    vdoc := json.parse_borrowed(val_js) catch &json.Nil
+    testing.expect(json.is_object(vdoc), "validate JSON is an object")
+    testing.expect((json.get<bool>(vdoc, "ok") catch false) == true, "validate JSON ok=true")
+    testing.expect((json.get<str>(vdoc, "name") catch "") == "json-app", "validate JSON name")
+
+    insp_js := format_inspect_json(&loaded.recipe, "localhost/json-app:v1", "1234567890abcdef", "./out.dcf", "abcdef0123456789", "HIT", "sha256:abc")
+    idoc := json.parse_borrowed(insp_js) catch &json.Nil
+    testing.expect(json.is_object(idoc), "inspect JSON is an object")
+    testing.expect((json.get<str>(idoc, "cache_status") catch "") == "HIT", "inspect JSON cache_status")
+    testing.expect((json.get<str>(idoc, "cache_id") catch "") == "sha256:abc", "inspect JSON cache_id")
+
+    bres := core.BuildResult{
+      ok: true,
+      cached: false,
+      pushed: false,
+      target: "oci",
+      primary_tag: "localhost/json-app:v1",
+      artifact_id: "dry-run-1234",
+      recipe_hash: loaded.recipe.recipe_hash,
+      context_hash: "1234567890abcdef",
+    }
+    b_js := format_build_json(&bres, true, 45)
+    bdoc := json.parse_borrowed(b_js) catch &json.Nil
+    testing.expect(json.is_object(bdoc), "build JSON is an object")
+    testing.expect((json.get<str>(bdoc, "status") catch "") == "dry-run", "build JSON status=dry-run")
+    testing.expect((json.get<i64>(bdoc, "duration_ms") catch -1) == 45, "build JSON duration_ms=45")
+
+    tr_arr: [1]core.BakeTargetResult = [.{ target_name: "app", result: bres, duration_ms: 40 }]
+    bake_res := core.BakeRunResult{
+      ok: true,
+      results: tr_arr[..],
+    }
+    bk_js := format_bake_json("demo-bake", &bake_res, true, 50)
+    bkdoc := json.parse_borrowed(bk_js) catch &json.Nil
+    testing.expect(json.is_object(bkdoc), "bake JSON is an object")
+    testing.expect((json.get<str>(bkdoc, "name") catch "") == "demo-bake", "bake JSON name")
+    targets := json.object_get(bkdoc, "targets")
+    testing.expect(json.is_array(targets) && json.count(targets) == 1, "bake JSON targets array")
+
+    err_js := format_error_json("missing.dcf", "cannot read \"missing.dcf\"", 0)
+    edoc := json.parse_borrowed(err_js) catch &json.Nil
+    testing.expect(json.is_object(edoc) && (json.get<bool>(edoc, "ok") catch true) == false, "error JSON escapes quotes cleanly")
+  }
+}
+
+fn test_subcommand_help_and_unknown_commands() {
+  region {
+    cmds: []const str = [
+      "init",
+      "import",
+      "validate",
+      "render",
+      "build",
+      "bake",
+      "sign",
+      "verify",
+      "sbom",
+      "prune",
+      "watch",
+      "inspect",
+      "history",
+    ]
+    for c in cmds {
+      testing.expect(run(["draw", c, "--help"]) == 0, strings.format("draw {} --help exits 0", c))
+      testing.expect(run(["draw", "help", c]) == 0, strings.format("draw help {} exits 0", c))
+    }
+    testing.expect(run(["draw", "--help"]) == 0, "draw --help exits 0")
+    testing.expect(run(["draw", "biuld"]) == 2, "unknown command exits 2")
+    testing.expect(run(["draw", "help", "biuld"]) == 2, "draw help unknown exits 2")
+  }
+}
+
+bake_wave_count: atomic.AtomicUsize
+bake_start_count: atomic.AtomicUsize
+bake_done_count: atomic.AtomicUsize
+
+fn count_bake_event(ev: *const core.BakeEvent) {
+  case ev.kind {
+    .WaveStart => { _ = atomic.fetch_add_usize(&bake_wave_count, 1, atomic.AcqRel) }
+    .TargetStart => { _ = atomic.fetch_add_usize(&bake_start_count, 1, atomic.AcqRel) }
+    .TargetDone => { _ = atomic.fetch_add_usize(&bake_done_count, 1, atomic.AcqRel) }
+  }
+}
+
+fn test_bake_live_progress_events() {
+  region {
+    sc := cli_scratch_enter("draw-cli-bake-progress")
+    defer cli_scratch_leave(&sc)
+
+    fs.write_text("base.dcf", "name = base\ntarget = oci\ntags = [\"localhost/base:v1\"]\nfrom = \"docker.io/library/alpine:3.20\"\n") catch {}
+    fs.write_text("app.dcf", "name = app\ntarget = oci\ntags = [\"localhost/app:v1\"]\nfrom = \"docker.io/library/alpine:3.20\"\n") catch {}
+    fs.write_text("bake.dcf", "name = two-wave\ntargets {\n  base { recipe = \"base.dcf\" }\n  app { recipe = \"app.dcf\", depends_on = base }\n}\n") catch {}
+
+    loaded := core.load_bake_file("bake.dcf")
+    testing.expect(loaded.ok, loaded.error)
+
+    atomic.store_usize(&bake_wave_count, 0, atomic.Release)
+    atomic.store_usize(&bake_start_count, 0, atomic.Release)
+    atomic.store_usize(&bake_done_count, 0, atomic.Release)
+
+    opts := core.BuildOptions{ dry_run: true }
+    run_res := core.run_bake_with_progress(&loaded.bake, [], &opts, count_bake_event)
+    testing.expect(run_res.ok, run_res.error)
+    testing.expect(run_res.results.len == 2, "two targets built")
+    testing.expect(atomic.load_usize(&bake_wave_count, atomic.Acquire) == 2, "2 WaveStart events emitted")
+    testing.expect(atomic.load_usize(&bake_start_count, atomic.Acquire) == 2, "2 TargetStart events emitted")
+    testing.expect(atomic.load_usize(&bake_done_count, atomic.Acquire) == 2, "2 TargetDone events emitted")
+    testing.expect(run_res.results[0].duration_ms >= 0 && run_res.results[1].duration_ms >= 0, "per-target durations recorded")
+
+    // Also exercise CLI `draw bake` (both live progress and --json)
+    testing.expect(run(["draw", "bake", "--dry-run"]) == 0, "draw bake --dry-run succeeds")
+    testing.expect(run(["draw", "bake", "--dry-run", "--json"]) == 0, "draw bake --dry-run --json succeeds")
+  }
+}
