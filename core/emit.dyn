@@ -910,7 +910,7 @@ pub fn prune_draw_dir(draw_dir: str, keep_history: usize, prune_images: bool) Pr
           if removed { res.files_removed += 1 }
         }
       }
-      raw_bytes := fs.read_in(fs.Root{ path: draw_dir }, "history.log", 16 * MiB) catch []
+      raw_bytes := fs.read_in(.{ path: draw_dir }, "history.log", 16 * MiB) catch []
       if raw_bytes.len > 0 {
         raw := strings.from_bytes(raw_bytes)
         lines: [..]str

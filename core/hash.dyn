@@ -787,7 +787,7 @@ pub fn context_entries(context_dir: str, exclude_path: str, extra_ignores: []con
     rules := compile_ignore_rules(context_ignore_lines(context_dir, exclude_path, extra_ignores))
     sink := WalkSink{ mode: WalkModeEntries, entries: &tmp }
     in out {
-      walk_context_dir(fs.Root{ path: context_dir }, context_dir, "", rules, rules_have_negations(rules), &sink)
+      walk_context_dir(.{ path: context_dir }, context_dir, "", rules, rules_have_negations(rules), &sink)
     }
   }
   return tmp[..]
@@ -802,7 +802,7 @@ pub fn context_send_paths(context_dir: str, exclude_path: str, extra_ignores: []
     rules := compile_ignore_rules(context_ignore_lines(context_dir, exclude_path, extra_ignores))
     sink := WalkSink{ mode: WalkModePaths, paths: &tmp }
     in out {
-      walk_context_dir(fs.Root{ path: context_dir }, context_dir, "", rules, rules_have_negations(rules), &sink)
+      walk_context_dir(.{ path: context_dir }, context_dir, "", rules, rules_have_negations(rules), &sink)
     }
   }
   return tmp[..]
@@ -953,7 +953,7 @@ pub fn hash_context_dir_with_ignores_cached(
   ensure_ignore_cache(cache, context_dir, exclude_path, extra_ignores)
   st := sha256.make()
   sink := WalkSink{ mode: WalkModeHash, hasher: &st }
-  walk_context_dir(fs.Root{ path: context_dir }, context_dir, "", cache.rules, cache.has_negations, &sink)
+  walk_context_dir(.{ path: context_dir }, context_dir, "", cache.rules, cache.has_negations, &sink)
   digest: [32]u8
   _ = sha256.finish(&st, digest[..])
   _ = st
@@ -971,7 +971,7 @@ pub fn hash_context_dir_with_ignores(context_dir: str, exclude_path: str, extra_
     rules := compile_ignore_rules(context_ignore_lines(context_dir, exclude_path, extra_ignores))
     sink := WalkSink{ mode: WalkModeHash, hasher: &st }
     in out {
-      walk_context_dir(fs.Root{ path: context_dir }, context_dir, "", rules, rules_have_negations(rules), &sink)
+      walk_context_dir(.{ path: context_dir }, context_dir, "", rules, rules_have_negations(rules), &sink)
     }
   }
   digest: [32]u8
@@ -999,7 +999,7 @@ pub fn context_stat_signature_cached(
   }
   sha256_update_str(&st, "\x01")
   sink := WalkSink{ mode: WalkModeStatSig, hasher: &st }
-  walk_context_dir(fs.Root{ path: context_dir }, context_dir, "", cache.rules, cache.has_negations, &sink)
+  walk_context_dir(.{ path: context_dir }, context_dir, "", cache.rules, cache.has_negations, &sink)
   digest: [32]u8
   _ = sha256.finish(&st, digest[..])
   _ = st
@@ -1022,7 +1022,7 @@ pub fn context_stat_signature(context_dir: str, exclude_path: str, extra_ignores
     rules := compile_ignore_rules(lines)
     sink := WalkSink{ mode: WalkModeStatSig, hasher: &st }
     in out {
-      walk_context_dir(fs.Root{ path: context_dir }, context_dir, "", rules, rules_have_negations(rules), &sink)
+      walk_context_dir(.{ path: context_dir }, context_dir, "", rules, rules_have_negations(rules), &sink)
     }
   }
   digest: [32]u8
@@ -1047,7 +1047,7 @@ pub fn context_watch_dirs_cached(
   #push(&tmp, #clone(context_dir))
   if max_dirs == 0 || tmp.len <= max_dirs {
     sink := WalkSink{ mode: WalkModeDirs, paths: &tmp, max_dirs: max_dirs }
-    walk_context_dir(fs.Root{ path: context_dir }, context_dir, "", cache.rules, cache.has_negations, &sink)
+    walk_context_dir(.{ path: context_dir }, context_dir, "", cache.rules, cache.has_negations, &sink)
   }
   return tmp[..]
 }

@@ -1085,7 +1085,7 @@ fn parse_history_line(line: str) HistoryEntry in region {
       ts := parse.value<i64>(tok) catch -1
       if ts >= 0 {
         e.timestamp = ts
-        dt := time.date_time(time.Instant{ seconds: ts, nanoseconds: 0 }, 0)
+        dt := time.date_time(.{ seconds: ts, nanoseconds: 0 }, 0)
         e.time_iso = strings.format("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
         e.time_display = strings.format("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
       }
@@ -1247,7 +1247,7 @@ fn cmd_history(args: []const str) i32 in region {
     }
     limit = #cast(usize, parsed_lim)
   }
-  raw_bytes := fs.read_in(fs.Root{ path: ".draw" }, "history.log", 16 * 1024 * 1024) catch {
+  raw_bytes := fs.read_in(.{ path: ".draw" }, "history.log", 16 * 1024 * 1024) catch {
     if as_json {
       console.println("[]")
     } else {

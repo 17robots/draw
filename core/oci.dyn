@@ -1079,9 +1079,9 @@ fn read_draw_temp_text(path: str, max_bytes: usize) str in region {
   if path.len == 0 { return "" }
   raw: []u8
   if strings.starts_with(path, ".draw/") && path.len > 6 {
-    raw = fs.read_in(fs.Root{ path: ".draw" }, path[6..], max_bytes) catch { return "" }
+    raw = fs.read_in(.{ path: ".draw" }, path[6..], max_bytes) catch { return "" }
   } else {
-    raw = fs.read_in(fs.Root{ path: dir_of(path) }, base_name(path), max_bytes) catch { return "" }
+    raw = fs.read_in(.{ path: dir_of(path) }, base_name(path), max_bytes) catch { return "" }
   }
   return strings.from_bytes(raw)
 }
@@ -1095,7 +1095,7 @@ pub fn local_pushed_digest(cli: str, tag: str) str in region out {
   region scratch(label: "draw.oci.push_rec", limit: 128 * 1024, block: 16 * 1024) {
     hbuf: [16]u8
     rec_name := sha256_short_hex_buf(hbuf[..], tag)
-    raw := fs.read_in(fs.Root{ path: ".draw/pushed" }, rec_name, 64 * 1024) catch []
+    raw := fs.read_in(.{ path: ".draw/pushed" }, rec_name, 64 * 1024) catch []
     rec := strings.trim(strings.from_bytes(raw))
     sp := strings.find_byte(rec, ' ') catch rec.len
     if sp < rec.len && rec[..sp] == id {
@@ -2257,7 +2257,7 @@ pub fn finalize_build(recipe: *const RecipeSpec, opts: *const BuildOptions, res_
 // When `sha_out` is non-nil (for `--sign`), writes the SHA-256 hex digest of the exact file bytes.
 fn try_reuse_cached_sbom(sbom_path: str, res: *const BuildResult, sha_out: *str) bool in region out {
   if sbom_path.len == 0 { return false }
-  f := fs.open_in(fs.Root{ path: dir_of(sbom_path) }, base_name(sbom_path)) catch { return false }
+  f := fs.open_in(.{ path: dir_of(sbom_path) }, base_name(sbom_path)) catch { return false }
   defer fs.close(&f)
   meta := fs.file_metadata(&f) catch { return false }
   if !fs.is_file(meta) { return false }

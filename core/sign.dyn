@@ -92,7 +92,7 @@ fn normalize_subject_sha256(digest: str) str in region {
 fn read_secret_file(path: str, max_bytes: usize) []u8!io.IoErr in region {
   f: fs.File
   if strings.starts_with(path, ".draw/") && path.len > 6 {
-    f = try fs.open_in(fs.Root{ path: ".draw" }, path[6..])
+    f = try fs.open_in(.{ path: ".draw" }, path[6..])
   } else {
     f = try fs.open(path)
   }
