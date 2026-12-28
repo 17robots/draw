@@ -4,77 +4,63 @@
 use "core/strings"
 use kitsite "../deps/kit/site"
 
-const Tagline: str = "A DCF-native container & golden VM image baker — replacing Dockerfiles and Packer with typed recipes, content-addressed caching, and SBOM provenance."
+const Tagline: str = "Build container images and cloud VM images from one typed recipe format — skipping unchanged rebuilds and shipping signed, auditable artifacts by default."
 
-const Logo: str = "<svg class=\"logo\" viewBox=\"0 0 32 32\" aria-hidden=\"true\"><rect width=\"32\" height=\"32\" rx=\"6\"/><path d=\"M16 7l8.5 4.8v8.4L16 25l-8.5-4.8v-8.4zM16 7v9.2m0 0l8.5-4.4M16 16.2L7.5 11.8\"/></svg>"
+const Logo: str = "<svg class=\"logo\" viewBox=\"0 0 32 32\" aria-hidden=\"true\"><rect width=\"32\" height=\"32\" rx=\"3\"/><path d=\"M16 7l8.5 4.8v8.4L16 25l-8.5-4.8v-8.4zM16 7v9.2m0 0l8.5-4.4M16 16.2L7.5 11.8\"/></svg>"
 
 const HeroOciSample: str = "//@schema $draw/recipe\nname = pulse-api\ntarget = oci\ntags = [\"ghcr.io/acme/pulse-api:prod\"]\ncontext = \"../apps/api\"\noutput_dcf = \"../generated/prod/api.dcf\"\nignore = [\"node_modules\", \".git\"]\n\nstages = [\n  {\n    name = runtime\n    from = \"docker.io/oven/bun:1.2-alpine\"\n    workdir = /app\n    cache_mounts = [\"/root/.bun/install/cache\"]\n    steps = [\n      { copy { src = \"package.json\", dst = \"/app/\" } }\n      { run = \"bun install --production\" }\n      { copy { src = \"src\", dst = \"/app/src\" } }\n    ]\n    expose = [8080]\n    cmd = [\"bun\", \"run\", \"src/index.ts\"]\n  }\n]\n"
 
-const HeroVmSample: str = "//@schema $draw/recipe\n// Golden AWS worker AMI with Podman + desk agent pre-baked\nname = desk-worker-prod\ntarget = aws_ami\ntags = [\"desk-worker-prod\"]\noutput_dcf = \"../generated/prod/worker_ami.dcf\"\n\nvm {\n  base_image = \"ami-0c55b159cbfafe1f0\"\n  region = us-east-1\n  instance_type = t3.small\n  disk_size = 20GB\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent, version = \"0.5.0\" }\n  { kind = shell, name = harden, inline = [\"sysctl -w net.ipv4.ip_forward=1\"] }\n]\n"
+const HeroVmSample: str = "//@schema $draw/recipe\n// AWS worker AMI with Podman and desk agent\nname = desk-worker-prod\ntarget = aws_ami\ntags = [\"desk-worker-prod\"]\noutput_dcf = \"../generated/prod/worker_ami.dcf\"\n\nvm {\n  base_image = \"ami-0c55b159cbfafe1f0\"\n  region = us-east-1\n  instance_type = t3.small\n  disk_size = 20GB\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent, version = \"0.5.0\" }\n  { kind = shell, name = harden, inline = [\"sysctl -w net.ipv4.ip_forward=1\"] }\n]\n"
 
 fn render_home(o: *kitsite.Out, site: *const kitsite.Site) in region {
-  kitsite.head(o, "", "Draw — DCF-Native Image Baker", Tagline)
+  kitsite.head(o, "", "Draw — Container & VM Image Builder", Tagline)
   kitsite.raw(o, "<body class=\"home\">\n")
   kitsite.top_bar(o, site.cfg, "", "", false)
   kitsite.raw(o, "<main id=\"dcf-content\">\n")
 
-  kitsite.raw(o, "<section class=\"band band-hero\">\n<div class=\"band-inner hero\">\n<div class=\"pitch\">\n<a class=\"release-pill\" href=\"docs/getting-started.html\"><span class=\"dot\" aria-hidden=\"true\"></span><span>v")
+  // Hero
+  kitsite.raw(o, "<section class=\"band band-hero\">\n<div class=\"band-inner hero\">\n<div class=\"pitch\">\n<p class=\"hero-ver\">v")
   kitsite.text(o, site.version)
-  kitsite.raw(o, "</span><span class=\"sep\" aria-hidden=\"true\">&#183;</span><span>ordered steps, BuildKit caches &amp; $draw schemas &#8594;</span></a>\n<h1>Draw</h1>\n<p class=\"lead\">")
+  kitsite.raw(o, "</p>\n<h1>Draw</h1>\n<p class=\"lead\">")
   kitsite.text(o, Tagline)
-  kitsite.raw(o, "</p>\n<p class=\"actions\"><a class=\"button primary\" href=\"docs/getting-started.html\">Get Started</a><a class=\"button\" href=\"docs/oci-images.html\">OCI Images</a><a class=\"button\" href=\"docs/vm-images.html\">Golden VMs</a></p>\n")
+  kitsite.raw(o, "</p>\n<p class=\"actions\"><a class=\"button primary\" href=\"docs/getting-started.html\">Get Started</a><a class=\"action-link\" href=\"docs/oci-images.html\">OCI Images</a><a class=\"action-link\" href=\"docs/vm-images.html\">VM Images</a></p>\n")
   kitsite.raw(o, "<div class=\"hero-install\">\n<div class=\"install-box\"><span class=\"prompt\" aria-hidden=\"true\">$</span><code id=\"draw-install-cmd\">mise use -g github:17robots/draw@")
   kitsite.text(o, site.version)
-  kitsite.raw(o, "</code><button type=\"button\" class=\"install-copy\" data-copy-target=\"draw-install-cmd\" aria-label=\"Copy install command\">Copy</button></div>\n<p class=\"install-meta\">Also via <a href=\"https://github.com/17robots/homebrew-tap\">Homebrew</a> &amp; <a href=\"https://17robots.github.io/docs/install.html\">install.sh</a> &#183; <a href=\"https://github.com/17robots/starter-stack\">starter-stack &#8599;</a> &#183; OCI, AWS AMI, GCP, DigitalOcean &amp; QEMU</p>\n</div>\n</div>\n")
+  kitsite.raw(o, "</code><button type=\"button\" class=\"install-copy\" data-copy-target=\"draw-install-cmd\" aria-label=\"Copy install command\">Copy</button></div>\n<p class=\"install-meta\">Also via <a href=\"https://github.com/17robots/homebrew-tap\">Homebrew</a> &#183; <a href=\"docs/getting-started.html#install\">Other install options</a></p>\n</div>\n</div>\n")
 
-  kitsite.raw(o, "<div class=\"hero-code\">\n<div class=\"hero-window\">\n<div class=\"hero-chrome\"><span class=\"dots\" aria-hidden=\"true\"><i></i><i></i><i></i></span><div class=\"hero-tabs\" role=\"tablist\" aria-label=\"Draw recipe examples\"><button type=\"button\" role=\"tab\" aria-selected=\"true\" class=\"hero-tab active\" data-tab=\"oci\">api.dcf (OCI)</button><button type=\"button\" role=\"tab\" aria-selected=\"false\" class=\"hero-tab\" data-tab=\"vm\">worker_ami.dcf (VM)</button></div><span class=\"chrome-tag\">$draw/recipe</span></div>\n")
+  // Workbench
+  kitsite.raw(o, "<div class=\"hero-code\">\n<div class=\"hero-window\">\n<div class=\"hero-chrome\"><div class=\"hero-tabs\" role=\"tablist\" aria-label=\"Draw recipe examples\"><button type=\"button\" role=\"tab\" aria-selected=\"true\" class=\"hero-tab active\" data-tab=\"oci\" data-cmd=\"draw build api.dcf\" data-out=\"built ghcr.io/acme/pulse-api:prod -> generated/prod/api.dcf\">api.dcf (OCI)</button><button type=\"button\" role=\"tab\" aria-selected=\"false\" class=\"hero-tab\" data-tab=\"vm\" data-cmd=\"draw build worker_ami.dcf\" data-out=\"ami-0a84... -> generated/prod/worker_ami.dcf\">worker_ami.dcf (VM)</button></div><span class=\"chrome-tag\">$draw/recipe</span></div>\n")
   kitsite.raw(o, "<div class=\"hero-pane\" data-pane=\"oci\"><div class=\"code\" data-lang=\"dcf\"><pre><code>")
   kitsite.highlight_dcf(o, strings.trim_right(HeroOciSample))
   kitsite.raw(o, "</code></pre></div></div>\n")
   kitsite.raw(o, "<div class=\"hero-pane\" data-pane=\"vm\" hidden><div class=\"code\" data-lang=\"dcf\"><pre><code>")
   kitsite.highlight_dcf(o, strings.trim_right(HeroVmSample))
   kitsite.raw(o, "</code></pre></div></div>\n")
-  kitsite.raw(o, "<div class=\"hero-term\"><span class=\"t-prompt\">$</span> <span class=\"t-cmd\">draw build api.dcf</span><span class=\"t-out\">built ghcr.io/acme/pulse-api:prod &#8594; generated/prod/api.dcf</span></div>\n</div>\n</div>\n</div>\n")
+  kitsite.raw(o, "<div class=\"hero-term\"><span class=\"t-prompt\">$</span> <span class=\"t-cmd\" id=\"hero-term-cmd\">draw build api.dcf</span><span class=\"t-out\" id=\"hero-term-out\">built ghcr.io/acme/pulse-api:prod &#8594; generated/prod/api.dcf</span></div>\n</div>\n</div>\n</div>\n</section>\n")
 
-  kitsite.raw(o, "<div class=\"band-inner\">\n<div class=\"stats-bar\">\n")
-  kitsite.raw(o, "<div class=\"stat\"><span class=\"stat-n\">5</span><span class=\"stat-l\">Targets (OCI, AWS AMI, GCP, DigitalOcean, QEMU)</span></div>\n")
-  kitsite.raw(o, "<div class=\"stat\"><span class=\"stat-n\">SHA-256</span><span class=\"stat-l\">Content-Addressed Recipe &amp; Context Cache</span></div>\n")
-  kitsite.raw(o, "<div class=\"stat\"><span class=\"stat-n\">SBOM</span><span class=\"stat-l\">Automatic Provenance JSON Per Build</span></div>\n")
-  kitsite.raw(o, "<div class=\"stat\"><span class=\"stat-n\">DCF</span><span class=\"stat-l\">Typed Artifact Handoff to Dam &amp; Desk</span></div>\n")
+  // Value
+  kitsite.raw(o, "<section class=\"band\">\n<div class=\"band-inner\">\n")
+  kitsite.section_head(o, "Why Draw", "Replace fragile Dockerfile shell scripts and separate Packer configs with repeatable, verifiable builds.")
+  kitsite.raw(o, "<div class=\"point-grid\">\n")
+  kitsite.point_item(o, "One recipe for containers and VMs", "Target OCI containers, AWS AMIs, GCP images, DigitalOcean snapshots, and local QEMU disks with the same schema-checked syntax instead of maintaining separate build systems.", "")
+  kitsite.point_item(o, "Stop rebuilding what did not change", "Content-addressed caching hashes the recipe and filtered build context so unchanged images finish in seconds, while draw bake builds multi-image graphs in parallel.", "")
+  kitsite.point_item(o, "Supply-chain checks built in", "Generate SPDX or CycloneDX SBOMs, enforce vulnerability deny gates, and sign artifacts with Ed25519 in the same build step — no bolted-on post-processing pipeline.", "")
+  kitsite.point_item(o, "Adopt without starting over", "Import existing multi-stage Dockerfiles directly and emit typed .dcf build outputs that downstream deploy tools can consume without brittle text scraping.", "")
   kitsite.raw(o, "</div>\n</div>\n</section>\n")
 
-  kitsite.raw(o, "<section class=\"band band-why\">\n<div class=\"band-inner\">\n<h2 class=\"band-title\">Why Draw?</h2>\n<div class=\"why-grid\">\n")
-  kitsite.raw(o, "<div class=\"why-card\"><span class=\"why-num\">01</span><h3>One Recipe Format</h3><p>Replace brittle Dockerfiles and Packer HCL templates with schema-checked <code>//@schema $draw/recipe</code> files that share base configs across environments via <code>extend</code>.</p></div>\n")
-  kitsite.raw(o, "<div class=\"why-card\"><span class=\"why-num\">02</span><h3>Fast, Deterministic Builds</h3><p>Ordered <code>steps</code>, BuildKit <code>cache_mounts</code> and <code>--secret</code> mounts, <code>.drawignore</code>, and dual recipe+context hashing skip redundant builds in milliseconds.</p></div>\n")
-  kitsite.raw(o, "<div class=\"why-card\"><span class=\"why-num\">03</span><h3>Direct Dam &amp; Desk Handoff</h3><p>Every build emits a typed <code>output_dcf</code> with <code>IMAGE</code>, <code>IMAGE_DIGEST</code>, and <code>ARTIFACT_ID</code> — consumed directly by <code>dam-provider-draw</code> and <code>desk</code> with zero shell glue.</p></div>\n")
+  // Documentation
+  kitsite.raw(o, "<section class=\"band\">\n<div class=\"band-inner\">\n")
+  kitsite.section_head(o, "Documentation", "")
+  kitsite.raw(o, "<div class=\"doc-list\">\n")
+  kitsite.doc_row(o, "docs/oci-images.html", "OCI Container Images", "Multi-stage builds, cache_mounts, secrets, platforms, and draw import Dockerfile.")
+  kitsite.doc_row(o, "docs/vm-images.html", "Golden VM Images", "AWS AMI, GCP Compute, DigitalOcean, and QEMU image baking.")
+  kitsite.doc_row(o, "docs/cli.html", "CLI Reference", "build, bake, watch, render, inspect, sbom, sign, verify, and prune.")
+  kitsite.doc_row(o, "docs/config.html", "Recipe Schema", "Field reference for //@schema $draw/recipe across OCI and VM targets.")
   kitsite.raw(o, "</div>\n</div>\n</section>\n")
 
-  kitsite.raw(o, "<section class=\"band band-build\">\n<div class=\"band-inner\">\n<h2 class=\"band-title\">Containers &amp; Golden VMs</h2>\n<p class=\"band-sub\">Bake reproducible app images and hardened worker AMIs from the same CLI, cache, and provenance pipeline.</p>\n<div class=\"domain-grid\">\n")
-  kitsite.feature_card(o, "docs/oci-images.html", "Multi-Stage OCI Builds", "Ordered copy/run steps, cache_mounts, BuildKit secrets, .drawignore, immutable IMAGE_DIGEST emission, and draw import Dockerfile.", "OCI images guide")
-  kitsite.feature_card(o, "docs/vm-images.html", "Golden VM Image Baking", "Bake AWS AMIs (SigV4), GCP Compute images, and local QEMU qcow2 disks pre-loaded with Podman and desk agent.", "Golden VMs guide")
-  kitsite.feature_card(o, "docs/cli.html", "Watch, Inspect & History", "Rebuild on save with draw watch, inspect cache hits and hashes with draw inspect, and audit builds in .draw/history.log.", "CLI reference")
-  kitsite.feature_card(o, "docs/config.html", "Typed DCF Schemas", "Full editor completion and validation via //@schema $draw/recipe — zero silent typos in stage references or VM configs.", "Schema reference")
-  kitsite.raw(o, "</div>\n</div>\n</section>\n")
-
-  kitsite.raw(o, "<section class=\"band band-ecosystem\">\n<div class=\"band-inner\">\n<h2 class=\"band-title\">The 17robots Stack</h2>\n<p class=\"band-sub\">Single-binary pure-Dyn tools sharing one typed config language — zero YAML, zero HCL, zero Dockerfiles.</p>\n<div class=\"eco-grid\">\n")
-  kitsite.eco_card(o, "https://17robots.github.io/dcf/", "Config", "DCF", "Typed configuration language with schemas, units, use/extend composition, and a built-in LSP with $prefix namespaces.", "dcf check · dcf lsp")
-  kitsite.eco_card(o, "https://17robots.github.io/dam/", "IaC", "Dam", "DAG-based Infrastructure as Code engine with SQLite/Postgres state, drift repair, lifecycle guards, and dam-provider-draw.", "dam plan · dam apply")
-  kitsite.eco_card(o, "https://17robots.github.io/desk/", "Orchestrator", "Desk", "Single-binary container & workload orchestrator that auto-rebuilds linked draw recipes on save in desk dev.", "desk dev · desk apply")
-  kitsite.eco_card(o, "https://17robots.github.io/dial/", "Secrets", "Dial", "Secrets manager, Vault-compatible Transit KMS, internal Ed25519 PKI CA, and SOPS-style .dcf encryption.", "dial run · dial pki")
-  kitsite.eco_card(o, "https://17robots.github.io/door/", "Access", "Door", "Zero-trust identity-aware access gateway for private SSH, Postgres, Redis, HTTP & TCP with JIT approvals.", "door connect")
-  kitsite.eco_card(o, "https://17robots.github.io/deck/", "Pipelines", "Deck", "Local recipe runner and server-side gated pipelines with non-bypassable approvals and bound artifacts.", "deck run · deck server")
-  kitsite.raw(o, "</div>\n</div>\n</section>\n")
-
-  kitsite.raw(o, "</main>\n<div class=\"band-foot\"><div class=\"band-inner\">\n<div class=\"foot-grid\">\n")
-  kitsite.raw(o, "<div class=\"foot-brand\"><div class=\"brand\">")
-  kitsite.raw(o, Logo)
-  kitsite.raw(o, "<span>Draw</span></div><p>DCF-native image baker (v")
-  kitsite.text(o, site.version)
-  kitsite.raw(o, "). Built in Dyn with zero runtime dependencies.</p></div>\n")
-  kitsite.raw(o, "<div class=\"foot-col\"><h4>Guide</h4><ul><li><a href=\"docs/getting-started.html\">Getting started</a></li><li><a href=\"docs/oci-images.html\">OCI container images</a></li><li><a href=\"docs/vm-images.html\">Golden VM images</a></li><li><a href=\"docs/migrating.html\">Migrating to Draw</a></li></ul></div>\n")
-  kitsite.raw(o, "<div class=\"foot-col\"><h4>Reference</h4><ul><li><a href=\"docs/cli.html\">CLI reference</a></li><li><a href=\"docs/config.html\">Configuration schema</a></li></ul></div>\n")
-  kitsite.raw(o, "<div class=\"foot-col\"><h4>17robots</h4><ul><li><a href=\"https://17robots.github.io/\">All 17robots Tools</a></li><li><a href=\"https://17robots.github.io/dyn/\">Dyn Language</a></li><li><a href=\"https://17robots.github.io/dcf/\">DCF Config</a></li><li><a href=\"https://17robots.github.io/dam/\">Dam IaC</a></li><li><a href=\"https://17robots.github.io/desk/\">Desk Orchestrator</a></li></ul></div>\n")
-  kitsite.raw(o, "</div>\n</div></div>\n</body>\n</html>\n")
+  kitsite.raw(o, "</main>\n")
+  kitsite.home_footer(o, "Draw", site.version, site.cfg.repository, "docs/getting-started.html", "Docs")
+  kitsite.raw(o, "</body>\n</html>\n")
 }
 
 fn main() i32 {
@@ -89,15 +75,10 @@ fn main() i32 {
     top_tabs: [
       .{ href: "docs/getting-started.html#install", label: "Install", section: "" },
       .{ href: "docs/getting-started.html", label: "Guide", section: "guide" },
-      .{ href: "docs/vm-images.html", label: "Golden VMs", section: "" },
+      .{ href: "docs/vm-images.html", label: "VM Images", section: "" },
       .{ href: "docs/cli.html", label: "Reference", section: "reference" },
     ],
-    side_links: [
-      .{ href: "https://17robots.github.io/", label: "17robots Hub", section: "" },
-      .{ href: "https://17robots.github.io/dcf/", label: "DCF Config", section: "" },
-      .{ href: "https://17robots.github.io/dam/", label: "Dam IaC", section: "" },
-      .{ href: "https://17robots.github.io/desk/", label: "Desk Orchestrator", section: "" },
-    ],
+    side_links: [],
     path_overrides: [
       .{ source: "docs/CONFIG.md", output: "docs/config.html" },
     ],

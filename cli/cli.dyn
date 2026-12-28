@@ -28,6 +28,7 @@ const AllCommands: []const str = [
   "watch",
   "inspect",
   "history",
+  "doctor",
   "completions",
   "version",
   "self-update",
@@ -134,6 +135,11 @@ pub fn run(args: []const str) i32 in region {
         return cmd_history(rest)
       }
     }
+    "doctor" => {
+      region cmd_mem(label: "draw.cmd.doctor", limit: 32 * 1024 * 1024, block: 64 * 1024) {
+        return cmd_doctor(rest)
+      }
+    }
     _ => {
       console.eprintln("{} unknown command '{}'", err_red("error:"), cmd)
       hint := suggest_command(cmd, AllCommands)
@@ -152,105 +158,225 @@ fn print_usage() in region {
   console.println("{}", out_cyan("Usage:"))
   console.println("  draw init        [image.dcf] [--target oci|aws_ami|gcp_image|qemu|do_image] [-f|--force]")
   console.println("                                                                   Scaffold a starter recipe")
-  console.println("  draw import      <Dockerfile> [-o|--out image.dcf] [--name NAME] [-f|--force]")
+  console.println("  draw import      [Dockerfile] [-o|--out image.dcf] [--name NAME] [-f|--force] [--json]")
   console.println("                                                                   Convert Dockerfile to image.dcf")
   console.println("  draw schemas     [DIR]                                           Install DCF schemas for dcf lsp")
   console.println("  draw validate    [image.dcf] [--json]                            Validate recipe & stage graph")
   console.println("  draw render      [image.dcf] [build flags] [--no-context-hash]   Print compiled Containerfile / cloud-init")
-  console.println("  draw build       [image.dcf] [build flags] [--json]              Build an OCI or golden VM image")
-  console.println("  draw bake        [bake.dcf] [--target NAME]... [build flags] [--json]")
+  console.println("  draw build       [image.dcf] [build flags] [-q|--quiet] [--json] Build an OCI or golden VM image")
+  console.println("  draw bake        [bake.dcf] [--target NAME]... [build flags] [-q|--quiet] [--json]")
   console.println("                                                                   Build multiple recipes in parallel waves")
-  console.println("  draw sign        [image.dcf] [--key PATH] [--push] [--no-tls-verify]")
+  console.println("  draw sign        [image.dcf] [--key PATH] [--push] [--no-tls-verify] [--json]")
   console.println("                                                                   Sign built image digest & SLSA provenance")
-  console.println("  draw verify      <sig|slsa.intoto.json|image> --pub KEY [--provenance] [--skip-sbom] [--no-tls-verify]")
+  console.println("  draw verify      <sig|slsa.intoto.json|image> --pub KEY [--provenance] [--skip-sbom] [--no-tls-verify] [--json]")
   console.println("                                                                   Verify Ed25519 signature / DSSE SLSA v1.0")
   console.println("  draw sbom        [image.dcf] [-o|--out FILE] [--push] [--no-inspect] [--no-tls-verify]")
-  console.println("                   [--deny-pkg PAT]... [--max-components N] [--require-packages]")
+  console.println("                   [--deny-pkg PAT]... [--max-components N] [--require-packages] [--json]")
   console.println("                                                                   CycloneDX 1.5 SBOM & policy gate")
-  console.println("  draw prune       [--keep 20] [--images]                          Clean stale .draw scratch files & history")
+  console.println("  draw prune       [--keep 20] [--images] [--json]                 Clean stale .draw scratch files & history")
   console.println("  draw watch       [image.dcf] [--interval MS] [build flags] [--once]")
   console.println("                                                                   Rebuild automatically on change")
-  console.println("  draw inspect     [image.dcf] [build flags] [--json]              Show hashes & cache status")
+  console.println("  draw inspect     [image.dcf] [build flags] [--files] [--json]    Show hashes, files & cache status")
   console.println("  draw history     [--limit N] [--json]                            Show past builds (.draw/history.log)")
+  console.println("  draw doctor      [--engine ENGINE] [--json]                      Diagnose OCI builders, auth, binfmt & VM tools")
   console.println("  draw completions <bash|zsh|fish>                                 Print shell tab-completion script")
   console.println("  draw version     (-V, --version)                                 Print version")
   console.println("  draw self-update [VERSION] [--check] [--force]                   Upgrade draw to the latest release")
   console.println("")
   console.println("{}", out_cyan("Build Flags (build, bake, render, inspect, watch):"))
-  console.println("  --arg K=V  --secret SPEC  --platform P  --cache-from REF  --cache-to REF")
-  console.println("  --builder ssh://...  --emit-dcf PATH  --push  --sign  --key PATH")
-  console.println("  --no-cache  --no-tls-verify  --timeout SECS  --dry-run  --allow-unenforced-policy  -v|--verbose")
+  console.println("  -t|--tag REF  --engine podman|docker|buildah  --arg K=V  --secret SPEC  --platform P")
+  console.println("  --cache-from REF  --cache-to REF  --builder ssh://...  --emit-dcf PATH")
+  console.println("  --push  --sign  --key PATH  --no-cache  --no-sbom  --no-tls-verify")
+  console.println("  --timeout SECS  --dry-run  --allow-unenforced-policy  -q|--quiet  -v|--verbose")
   console.println("")
   console.println("Recipe commands default to ./image.dcf when omitted. Run 'draw <command> --help' for details.")
 }
 
-fn cmd_completions(args: []const str) i32 {
+fn run_or_render_completions(args: []const str, render_shell: str, rendered_out: *str) i32 in region {
   spec := kit.CompletionSpec{
     tool: "draw",
     commands: [
-      .{ name: "init", desc: "Scaffold a starter recipe" },
-      .{ name: "import", desc: "Convert Dockerfile to image.dcf" },
+      .{ name: "init", desc: "Scaffold a starter recipe", flags: ["--target", "-f", "--force"] },
+      .{ name: "import", desc: "Convert Dockerfile to image.dcf", flags: ["-o", "--out", "--name", "-f", "--force", "--json"] },
       .{ name: "schemas", desc: "Install DCF schemas for dcf lsp" },
-      .{ name: "validate", desc: "Validate recipe and stage graph" },
-      .{ name: "render", desc: "Print compiled Containerfile or cloud-init" },
-      .{ name: "build", desc: "Build an OCI or golden VM image" },
-      .{ name: "bake", desc: "Build multiple recipes in parallel waves" },
-      .{ name: "sign", desc: "Sign built image digest and SLSA provenance" },
-      .{ name: "verify", desc: "Verify Ed25519 signature or SLSA provenance" },
-      .{ name: "sbom", desc: "Generate CycloneDX 1.5 SBOM and policy gate" },
-      .{ name: "prune", desc: "Clean stale .draw scratch files and history" },
-      .{ name: "watch", desc: "Rebuild automatically on change" },
-      .{ name: "inspect", desc: "Show hashes and cache status" },
-      .{ name: "history", desc: "Show past builds" },
+      .{ name: "validate", desc: "Validate recipe and stage graph", flags: ["--json"] },
+      .{
+        name: "render",
+        desc: "Print compiled Containerfile or cloud-init",
+        flags: [
+          "--no-context-hash",
+          "-t",
+          "--tag",
+          "--engine",
+          "--arg",
+          "--secret",
+          "--platform",
+          "--cache-from",
+          "--cache-to",
+          "--builder",
+          "--emit-dcf",
+          "--push",
+          "--sign",
+          "--key",
+          "--no-cache",
+          "--no-sbom",
+          "--dry-run",
+          "--allow-unenforced-policy",
+          "--no-tls-verify",
+          "--timeout",
+          "-v",
+          "--verbose",
+        ],
+      },
+      .{
+        name: "build",
+        desc: "Build an OCI or golden VM image",
+        flags: [
+          "-t",
+          "--tag",
+          "--engine",
+          "-q",
+          "--quiet",
+          "--no-sbom",
+          "--arg",
+          "--secret",
+          "--platform",
+          "--cache-from",
+          "--cache-to",
+          "--builder",
+          "--emit-dcf",
+          "--push",
+          "--sign",
+          "--key",
+          "--no-cache",
+          "--dry-run",
+          "--allow-unenforced-policy",
+          "--no-tls-verify",
+          "--timeout",
+          "-v",
+          "--verbose",
+          "--json",
+        ],
+      },
+      .{
+        name: "bake",
+        desc: "Build multiple recipes in parallel waves",
+        flags: [
+          "--target",
+          "--engine",
+          "-q",
+          "--quiet",
+          "--no-sbom",
+          "--arg",
+          "--secret",
+          "--platform",
+          "--cache-from",
+          "--cache-to",
+          "--builder",
+          "--emit-dcf",
+          "--push",
+          "--sign",
+          "--key",
+          "--no-cache",
+          "--dry-run",
+          "--allow-unenforced-policy",
+          "--no-tls-verify",
+          "--timeout",
+          "-v",
+          "--verbose",
+          "--json",
+        ],
+      },
+      .{ name: "sign", desc: "Sign built image digest and SLSA provenance", flags: ["--key", "--push", "--no-tls-verify", "--json"] },
+      .{ name: "verify", desc: "Verify Ed25519 signature or SLSA provenance", flags: ["--pub", "--provenance", "--skip-sbom", "--no-tls-verify", "--json"] },
+      .{
+        name: "sbom",
+        desc: "Generate CycloneDX 1.5 SBOM and policy gate",
+        flags: ["-o", "--out", "--push", "--no-inspect", "--no-tls-verify", "--deny-pkg", "--max-components", "--require-packages", "--json"],
+      },
+      .{ name: "prune", desc: "Clean stale .draw scratch files and history", flags: ["--keep", "--images", "--json"] },
+      .{
+        name: "watch",
+        desc: "Rebuild automatically on change",
+        flags: [
+          "--interval",
+          "--once",
+          "-t",
+          "--tag",
+          "--engine",
+          "--no-sbom",
+          "--arg",
+          "--secret",
+          "--platform",
+          "--cache-from",
+          "--cache-to",
+          "--builder",
+          "--emit-dcf",
+          "--push",
+          "--sign",
+          "--key",
+          "--no-cache",
+          "--dry-run",
+          "--allow-unenforced-policy",
+          "--no-tls-verify",
+          "--timeout",
+          "-v",
+          "--verbose",
+        ],
+      },
+      .{
+        name: "inspect",
+        desc: "Show hashes, context files and cache status",
+        flags: [
+          "--files",
+          "-t",
+          "--tag",
+          "--engine",
+          "--arg",
+          "--secret",
+          "--platform",
+          "--cache-from",
+          "--cache-to",
+          "--builder",
+          "--emit-dcf",
+          "--push",
+          "--sign",
+          "--key",
+          "--no-cache",
+          "--no-sbom",
+          "--dry-run",
+          "--allow-unenforced-policy",
+          "--no-tls-verify",
+          "--timeout",
+          "-v",
+          "--verbose",
+          "--json",
+        ],
+      },
+      .{ name: "history", desc: "Show past builds", flags: ["--limit", "--json"] },
+      .{ name: "doctor", desc: "Diagnose OCI builders, auth, binfmt and VM tools", flags: ["--engine", "--json"] },
       .{ name: "completions", desc: "Print shell tab-completion script" },
       .{ name: "version", desc: "Print version" },
-      .{ name: "self-update", desc: "Upgrade draw to the latest release" },
+      .{ name: "self-update", desc: "Upgrade draw to the latest release", flags: ["--check", "--force"] },
       .{ name: "help", desc: "Show help" },
     ],
-    flags: [
-      "-h",
-      "--help",
-      "--target",
-      "-o",
-      "--out",
-      "--name",
-      "--arg",
-      "--secret",
-      "--platform",
-      "--cache-from",
-      "--cache-to",
-      "--builder",
-      "--emit-dcf",
-      "--push",
-      "--sign",
-      "--key",
-      "--pub",
-      "--provenance",
-      "--skip-sbom",
-      "--no-cache",
-      "--dry-run",
-      "--allow-unenforced-policy",
-      "--no-tls-verify",
-      "--no-inspect",
-      "--no-context-hash",
-      "--timeout",
-      "-v",
-      "--verbose",
-      "--deny-pkg",
-      "--max-components",
-      "--require-packages",
-      "--keep",
-      "--limit",
-      "--images",
-      "--interval",
-      "--once",
-      "--json",
-      "--check",
-      "-f",
-      "--force",
-    ],
+    flags: ["-h", "--help", "-V", "--version"],
+  }
+  if rendered_out != nil {
+    rendered_out.* = kit.render_completions(&spec, render_shell)
+    return 0
   }
   return kit.run_completions_cmd(&spec, args)
+}
+
+fn render_draw_completions(shell: str) str in region {
+  out: str = ""
+  _ = run_or_render_completions([], shell, &out)
+  return out
+}
+
+fn cmd_completions(args: []const str) i32 in region {
+  return run_or_render_completions(args, "", nil)
 }
 
 fn want_help(args: []const str) bool {
@@ -268,8 +394,26 @@ fn in_str_list(items: []const str, target: str) bool {
   return false
 }
 
-// Validates all CLI flags in `args` before `--`: rejects unknown `-flags` and value flags with
-// missing values. Returns "" when valid, else an error message.
+fn suggest_unknown_flag(flag: str, bool_flags: []const str, val_flags: []const str) str in region {
+  cands := #alloc([]str, bool_flags.len + val_flags.len + 2)
+  n: usize = 0
+  for f in bool_flags {
+    cands[n] = f
+    n += 1
+  }
+  for f in val_flags {
+    cands[n] = f
+    n += 1
+  }
+  cands[n] = "--help"
+  n += 1
+  cands[n] = "-h"
+  n += 1
+  return kit.did_you_mean(flag, cands[..n])
+}
+
+// Validates all CLI flags in `args` before `--`: rejects unknown `-flags` (with did-you-mean hints)
+// and value flags with missing values. Returns "" when valid, else an error message.
 fn validate_flags(cmd: str, args: []const str, bool_flags: []const str, val_flags: []const str) str in region {
   i: usize = 0
   for i < args.len {
@@ -289,6 +433,10 @@ fn validate_flags(cmd: str, args: []const str, bool_flags: []const str, val_flag
       if in_str_list(bool_flags, name) {
         return strings.format("draw {}: flag '{}' does not take a value", cmd, name)
       }
+      sug := suggest_unknown_flag(name, bool_flags, val_flags)
+      if sug.len > 0 {
+        return strings.format("draw {}: unknown flag '{}' (did you mean '{}'?)", cmd, name, sug)
+      }
       return strings.format("draw {}: unknown flag '{}'", cmd, name)
     }
     if in_str_list(bool_flags, a) {
@@ -299,6 +447,10 @@ fn validate_flags(cmd: str, args: []const str, bool_flags: []const str, val_flag
       if i + 1 >= args.len { return strings.format("draw {}: flag '{}' requires a value", cmd, a) }
       i += 2
       continue
+    }
+    sug := suggest_unknown_flag(a, bool_flags, val_flags)
+    if sug.len > 0 {
+      return strings.format("draw {}: unknown flag '{}' (did you mean '{}'?)", cmd, a, sug)
     }
     return strings.format("draw {}: unknown flag '{}'", cmd, a)
   }
@@ -312,7 +464,7 @@ fn flag_or(args: []const str, flag: str, fallback: str) str {
 }
 
 fn is_value_flag(arg: str) bool {
-  return arg == "--target" || arg == "-o" || arg == "--out" || arg == "--keep" || arg == "--limit" || arg == "--arg" || arg == "--secret" || arg == "--emit-dcf" || arg == "--name" || arg == "--interval" || arg == "--platform" || arg == "--cache-from" || arg == "--cache-to" || arg == "--key" || arg == "--pub" || arg == "--builder" || arg == "--deny-pkg" || arg == "--max-components" || arg == "--timeout"
+  return arg == "--target" || arg == "-o" || arg == "--out" || arg == "--keep" || arg == "--limit" || arg == "--arg" || arg == "--secret" || arg == "--emit-dcf" || arg == "--name" || arg == "--interval" || arg == "--platform" || arg == "--cache-from" || arg == "--cache-to" || arg == "--key" || arg == "--pub" || arg == "--builder" || arg == "--deny-pkg" || arg == "--max-components" || arg == "--timeout" || arg == "-t" || arg == "--tag" || arg == "--engine"
 }
 
 // Resolves the recipe path from positional args, falling back to `./image.dcf` if present.
@@ -323,8 +475,18 @@ fn resolve_recipe_path(args: []const str) str {
   return ""
 }
 
+fn format_missing_recipe_error() str {
+  if fs.exists("Dockerfile") {
+    return "no recipe given and ./image.dcf not found; found ./Dockerfile — run 'draw import -o image.dcf' to convert it, or 'draw init'"
+  }
+  if fs.exists("Containerfile") {
+    return "no recipe given and ./image.dcf not found; found ./Containerfile — run 'draw import -o image.dcf' to convert it, or 'draw init'"
+  }
+  return "no recipe given and ./image.dcf not found; run 'draw init' or pass <image.dcf>"
+}
+
 fn print_missing_recipe_error() in region {
-  console.eprintln("{} no recipe given and ./image.dcf not found; run 'draw init' or pass <image.dcf>", err_red("error:"))
+  console.eprintln("{} {}", err_red("error:"), format_missing_recipe_error())
 }
 
 fn collect_multi_flag(args: []const str, flag: str) []str in region {
@@ -404,18 +566,57 @@ fn collect_cli_secrets(args: []const str) []str in region {
   return collect_multi_flag(args, "--secret")
 }
 
+// Collects repeatable `-t` / `--tag` values in command-line order.
+fn collect_cli_tags(args: []const str) []str in region {
+  out: [..]str
+  i: usize = 0
+  for i < args.len {
+    a := args[i]
+    if a == "--" { break }
+    if (a == "-t" || a == "--tag") && i + 1 < args.len {
+      v := args[i + 1]
+      if v.len > 0 { #push(&out, v) }
+      i += 2
+    } else if a.len > 3 && strings.starts_with(a, "-t=") {
+      v := a[3..]
+      if v.len > 0 { #push(&out, v) }
+      i += 1
+    } else if a.len > 6 && strings.starts_with(a, "--tag=") {
+      v := a[6..]
+      if v.len > 0 { #push(&out, v) }
+      i += 1
+    } else {
+      i += 1
+    }
+  }
+  return out[..]
+}
+
+// Validates `--engine` if present; returns "" when valid.
+fn validate_build_engine(args: []const str) str in region {
+  eng := kit.find_flag(args, "--engine")
+  if eng.len == 0 { return "" }
+  if !core.is_valid_oci_engine(eng) {
+    return strings.format("error: --engine must be 'podman', 'docker', or 'buildah' (got '{}')", eng)
+  }
+  return ""
+}
+
 // Build options from the command line. `draw build`, `bake`, `render`, `inspect` and `watch` share
 // them so the cache key `inspect` reports matches the one `build` uses for the same flags.
 fn build_opts_from_args(args: []const str) core.BuildOptions in region {
   to_s := kit.find_flag(args, "--timeout")
   to_v: i64 = 0
   if to_s.len > 0 { to_v = parse.value<i64>(to_s) catch 0 }
+  quiet := kit.has_flag(args, "--quiet") || kit.has_flag(args, "-q") || kit.has_flag(args, "--json")
+  verbose := !quiet && (kit.has_flag(args, "--verbose") || kit.has_flag(args, "-v"))
   return .{
     cli_args: collect_cli_args(args),
     cli_secrets: collect_cli_secrets(args),
     cli_platforms: collect_multi_flag(args, "--platform"),
     cli_cache_from: collect_multi_flag(args, "--cache-from"),
     cli_cache_to: collect_multi_flag(args, "--cache-to"),
+    cli_tags_override: collect_cli_tags(args),
     remote_builder: kit.find_flag(args, "--builder"),
     force_push: kit.has_flag(args, "--push"),
     force_sign: kit.has_flag(args, "--sign"),
@@ -426,7 +627,10 @@ fn build_opts_from_args(args: []const str) core.BuildOptions in region {
     allow_unenforced_policy: kit.has_flag(args, "--allow-unenforced-policy"),
     no_tls_verify: kit.has_flag(args, "--no-tls-verify"),
     build_timeout_secs: to_v,
-    verbose: kit.has_flag(args, "--verbose") || kit.has_flag(args, "-v"),
+    verbose: verbose,
+    quiet: quiet,
+    no_sbom: kit.has_flag(args, "--no-sbom"),
+    engine: kit.find_flag(args, "--engine"),
   }
 }
 

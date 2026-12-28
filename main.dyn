@@ -5,7 +5,7 @@ use "./cli"
 
 fn main() i32 {
   region app(label: "draw.root") {
-    args := process.arguments() catch { return 2 }
+    args := process.arguments() catch { return 1 }
     return cli.run(args)
   }
 }

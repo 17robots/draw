@@ -10,6 +10,7 @@ use "std/fs"
 use "std/process"
 use "std/testing"
 use core "../core"
+use kit "../deps/kit"
 
 struct CliScratch {
   dir: str,
@@ -37,20 +38,25 @@ fn cli_scratch_leave(s: *CliScratch) {
 }
 
 fn test_levenshtein_and_did_you_mean() {
-  testing.expect(levenshtein_ascii_fold("build", "build") == 0, "identical strings have distance 0")
-  testing.expect(levenshtein_ascii_fold("BUILD", "build") == 0, "case-insensitive distance 0")
-  testing.expect(levenshtein_ascii_fold("buld", "build") == 1, "single deletion has distance 1")
-  testing.expect(levenshtein_ascii_fold("biuld", "build") == 2, "transposition has distance 2")
+  region {
+    testing.expect(kit.levenshtein("build", "build") == 0, "identical strings have distance 0")
+    testing.expect(kit.levenshtein("buld", "build") == 1, "single deletion has distance 1")
+    testing.expect(kit.levenshtein("biuld", "build") == 2, "transposition has distance 2")
 
-  testing.expect(suggest_command("biuld", AllCommands) == "build", "biuld -> build")
-  testing.expect(suggest_command("buld", AllCommands) == "build", "buld -> build")
-  testing.expect(suggest_command("BUILD", AllCommands) == "build", "BUILD -> build")
-  testing.expect(suggest_command("valdate", AllCommands) == "validate", "valdate -> validate")
-  testing.expect(suggest_command("hisotry", AllCommands) == "history", "hisotry -> history")
-  testing.expect(suggest_command("inspcet", AllCommands) == "inspect", "inspcet -> inspect")
-  testing.expect(suggest_command("bke", AllCommands) == "bake", "bke -> bake")
-  testing.expect(suggest_command("xyzzy", AllCommands) == "", "unrelated command gets no suggestion")
-  testing.expect(suggest_command("", AllCommands) == "", "empty command gets no suggestion")
+    testing.expect(suggest_command("biuld", AllCommands) == "build", "biuld -> build")
+    testing.expect(suggest_command("buld", AllCommands) == "build", "buld -> build")
+    testing.expect(suggest_command("BUILD", AllCommands) == "build", "BUILD -> build")
+    testing.expect(suggest_command("valdate", AllCommands) == "validate", "valdate -> validate")
+    testing.expect(suggest_command("hisotry", AllCommands) == "history", "hisotry -> history")
+    testing.expect(suggest_command("inspcet", AllCommands) == "inspect", "inspcet -> inspect")
+    testing.expect(suggest_command("bke", AllCommands) == "bake", "bke -> bake")
+    testing.expect(suggest_command("xyzzy", AllCommands) == "", "unrelated command gets no suggestion")
+    testing.expect(suggest_command("", AllCommands) == "", "empty command gets no suggestion")
+
+    // Unknown flag validation suggests closest flag
+    ferr := validate_flags("build", ["--jsno"], BuildCmdBoolFlags, BuildValFlags)
+    testing.expect(strings.contains(ferr, "did you mean '--json'?"), "unknown flag --jsno suggests --json")
+  }
 }
 
 fn test_color_gating_and_duration_formatting() {
@@ -252,6 +258,7 @@ fn test_subcommand_help_and_unknown_commands() {
       "watch",
       "inspect",
       "history",
+      "doctor",
     ]
     for c in cmds {
       testing.expect(run(["draw", c, "--help"]) == 0, strings.format("draw {} --help exits 0", c))
@@ -300,8 +307,242 @@ fn test_bake_live_progress_events() {
     testing.expect(atomic.load_usize(&bake_done_count, atomic.Acquire) == 2, "2 TargetDone events emitted")
     testing.expect(run_res.results[0].duration_ms >= 0 && run_res.results[1].duration_ms >= 0, "per-target durations recorded")
 
-    // Also exercise CLI `draw bake` (both live progress and --json)
+    // Also exercise CLI `draw bake` (both live progress, --quiet, and --json)
     testing.expect(run(["draw", "bake", "--dry-run"]) == 0, "draw bake --dry-run succeeds")
+    testing.expect(run(["draw", "bake", "--dry-run", "-q"]) == 0, "draw bake --dry-run -q succeeds")
     testing.expect(run(["draw", "bake", "--dry-run", "--json"]) == 0, "draw bake --dry-run --json succeeds")
+  }
+}
+
+fn test_cli_build_tag_engine_quiet_and_no_sbom() {
+  region {
+    tags := collect_cli_tags(["image.dcf", "-t", "a:1", "--tag", "b:2", "-t=c:3", "--tag=d:4", "--", "-t", "ignored"])
+    testing.expect(tags.len == 4, "collected 4 tags before --")
+    testing.expect(tags[0] == "a:1" && tags[1] == "b:2" && tags[2] == "c:3" && tags[3] == "d:4", "tags preserved in order")
+
+    testing.expect(validate_build_engine(["--engine", "podman"]) == "", "podman accepted")
+    testing.expect(validate_build_engine(["--engine", "docker"]) == "", "docker accepted")
+    testing.expect(validate_build_engine(["--engine", "buildah"]) == "", "buildah accepted")
+    testing.expect(validate_build_engine(["--engine", "nerdctl"]).len > 0, "unknown engine rejected")
+
+    opts := build_opts_from_args(["-t", "myreg/app:dev", "--tag", "myreg/app:latest", "--engine", "docker", "--no-sbom", "-q"])
+    testing.expect(opts.cli_tags_override.len == 2 && opts.cli_tags_override[0] == "myreg/app:dev", "cli_tags_override wired")
+    testing.expect(opts.engine == "docker", "engine wired")
+    testing.expect(opts.no_sbom, "no_sbom wired")
+    testing.expect(opts.quiet, "quiet wired")
+
+    // quiet_build_ref formatting
+    local_res := core.BuildResult{ ok: true, target: "oci", primary_tag: "localhost/app:dev", artifact_id: "sha256:123" }
+    testing.expect(quiet_build_ref(&local_res) == "localhost/app:dev", "local OCI quiet ref is primary_tag")
+    pushed_res := core.BuildResult{
+      ok: true,
+      target: "oci",
+      pushed: true,
+      digest_pullable: true,
+      primary_tag: "ghcr.io/org/app:v1",
+      image_digest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    }
+    testing.expect(quiet_build_ref(&pushed_res) == "ghcr.io/org/app@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "pushed pullable OCI quiet ref uses digest")
+    vm_res := core.BuildResult{ ok: true, target: "aws_ami", artifact_id: "ami-12345" }
+    testing.expect(quiet_build_ref(&vm_res) == "ami-12345", "VM quiet ref is artifact_id")
+
+    sc := cli_scratch_enter("draw-cli-build-flags")
+    defer cli_scratch_leave(&sc)
+    testing.expect(run(["draw", "init"]) == 0, "init starter")
+    testing.expect(run(["draw", "build", "--dry-run", "-t", "localhost/override:dev", "--tag", "localhost/override:sha1", "--no-sbom", "-q"]) == 0, "build -t --tag --no-sbom -q succeeds")
+    testing.expect(run(["draw", "build", "--dry-run", "--engine", "podman", "--json"]) == 0, "build --engine podman --json succeeds")
+    testing.expect(run(["draw", "build", "--dry-run", "--engine", "badengine"]) == 2, "invalid --engine exits 2 on build")
+    testing.expect(run(["draw", "inspect", "--engine", "badengine"]) == 2, "invalid --engine exits 2 on inspect")
+    testing.expect(run(["draw", "doctor", "--engine", "badengine"]) == 2, "invalid --engine exits 2 on doctor")
+  }
+}
+
+fn test_cli_stack_aware_init_import_defaults_and_gitignore() {
+  region {
+    // 1. .gitignore checker
+    testing.expect(gitignore_ignores_draw(".draw/\n"), ".draw/ recognized")
+    testing.expect(gitignore_ignores_draw("build/\n.draw\n"), ".draw recognized")
+    testing.expect(gitignore_ignores_draw("/.draw/\n"), "/.draw/ recognized")
+    testing.expect(gitignore_ignores_draw(".draw/*\n"), ".draw/* recognized")
+    testing.expect(!gitignore_ignores_draw("# .draw/\nnode_modules/\n"), "commented .draw/ not treated as ignored")
+    testing.expect(!gitignore_ignores_draw(".draw/\n!.draw/\n"), "negated !.draw/ not treated as ignored")
+    testing.expect(!gitignore_ignores_draw(""), "empty gitignore does not ignore .draw/")
+
+    // 2. Stack-aware multi-stage `draw init` for dyn, go, rust, node, python
+    stacks: []const str = ["dyn.dcf", "go.mod", "Cargo.toml", "package.json", "pyproject.toml"]
+    markers: []const str = ["dyn build", "golang:", "rust:", "node:", "python:"]
+    for i in 0..stacks.len {
+      region stack_mem(label: "draw.test.init_stack", limit: 8 * 1024 * 1024) {
+        sc := cli_scratch_enter("draw-cli-init-stack")
+        defer cli_scratch_leave(&sc)
+        fs.write_text(".gitignore", ".draw/\n") catch {}
+        fs.write_text(stacks[i], "# marker\n") catch {}
+        testing.expect(run(["draw", "init"]) == 0, strings.format("init for {} succeeds", stacks[i]))
+        text := fs.read_text_bounded("image.dcf", 64 * 1024) catch ""
+        testing.expect(strings.contains(text, "stages {"), strings.format("{} generates multi-stage recipe", stacks[i]))
+        testing.expect(strings.contains(text, markers[i]), strings.format("{} recipe includes expected toolchain", stacks[i]))
+        loaded := core.load_recipe_file("image.dcf")
+        testing.expect(loaded.ok, loaded.error)
+        testing.expect(loaded.recipe.stages.len == 2, strings.format("{} starter has 2 stages", stacks[i]))
+      }
+    }
+
+    // 3. Dockerfile present: missing recipe error suggests `draw import`, and `draw init` auto-imports it
+    {
+      sc := cli_scratch_enter("draw-cli-dockerfile-hint")
+      defer cli_scratch_leave(&sc)
+      fs.write_text("Dockerfile", "FROM docker.io/library/alpine:3.20\nRUN echo hi\n") catch {}
+      miss_msg := format_missing_recipe_error()
+      testing.expect(strings.contains(miss_msg, "draw import -o image.dcf"), "missing recipe error suggests draw import when Dockerfile exists")
+      testing.expect(run(["draw", "init"]) == 0, "draw init auto-imports existing Dockerfile")
+      imported_text := fs.read_text_bounded("image.dcf", 64 * 1024) catch ""
+      testing.expect(strings.contains(imported_text, "Imported from Dockerfile"), "init imported Dockerfile")
+      testing.expect(strings.contains(imported_text, "from = \"docker.io/library/alpine:3.20\""), "single-stage Dockerfile imported as flat syntax")
+      loaded := core.load_recipe_file("image.dcf")
+      testing.expect(loaded.ok, loaded.error)
+    }
+
+    // 4. Containerfile present: `draw import` with no positional arg defaults to Containerfile & infers --name from CWD
+    {
+      sc := cli_scratch_enter("draw-cli-containerfile-default")
+      defer cli_scratch_leave(&sc)
+      fs.write_text("Containerfile", "FROM docker.io/library/alpine:3.20\nVOLUME /data\nRUN echo ok\n") catch {}
+      testing.expect(strings.contains(format_missing_recipe_error(), "Containerfile"), "missing recipe error mentions Containerfile")
+      testing.expect(run(["draw", "import", "-o", "image.dcf", "--json"]) == 0, "draw import defaults to ./Containerfile and supports --json")
+      dcf := fs.read_text_bounded("image.dcf", 64 * 1024) catch ""
+      testing.expect(!strings.contains(dcf, "name = \"imported-app\""), "default --name inferred from CWD basename instead of imported-app")
+      testing.expect(strings.contains(dcf, "// WARNING: unsupported Dockerfile directive 'VOLUME"), "warning emitted in imported recipe")
+      testing.expect(run(["draw", "validate", "image.dcf"]) == 0, "imported Containerfile validates cleanly")
+    }
+  }
+}
+
+fn test_cli_doctor_inspect_files_json_and_completions() {
+  region {
+    sc := cli_scratch_enter("draw-cli-doctor-inspect")
+    defer cli_scratch_leave(&sc)
+
+    // 1. draw doctor (human + --json via kit/doctor.dyn)
+    testing.expect(run(["draw", "doctor"]) == 0, "draw doctor exits 0")
+    testing.expect(run(["draw", "doctor", "--json"]) == 0, "draw doctor --json exits 0")
+    checks := collect_doctor_checks("")
+    doc_js := kit.format_doctor_report("draw", core.draw_version(), checks, true, false)
+    ddoc := json.parse_borrowed(doc_js) catch &json.Nil
+    testing.expect(json.is_object(ddoc), "doctor JSON is valid object")
+    testing.expect((json.get<str>(ddoc, "tool") catch "") == "draw", "doctor JSON tool=draw")
+    testing.expect((json.get<str>(ddoc, "version") catch "") == core.draw_version(), "doctor JSON version matches draw_version")
+    testing.expect(json.is_object(json.object_get(ddoc, "summary")), "doctor JSON has summary")
+    checks_arr := json.object_get(ddoc, "checks")
+    testing.expect(json.is_array(checks_arr) && json.count(checks_arr) >= 9, "doctor JSON has all required checks")
+    testing.expect(strings.contains(doc_js, "\"draw version\""), "doctor checks draw version")
+    testing.expect(strings.contains(doc_js, "\"dcf\""), "doctor checks dcf")
+    testing.expect(strings.contains(doc_js, "\"dcf prefix $draw\""), "doctor checks $draw schema prefix")
+    testing.expect(strings.contains(doc_js, "\"oci runtime\""), "doctor checks oci runtime")
+    testing.expect(strings.contains(doc_js, "\"qemu-img\""), "doctor checks qemu-img")
+    testing.expect(strings.contains(doc_js, "\"qemu-system-x86_64\""), "doctor checks qemu-system-x86_64")
+    testing.expect(strings.contains(doc_js, "\"genisoimage/mkisofs\""), "doctor checks genisoimage/mkisofs")
+    testing.expect(strings.contains(doc_js, "\"ssh\""), "doctor checks ssh")
+    testing.expect(strings.contains(doc_js, "\"signing key\""), "doctor checks signing key")
+    testing.expect(strings.contains(doc_js, "\"cloud credentials\""), "doctor checks cloud credentials")
+
+    // Doctor helper checks: signing key permissions & cloud credentials (never leaking secrets)
+    sk_new := check_signing_key_status("/home/u/.config/draw/signing.key", false, 0, "")
+    testing.expect(sk_new.status == .Ok, "not-yet-generated signing key is Ok")
+    sk_ok := check_signing_key_status("/home/u/.config/draw/signing.key", true, 0o100600, "")
+    testing.expect(sk_ok.status == .Ok, "mode 0600 signing key is Ok")
+    sk_open := check_signing_key_status("/home/u/.config/draw/signing.key", true, 0o100644, "")
+    testing.expect(sk_open.status == .Warn && strings.contains(sk_open.hint, "chmod 600"), "mode 0644 signing key warns with chmod 600 hint")
+    sk_legacy := check_signing_key_status(".draw/signing.key", true, 0o100600, "legacy exposed")
+    testing.expect(sk_legacy.status == .Warn, "exposed legacy signing key warns")
+
+    cc_none := check_cloud_credentials_with("", "", "", "", "", "")
+    testing.expect(cc_none.status == .Warn, "no cloud creds is optional Warn")
+    cc_all := check_cloud_credentials_with("AKIA_SECRET_ID", "SUPER_SECRET_KEY", "ya29.secret", "dop_v1_secret", "sp_id", "sp_sec")
+    testing.expect(cc_all.status == .Ok && strings.contains(cc_all.detail, "AWS") && strings.contains(cc_all.detail, "GCP") && strings.contains(cc_all.detail, "DigitalOcean"), "detects AWS, GCP, DigitalOcean")
+    testing.expect(!strings.contains(cc_all.detail, "SUPER_SECRET_KEY") && !strings.contains(cc_all.detail, "ya29.secret") && !strings.contains(cc_all.detail, "dop_v1_secret"), "doctor never leaks cloud secret values")
+    cc_partial := check_cloud_credentials_with("AKIA_ONLY", "", "", "", "", "")
+    testing.expect(cc_partial.status == .Warn && strings.contains(cc_partial.detail, "incomplete"), "partial AWS creds warn")
+
+    // 2. draw inspect --files (human + --json)
+    fs.write_text("alpha.txt", "12345") catch {}
+    fs.write_text("beta.txt", "1234567890") catch {}
+    fs.write_text("image.dcf", "name = insp-files\ntarget = oci\nfrom = \"docker.io/library/alpine:3.20\"\n") catch {}
+    testing.expect(run(["draw", "inspect", "--files"]) == 0, "draw inspect --files exits 0")
+    testing.expect(run(["draw", "inspect", "--files", "--json"]) == 0, "draw inspect --files --json exits 0")
+    loaded := core.load_recipe_file("image.dcf")
+    testing.expect(loaded.ok, loaded.error)
+    entries := core.context_entries(".", "", [])
+    insp_js := format_inspect_json_ex(&loaded.recipe, "localhost/insp-files:latest", "0011223344556677", "", "8899aabbccddeeff", "MISS", "", true, entries)
+    idoc := json.parse_borrowed(insp_js) catch &json.Nil
+    testing.expect(json.is_object(idoc), "inspect --files JSON valid")
+    files_arr := json.object_get(idoc, "context_files")
+    testing.expect(json.is_array(files_arr) && json.count(files_arr) >= 3, "context_files includes alpha.txt, beta.txt, image.dcf")
+    testing.expect((json.get<u64>(idoc, "context_total_bytes") catch 0) >= 15, "context_total_bytes sums file sizes")
+
+    // 3. --json consistency on sbom, prune, verify (success + error paths), sign (error path)
+    testing.expect(run(["draw", "sbom", "--no-inspect", "--json"]) == 0, "draw sbom --no-inspect --json exits 0")
+    testing.expect(run(["draw", "prune", "--json"]) == 0, "draw prune --json exits 0")
+    testing.expect(run(["draw", "verify", "--json"]) == 2, "draw verify --json with no positional exits 2")
+    testing.expect(run(["draw", "verify", "missing.sig.json", "--pub", "missing.pub", "--json"]) == 1, "draw verify --json returns 1 on missing sig")
+    testing.expect(run(["draw", "sign", "missing.dcf", "--json"]) == 1, "draw sign --json returns 1 on missing recipe")
+
+    // Real local Ed25519 signature + `draw verify --json` success path
+    v_key := strings.format("{}/verify-test.key", sc.dir)
+    v_res := core.BuildResult{
+      ok: true,
+      target: "oci",
+      primary_tag: "localhost/insp-files:latest",
+      image_digest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      artifact_id: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      recipe_hash: loaded.recipe.recipe_hash,
+      context_hash: "0011223344556677",
+    }
+    v_sig := core.sign_build_result("insp-files", &v_res, v_key) catch ""
+    testing.expect(v_sig.len > 0 && fs.exists(v_sig), "created local signature for verify --json test")
+    testing.expect(run(["draw", "verify", v_sig, "--pub", strings.format("{}.pub", v_key), "--skip-sbom", "--json"]) == 0, "draw verify --json exits 0 on valid signature")
+
+    // 4. All 5 `draw init` targets start with `//@schema $draw/recipe`, avoid outdated 0.1.0, and validate cleanly
+    init_targets: []const str = ["oci", "aws_ami", "gcp_image", "do_image", "qemu"]
+    for tgt in init_targets {
+      region tgt_mem(label: "draw.test.init_schema", limit: 4 * 1024 * 1024) {
+        fname := strings.format("init_{}.dcf", tgt)
+        testing.expect(run(["draw", "init", fname, "--target", tgt, "--force"]) == 0, strings.format("draw init --target {} succeeds", tgt))
+        raw_t := fs.read_text_bounded(fname, 64 * 1024) catch ""
+        testing.expect(strings.starts_with(raw_t, "//@schema $draw/recipe\n"), strings.format("{} template starts with //@schema $draw/recipe", tgt))
+        testing.expect(!strings.contains(raw_t, "version = \"0.1.0\""), strings.format("{} template does not hardcode outdated desk_agent 0.1.0", tgt))
+        testing.expect(run(["draw", "validate", fname]) == 0, strings.format("{} template validates cleanly", tgt))
+      }
+    }
+
+    pr_js := format_prune_json(&core.PruneResult{ files_removed: 2, history_trimmed: 1, images_pruned: false }, "skipped")
+    pdoc := json.parse_borrowed(pr_js) catch &json.Nil
+    testing.expect(json.is_object(pdoc) && (json.get<bool>(pdoc, "ok") catch false), "prune JSON valid")
+
+    vr_js := format_verify_json(&core.VerifyResult{ ok: true, artifact: "app", primary_tag: "localhost/app:v1", digest: "sha256:abc", sbom_verified: true })
+    vdoc := json.parse_borrowed(vr_js) catch &json.Nil
+    testing.expect(json.is_object(vdoc) && (json.get<bool>(vdoc, "sbom_verified") catch false), "verify JSON valid")
+
+    sg_js := format_sign_json("app", "localhost/app:v1", "sha256:abc", ".draw/app.sig.json", ".draw/app.slsa.intoto.json", ".draw/app.sbom.json", ".draw/signing.key.pub", false)
+    sdoc := json.parse_borrowed(sg_js) catch &json.Nil
+    testing.expect(json.is_object(sdoc) && (json.get<str>(sdoc, "signature_path") catch "") == ".draw/app.sig.json", "sign JSON valid")
+
+    // 4. Nested per-subcommand completions for bash, zsh, and fish
+    bash_s := render_draw_completions("bash")
+    testing.expect(strings.contains(bash_s, "doctor"), "bash completion includes doctor")
+    testing.expect(strings.contains(bash_s, "'build')"), "bash completion has per-subcommand build case")
+    testing.expect(strings.contains(bash_s, "'inspect')"), "bash completion has per-subcommand inspect case")
+    testing.expect(strings.contains(bash_s, "--no-sbom"), "bash completion includes --no-sbom")
+    testing.expect(strings.contains(bash_s, "--files"), "bash completion includes --files")
+    testing.expect(strings.contains(bash_s, "local flags=\"--help -h --version -V\""), "top-level bash flags stay minimal")
+
+    zsh_s := render_draw_completions("zsh")
+    testing.expect(strings.contains(zsh_s, "'build')") && strings.contains(zsh_s, "'--no-sbom'"), "zsh completion has per-subcommand build flags")
+    testing.expect(strings.contains(zsh_s, "'doctor')") && strings.contains(zsh_s, "'--engine'"), "zsh completion has per-subcommand doctor flags")
+
+    fish_s := render_draw_completions("fish")
+    testing.expect(strings.contains(fish_s, "__fish_seen_subcommand_from inspect' -l 'files'"), "fish completion scopes --files to inspect")
+    testing.expect(strings.contains(fish_s, "__fish_seen_subcommand_from build' -l 'no-sbom'"), "fish completion scopes --no-sbom to build")
+    testing.expect(strings.contains(fish_s, "__fish_seen_subcommand_from doctor' -l 'engine'"), "fish completion scopes --engine to doctor")
+    testing.expect(run(["draw", "completions", "bash"]) == 0, "draw completions bash exits 0")
   }
 }

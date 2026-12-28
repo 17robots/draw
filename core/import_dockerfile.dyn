@@ -4,6 +4,12 @@ use "core/parse"
 use json "core/encoding/json"
 use "core/strings"
 
+pub struct ImportDockerfileResult {
+  dcf: str,
+  stage_count: usize,
+  warnings: []str,
+}
+
 struct ParsedDfStage {
   name: str,
   from: str,
@@ -16,6 +22,8 @@ struct ParsedDfStage {
   copy: [..]CopyStepSpec,
   run: [..]str,
   steps: [..]StageStepSpec,
+  cache_mounts: [..]str,
+  secrets: [..]str,
   entrypoint: []str,
   cmd: []str,
   healthcheck: HealthcheckSpec,
@@ -70,6 +78,16 @@ fn parse_exec_or_shell_cmd(rest: str) []str in region {
   return res
 }
 
+fn upsert_kv_pair(out: *[..]KvPair, key: str, value: str) in region {
+  for i in 0..out.len {
+    if out.*[i].key == key {
+      out.*[i].value = value
+      return
+    }
+  }
+  #push(out, .{ key: key, value: value })
+}
+
 // Parses Dockerfile `ENV` / `LABEL` / `ARG` key-value assignments: supports both legacy
 // `KEY value with spaces` and multi-pair `K1=V1 K2="V 2"`.
 fn parse_df_kv_pairs(rest: str, out: *[..]KvPair) in region {
@@ -90,7 +108,7 @@ fn parse_df_kv_pairs(rest: str, out: *[..]KvPair) in region {
     if v.len >= 2 && ((v[0] == '"' && v[v.len - 1] == '"') || (v[0] == '\'' && v[v.len - 1] == '\'')) {
       v = v[1..v.len - 1]
     }
-    if k.len > 0 { #push(out, .{ key: k, value: v }) }
+    if k.len > 0 { upsert_kv_pair(out, k, v) }
     return
   }
   // Modern `K1=V1 K2="V 2"` form (one or more pairs).
@@ -106,7 +124,7 @@ fn parse_df_kv_pairs(rest: str, out: *[..]KvPair) in region {
       continue
     }
     if i >= t.len || t[i] != '=' {
-      #push(out, .{ key: k, value: "" })
+      upsert_kv_pair(out, k, "")
       continue
     }
     i += 1 // skip '='
@@ -127,8 +145,21 @@ fn parse_df_kv_pairs(rest: str, out: *[..]KvPair) in region {
         i += 1
       }
     }
-    #push(out, .{ key: k, value: strings.text(&vb) })
+    upsert_kv_pair(out, k, strings.text(&vb))
   }
+}
+
+fn df_valid_hc_duration(s: str) bool {
+  if s.len < 2 { return false }
+  i: usize = 0
+  for i < s.len && s[i] >= '0' && s[i] <= '9' { i += 1 }
+  if i == 0 || i >= s.len { return false }
+  val := parse.value<u64>(s[..i]) catch 0
+  if val == 0 { return false }
+  unit := s[i..]
+  if unit == "s" || unit == "m" || unit == "h" { return true }
+  if unit == "ms" && val >= 1000 { return true }
+  return false
 }
 
 fn push_dcf_key(b: *strings.Builder, key: str) in region {
@@ -139,9 +170,322 @@ fn push_dcf_key(b: *strings.Builder, key: str) in region {
   }
 }
 
-// Converts a Dockerfile / Containerfile into a clean, multi-stage `image.dcf` recipe.
-pub fn convert_dockerfile_to_dcf(df_src: str, recipe_name: str, schema_path: str) str in region outer {
+fn push_unique_str(list: *[..]str, val: str) in region {
+  if val.len == 0 { return }
+  for existing in list.* {
+    if existing == val { return }
+  }
+  #push(list, val)
+}
+
+fn ends_with_ascii_fold(s: str, suffix: str) bool {
+  if s.len < suffix.len { return false }
+  return strings.equal_ascii_fold(s[s.len - suffix.len..], suffix)
+}
+
+fn is_url_source(src: str) bool {
+  if src.len >= 7 && strings.equal_ascii_fold(src[..7], "http://") { return true }
+  if src.len >= 8 && strings.equal_ascii_fold(src[..8], "https://") { return true }
+  if src.len >= 6 && strings.equal_ascii_fold(src[..6], "git://") { return true }
+  if strings.starts_with(src, "git@") { return true }
+  return false
+}
+
+fn is_archive_path(src: str) bool {
+  return ends_with_ascii_fold(src, ".tar") || ends_with_ascii_fold(src, ".tar.gz") || ends_with_ascii_fold(src, ".tgz") || ends_with_ascii_fold(src, ".tar.bz2") || ends_with_ascii_fold(src, ".tbz2") || ends_with_ascii_fold(src, ".tar.xz") || ends_with_ascii_fold(src, ".txz") || ends_with_ascii_fold(src, ".tar.zst") || ends_with_ascii_fold(src, ".zip")
+}
+
+// Lifts leading `RUN --mount=type=cache,target=...` into `st.cache_mounts` and
+// `RUN --mount=type=secret,id=...` into `st.secrets`, appending the cleaned RUN step to `st`.
+// Any other `--mount=...` flags are kept inline with a warning.
+fn add_run_instruction(rest: str, st: *ParsedDfStage, warnings: *[..]str) in region out {
+  rem := strings.trim(rest)
+  if !strings.starts_with(rem, "--") {
+    if rem.len > 0 {
+      #push(&st.run, rem)
+      #push(&st.steps, .{ has_copy: false, run: rem })
+    }
+    return
+  }
+  region step_mem(from: &out, label: "draw.import.run_mount") {
+    kept: [..]str
+    for strings.starts_with(rem, "--") {
+      sp := rem.len
+      for j in 0..rem.len {
+        if rem[j] == ' ' || rem[j] == '\t' {
+          sp = j
+          break
+        }
+      }
+      opt := rem[..sp]
+      if sp < rem.len {
+        rem = strings.trim(rem[sp + 1..])
+      } else {
+        rem = ""
+      }
+      if strings.starts_with(opt, "--mount=") {
+        spec := opt[8..]
+        mtype: str = ""
+        target: str = ""
+        mid: str = ""
+        pos: usize = 0
+        for pos < spec.len {
+          end := pos
+          for end < spec.len && spec[end] != ',' { end += 1 }
+          part := spec[pos..end]
+          pos = end + 1
+          c := strings.cut(part, "=")
+          if c.found {
+            if c.before == "type" {
+              mtype = c.after
+            } else if c.before == "target" || c.before == "dst" || c.before == "destination" {
+              target = c.after
+            } else if c.before == "id" {
+              mid = c.after
+            }
+          }
+        }
+        if mtype == "cache" && target.len > 0 {
+          in out { push_unique_str(&st.cache_mounts, target) }
+        } else if mtype == "secret" && mid.len > 0 {
+          in out { push_unique_str(&st.secrets, mid) }
+        } else {
+          #push(&kept, opt)
+          in out {
+            #push(warnings, strings.format("RUN mount '{}' could not be lifted to cache_mounts/secrets; kept inline", opt))
+          }
+        }
+      } else {
+        #push(&kept, opt)
+      }
+    }
+    if kept.len == 0 {
+      if rem.len > 0 {
+        in out {
+          #push(&st.run, rem)
+          #push(&st.steps, .{ has_copy: false, run: rem })
+        }
+      }
+      return
+    }
+    in out {
+      b := strings.make_builder(rest.len)
+      for k in kept {
+        strings.push(&b, k)
+        strings.push_byte(&b, ' ')
+      }
+      strings.push(&b, rem)
+      cmd := strings.trim(strings.text(&b))
+      if cmd.len > 0 {
+        #push(&st.run, cmd)
+        #push(&st.steps, .{ has_copy: false, run: cmd })
+      }
+    }
+  }
+}
+
+fn push_stage_fields(out: *strings.Builder, st: *const ParsedDfStage, ind: str, emit_args: bool) in region {
+  strings.push(out, ind)
+  strings.push(out, "from = ")
+  push_json_str(out, st.from)
+  strings.push_byte(out, '\n')
+  if st.workdir.len > 0 {
+    strings.push(out, ind)
+    strings.push(out, "workdir = ")
+    push_json_str(out, st.workdir)
+    strings.push_byte(out, '\n')
+  }
+  if emit_args && st.args.len > 0 {
+    strings.push(out, ind)
+    strings.push(out, "args {\n")
+    for a in st.args {
+      strings.push(out, ind)
+      strings.push(out, "  ")
+      push_dcf_key(out, a.key)
+      strings.push(out, " = ")
+      push_json_str(out, a.value)
+      strings.push_byte(out, '\n')
+    }
+    strings.push(out, ind)
+    strings.push(out, "}\n")
+  }
+  if st.env.len > 0 {
+    strings.push(out, ind)
+    strings.push(out, "env {\n")
+    for e in st.env {
+      strings.push(out, ind)
+      strings.push(out, "  ")
+      push_dcf_key(out, e.key)
+      strings.push(out, " = ")
+      push_json_str(out, e.value)
+      strings.push_byte(out, '\n')
+    }
+    strings.push(out, ind)
+    strings.push(out, "}\n")
+  }
+  if st.labels.len > 0 {
+    strings.push(out, ind)
+    strings.push(out, "labels {\n")
+    for l in st.labels {
+      strings.push(out, ind)
+      strings.push(out, "  ")
+      push_json_str(out, l.key)
+      strings.push(out, " = ")
+      push_json_str(out, l.value)
+      strings.push_byte(out, '\n')
+    }
+    strings.push(out, ind)
+    strings.push(out, "}\n")
+  }
+  if st.cache_mounts.len > 0 {
+    strings.push(out, ind)
+    strings.push(out, "cache_mounts = [")
+    for i in 0..st.cache_mounts.len {
+      if i > 0 { strings.push(out, ", ") }
+      push_json_str(out, st.cache_mounts[i])
+    }
+    strings.push(out, "]\n")
+  }
+  if st.secrets.len > 0 {
+    strings.push(out, ind)
+    strings.push(out, "secrets = [")
+    for i in 0..st.secrets.len {
+      if i > 0 { strings.push(out, ", ") }
+      push_json_str(out, st.secrets[i])
+    }
+    strings.push(out, "]\n")
+  }
+  // When a stage has BOTH COPY and RUN, emit `steps = [...]` to preserve exact Dockerfile
+  // instruction ordering (and layer caching); otherwise emit `copy` / `run`.
+  if st.copy.len > 0 && st.run.len > 0 {
+    strings.push(out, ind)
+    strings.push(out, "steps = [\n")
+    for step in st.steps {
+      strings.push(out, ind)
+      if step.has_copy {
+        strings.push(out, "  { copy = { src = ")
+        push_json_str(out, step.copy.src)
+        strings.push(out, ", dst = ")
+        push_json_str(out, step.copy.dst)
+        if step.copy.from.len > 0 {
+          strings.push(out, ", from = ")
+          push_json_str(out, step.copy.from)
+        }
+        if step.copy.chown.len > 0 {
+          strings.push(out, ", chown = ")
+          push_json_str(out, step.copy.chown)
+        }
+        strings.push(out, " } }\n")
+      } else {
+        strings.push(out, "  { run = ")
+        push_json_str(out, step.run)
+        strings.push(out, " }\n")
+      }
+    }
+    strings.push(out, ind)
+    strings.push(out, "]\n")
+  } else {
+    if st.copy.len > 0 {
+      strings.push(out, ind)
+      strings.push(out, "copy = [\n")
+      for c in st.copy {
+        strings.push(out, ind)
+        strings.push(out, "  { src = ")
+        push_json_str(out, c.src)
+        strings.push(out, ", dst = ")
+        push_json_str(out, c.dst)
+        if c.from.len > 0 {
+          strings.push(out, ", from = ")
+          push_json_str(out, c.from)
+        }
+        if c.chown.len > 0 {
+          strings.push(out, ", chown = ")
+          push_json_str(out, c.chown)
+        }
+        strings.push(out, " }\n")
+      }
+      strings.push(out, ind)
+      strings.push(out, "]\n")
+    }
+    if st.run.len > 0 {
+      strings.push(out, ind)
+      strings.push(out, "run = [\n")
+      for r in st.run {
+        strings.push(out, ind)
+        strings.push(out, "  ")
+        push_json_str(out, r)
+        strings.push_byte(out, '\n')
+      }
+      strings.push(out, ind)
+      strings.push(out, "]\n")
+    }
+  }
+  if st.expose.len > 0 {
+    strings.push(out, ind)
+    strings.push(out, "expose = [")
+    for i in 0..st.expose.len {
+      if i > 0 { strings.push(out, ", ") }
+      strings.push_format(out, "{}", st.expose[i])
+    }
+    strings.push(out, "]\n")
+  }
+  if st.healthcheck.enabled && st.healthcheck.cmd.len > 0 {
+    strings.push(out, ind)
+    strings.push(out, "healthcheck {\n")
+    strings.push(out, ind)
+    strings.push(out, "  cmd = ")
+    push_json_str(out, st.healthcheck.cmd)
+    if st.hc_interval.len > 0 {
+      strings.push_byte(out, '\n')
+      strings.push(out, ind)
+      strings.push(out, "  interval = ")
+      strings.push(out, st.hc_interval)
+    }
+    if st.hc_timeout.len > 0 {
+      strings.push_byte(out, '\n')
+      strings.push(out, ind)
+      strings.push(out, "  timeout = ")
+      strings.push(out, st.hc_timeout)
+    }
+    strings.push_byte(out, '\n')
+    strings.push(out, ind)
+    strings.push_format(out, "  retries = {}\n", st.healthcheck.retries)
+    strings.push(out, ind)
+    strings.push(out, "}\n")
+  }
+  if st.user.len > 0 {
+    strings.push(out, ind)
+    strings.push(out, "user = ")
+    push_json_str(out, st.user)
+    strings.push_byte(out, '\n')
+  }
+  if st.entrypoint.len > 0 {
+    strings.push(out, ind)
+    strings.push(out, "entrypoint = [")
+    for i in 0..st.entrypoint.len {
+      if i > 0 { strings.push(out, ", ") }
+      push_json_str(out, st.entrypoint[i])
+    }
+    strings.push(out, "]\n")
+  }
+  if st.cmd.len > 0 {
+    strings.push(out, ind)
+    strings.push(out, "cmd = [")
+    for i in 0..st.cmd.len {
+      if i > 0 { strings.push(out, ", ") }
+      push_json_str(out, st.cmd[i])
+    }
+    strings.push(out, "]\n")
+  }
+}
+
+// Converts a Dockerfile / Containerfile into a clean `image.dcf` recipe (flat single-stage syntax
+// when there is 1 stage, multi-stage `stages = [...]` otherwise), lifting BuildKit cache/secret
+// mounts and reporting explicit warnings for ADD URLs/archives and unsupported directives.
+pub fn import_dockerfile_to_dcf(df_src: str, recipe_name: str, schema_path: str) ImportDockerfileResult in region outer {
   out := strings.make_builder(df_src.len * 2 + 256)
+  out_warnings: [..]str
+  stage_count: usize = 0
   region scratch(label: "draw.import.dockerfile", limit: 16 * MiB, block: 64 * 1024) {
     // 1. Join backslash-continued lines (ignoring comment lines inside continuations and flushing EOF).
     lines: [..]str
@@ -184,6 +528,7 @@ pub fn convert_dockerfile_to_dcf(df_src: str, recipe_name: str, schema_path: str
     global_args: [..]KvPair
     platforms: [..]str
     stages: [..]*ParsedDfStage
+    warnings: [..]str
     #reserve(&stages, 4)
     tok_stack: [16]str
     toks_buf: [..]str
@@ -257,8 +602,7 @@ pub fn convert_dockerfile_to_dcf(df_src: str, recipe_name: str, schema_path: str
       } else if strings.equal_ascii_fold(kw, "USER") {
         st.user = rest
       } else if strings.equal_ascii_fold(kw, "RUN") {
-        #push(&st.run, rest)
-        #push(&st.steps, .{ has_copy: false, run: rest })
+        add_run_instruction(rest, st, &warnings)
       } else if strings.equal_ascii_fold(kw, "EXPOSE") {
         tn := split_ws_tokens_stack(rest, tok_stack[..])
         toks: []str
@@ -286,6 +630,7 @@ pub fn convert_dockerfile_to_dcf(df_src: str, recipe_name: str, schema_path: str
       } else if strings.equal_ascii_fold(kw, "LABEL") {
         parse_df_kv_pairs(rest, &st.labels)
       } else if strings.equal_ascii_fold(kw, "COPY") || strings.equal_ascii_fold(kw, "ADD") {
+        is_add := strings.equal_ascii_fold(kw, "ADD")
         from_st: str = ""
         chown_s: str = ""
         // Strip leading `--flag=...` options before checking for JSON-array form `["a b", "/dst"]`.
@@ -337,7 +682,15 @@ pub fn convert_dockerfile_to_dcf(df_src: str, recipe_name: str, schema_path: str
         if pos_toks.len >= 2 {
           dst := pos_toks[pos_toks.len - 1]
           for idx in 0..pos_toks.len - 1 {
-            cs := CopyStepSpec{ src: pos_toks[idx], dst: dst, from: from_st, chown: chown_s }
+            src := pos_toks[idx]
+            if is_add {
+              if is_url_source(src) {
+                #push(&warnings, strings.format("ADD URL '{}' converted to COPY — replace with a RUN curl/wget step", src))
+              } else if is_archive_path(src) {
+                #push(&warnings, strings.format("ADD archive '{}' converted to COPY — draw does not auto-extract archives; extract in a RUN step if needed", src))
+              }
+            }
+            cs := CopyStepSpec{ src: src, dst: dst, from: from_st, chown: chown_s }
             #push(&st.copy, cs)
             #push(&st.steps, .{ has_copy: true, copy: cs })
           }
@@ -358,11 +711,25 @@ pub fn convert_dockerfile_to_dcf(df_src: str, recipe_name: str, schema_path: str
             }
             opt := rem[..sp2]
             if strings.starts_with(opt, "--interval=") {
-              iv_s = strings.strip_prefix(opt, "--interval=")
+              cand := strings.strip_prefix(opt, "--interval=")
+              if df_valid_hc_duration(cand) {
+                iv_s = cand
+              } else {
+                #push(&warnings, strings.format("HEALTHCHECK --interval={} is not a valid DCF duration >= 1s; using default", cand))
+              }
             } else if strings.starts_with(opt, "--timeout=") {
-              to_s = strings.strip_prefix(opt, "--timeout=")
+              cand := strings.strip_prefix(opt, "--timeout=")
+              if df_valid_hc_duration(cand) {
+                to_s = cand
+              } else {
+                #push(&warnings, strings.format("HEALTHCHECK --timeout={} is not a valid DCF duration >= 1s; using default", cand))
+              }
             } else if strings.starts_with(opt, "--retries=") {
               retries = parse.value<u32>(strings.strip_prefix(opt, "--retries=")) catch 3
+              if retries == 0 {
+                retries = 1
+                #push(&warnings, "HEALTHCHECK --retries=0 clamped to 1 (draw schema minimum)")
+              }
             }
             if sp2 < rem.len {
               rem = strings.trim(rem[sp2 + 1..])
@@ -383,16 +750,37 @@ pub fn convert_dockerfile_to_dcf(df_src: str, recipe_name: str, schema_path: str
         st.entrypoint = parse_exec_or_shell_cmd(rest)
       } else if strings.equal_ascii_fold(kw, "CMD") {
         st.cmd = parse_exec_or_shell_cmd(rest)
+      } else if strings.equal_ascii_fold(kw, "VOLUME") {
+        #push(&warnings, strings.format("unsupported Dockerfile directive 'VOLUME {}' omitted (configure mounts at runtime)", rest))
+      } else if strings.equal_ascii_fold(kw, "STOPSIGNAL") {
+        #push(&warnings, strings.format("unsupported Dockerfile directive 'STOPSIGNAL {}' omitted", rest))
+      } else if strings.equal_ascii_fold(kw, "SHELL") {
+        #push(&warnings, strings.format("unsupported Dockerfile directive 'SHELL {}' omitted (draw uses /bin/sh -c)", rest))
+      } else if strings.equal_ascii_fold(kw, "ONBUILD") {
+        #push(&warnings, strings.format("unsupported Dockerfile directive 'ONBUILD {}' omitted", rest))
       }
     }
 
+    stage_count = stages.len
+    if stage_count == 0 {
+      #push(&warnings, "Dockerfile contained no FROM instruction; add a `from = \"...\"` base image before building")
+    }
     in outer {
+      for w in warnings {
+        #push(&out_warnings, #clone(w))
+      }
       if schema_path.len > 0 {
         strings.push(&out, "//@schema ")
         strings.push(&out, schema_path)
         strings.push_byte(&out, '\n')
       }
-      strings.push(&out, "// Imported from Dockerfile by `draw import`\nname = ")
+      strings.push(&out, "// Imported from Dockerfile by `draw import`\n")
+      for w in warnings {
+        strings.push(&out, "// WARNING: ")
+        strings.push(&out, w)
+        strings.push_byte(&out, '\n')
+      }
+      strings.push(&out, "name = ")
       push_json_str(&out, recipe_name)
       strings.push(&out, "\ntarget = oci\ntags = [")
       push_json_str(&out, strings.format("localhost/{}:latest", recipe_name))
@@ -406,166 +794,71 @@ pub fn convert_dockerfile_to_dcf(df_src: str, recipe_name: str, schema_path: str
         strings.push(&out, "]\n")
       }
 
-      if global_args.len > 0 {
-        strings.push(&out, "args {\n")
+      if stages.len == 1 {
+        // Concise flat single-stage syntax (`from = ...`) when there is only 1 stage.
+        st := stages[0]
+        // Merge global ARG + stage ARG into a single top-level `args { ... }` block.
+        merged_args: [..]KvPair
+        #reserve(&merged_args, global_args.len + st.args.len)
         for a in global_args {
-          strings.push(&out, "  ")
-          push_dcf_key(&out, a.key)
-          strings.push(&out, " = ")
-          push_json_str(&out, a.value)
-          strings.push_byte(&out, '\n')
+          #push(&merged_args, a)
         }
-        strings.push(&out, "}\n")
-      }
-
-      strings.push(&out, "\nstages = [\n")
-
-      for st in stages {
-        strings.push(&out, "  {\n    name = ")
-        push_json_str(&out, st.name)
-        strings.push(&out, "\n    from = ")
-        push_json_str(&out, st.from)
-        strings.push_byte(&out, '\n')
-        if st.workdir.len > 0 {
-          strings.push(&out, "    workdir = ")
-          push_json_str(&out, st.workdir)
-          strings.push_byte(&out, '\n')
+        for a in st.args {
+          replaced := false
+          for i in 0..merged_args.len {
+            if merged_args[i].key == a.key {
+              if a.value.len > 0 { merged_args[i].value = a.value }
+              replaced = true
+              break
+            }
+          }
+          if !replaced { #push(&merged_args, a) }
         }
-        if st.args.len > 0 {
-          strings.push(&out, "    args {\n")
-          for a in st.args {
-            strings.push(&out, "      ")
+        if merged_args.len > 0 {
+          strings.push(&out, "args {\n")
+          for a in merged_args {
+            strings.push(&out, "  ")
             push_dcf_key(&out, a.key)
             strings.push(&out, " = ")
             push_json_str(&out, a.value)
             strings.push_byte(&out, '\n')
           }
-          strings.push(&out, "    }\n")
+          strings.push(&out, "}\n")
         }
-        if st.env.len > 0 {
-          strings.push(&out, "    env {\n")
-          for e in st.env {
-            strings.push(&out, "      ")
-            push_dcf_key(&out, e.key)
+        push_stage_fields(&out, st, "", false)
+      } else {
+        if global_args.len > 0 {
+          strings.push(&out, "args {\n")
+          for a in global_args {
+            strings.push(&out, "  ")
+            push_dcf_key(&out, a.key)
             strings.push(&out, " = ")
-            push_json_str(&out, e.value)
+            push_json_str(&out, a.value)
             strings.push_byte(&out, '\n')
           }
-          strings.push(&out, "    }\n")
+          strings.push(&out, "}\n")
         }
-        if st.labels.len > 0 {
-          strings.push(&out, "    labels {\n")
-          for l in st.labels {
-            strings.push(&out, "      ")
-            push_json_str(&out, l.key)
-            strings.push(&out, " = ")
-            push_json_str(&out, l.value)
-            strings.push_byte(&out, '\n')
-          }
-          strings.push(&out, "    }\n")
-        }
-        // When a stage has BOTH COPY and RUN, emit `steps = [...]` to preserve exact Dockerfile
-        // instruction ordering (and layer caching); otherwise emit `copy` / `run`.
-        if st.copy.len > 0 && st.run.len > 0 {
-          strings.push(&out, "    steps = [\n")
-          for step in st.steps {
-            if step.has_copy {
-              strings.push(&out, "      { copy = { src = ")
-              push_json_str(&out, step.copy.src)
-              strings.push(&out, ", dst = ")
-              push_json_str(&out, step.copy.dst)
-              if step.copy.from.len > 0 {
-                strings.push(&out, ", from = ")
-                push_json_str(&out, step.copy.from)
-              }
-              if step.copy.chown.len > 0 {
-                strings.push(&out, ", chown = ")
-                push_json_str(&out, step.copy.chown)
-              }
-              strings.push(&out, " } }\n")
-            } else {
-              strings.push(&out, "      { run = ")
-              push_json_str(&out, step.run)
-              strings.push(&out, " }\n")
-            }
-          }
-          strings.push(&out, "    ]\n")
-        } else {
-          if st.copy.len > 0 {
-            strings.push(&out, "    copy = [\n")
-            for c in st.copy {
-              strings.push(&out, "      { src = ")
-              push_json_str(&out, c.src)
-              strings.push(&out, ", dst = ")
-              push_json_str(&out, c.dst)
-              if c.from.len > 0 {
-                strings.push(&out, ", from = ")
-                push_json_str(&out, c.from)
-              }
-              if c.chown.len > 0 {
-                strings.push(&out, ", chown = ")
-                push_json_str(&out, c.chown)
-              }
-              strings.push(&out, " }\n")
-            }
-            strings.push(&out, "    ]\n")
-          }
-          if st.run.len > 0 {
-            strings.push(&out, "    run = [\n")
-            for r in st.run {
-              strings.push(&out, "      ")
-              push_json_str(&out, r)
-              strings.push_byte(&out, '\n')
-            }
-            strings.push(&out, "    ]\n")
-          }
-        }
-        if st.expose.len > 0 {
-          strings.push(&out, "    expose = [")
-          for i in 0..st.expose.len {
-            if i > 0 { strings.push(&out, ", ") }
-            strings.push_format(&out, "{}", st.expose[i])
-          }
-          strings.push(&out, "]\n")
-        }
-        if st.healthcheck.enabled && st.healthcheck.cmd.len > 0 {
-          strings.push(&out, "    healthcheck {\n      cmd = ")
-          push_json_str(&out, st.healthcheck.cmd)
-          if st.hc_interval.len > 0 {
-            strings.push(&out, "\n      interval = ")
-            strings.push(&out, st.hc_interval)
-          }
-          if st.hc_timeout.len > 0 {
-            strings.push(&out, "\n      timeout = ")
-            strings.push(&out, st.hc_timeout)
-          }
-          strings.push_format(&out, "\n      retries = {}\n    }}\n", st.healthcheck.retries)
-        }
-        if st.user.len > 0 {
-          strings.push(&out, "    user = ")
-          push_json_str(&out, st.user)
+
+        strings.push(&out, "\nstages = [\n")
+        for st in stages {
+          strings.push(&out, "  {\n    name = ")
+          push_json_str(&out, st.name)
           strings.push_byte(&out, '\n')
+          push_stage_fields(&out, st, "    ", true)
+          strings.push(&out, "  }\n")
         }
-        if st.entrypoint.len > 0 {
-          strings.push(&out, "    entrypoint = [")
-          for i in 0..st.entrypoint.len {
-            if i > 0 { strings.push(&out, ", ") }
-            push_json_str(&out, st.entrypoint[i])
-          }
-          strings.push(&out, "]\n")
-        }
-        if st.cmd.len > 0 {
-          strings.push(&out, "    cmd = [")
-          for i in 0..st.cmd.len {
-            if i > 0 { strings.push(&out, ", ") }
-            push_json_str(&out, st.cmd[i])
-          }
-          strings.push(&out, "]\n")
-        }
-        strings.push(&out, "  }\n")
+        strings.push(&out, "]\n")
       }
-      strings.push(&out, "]\n")
     }
   }
-  return strings.text(&out)
+  return .{
+    dcf: strings.text(&out),
+    stage_count: stage_count,
+    warnings: out_warnings[..],
+  }
+}
+
+// Converts a Dockerfile / Containerfile into a schema-valid `image.dcf` recipe string.
+pub fn convert_dockerfile_to_dcf(df_src: str, recipe_name: str, schema_path: str) str in region outer {
+  return import_dockerfile_to_dcf(df_src, recipe_name, schema_path).dcf
 }

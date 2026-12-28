@@ -1,0 +1,354 @@
+// Unit tests for Day-1 UX, auth, and delight improvements in draw core:
+// 1. OCI engine override & --no-sbom gating
+// 2. Docker/Podman credential helper (`credsStore` & `credHelpers`) with mock helper script
+// 3. Smart TTY build progress extraction & streaming pipe capture (success + full log on failure)
+// 4. Upgraded Dockerfile importer (single-stage flat syntax, cache/secret mounts, ADD & directive warnings)
+// 5. Context entries with exact file kind & byte sizes for `draw inspect --files`
+
+use "core/encoding/base64"
+use json "core/encoding/json"
+use "core/strings"
+use atomic "core/sync/atomic"
+use "std/fs"
+use "std/testing"
+
+fn test_cred_helper_json_lookup_and_mock_execution() {
+  region {
+    // 1. JSON response parser
+    want_alice := base64.encode_str("alice:s3cr3t")
+    testing.expect(parse_docker_credential_json("{\"Username\":\"alice\",\"Secret\":\"s3cr3t\"}\n") == want_alice, "parses Username+Secret JSON")
+    testing.expect(parse_docker_credential_json("{\"Username\":\"alice\",\"Secret\":\"\"}") == "", "empty Secret rejected")
+    testing.expect(parse_docker_credential_json("not-json") == "", "invalid JSON returns empty")
+
+    // 2. Helper name safety validation
+    testing.expect(is_safe_cred_helper_name("desktop"), "desktop is safe")
+    testing.expect(is_safe_cred_helper_name("osxkeychain"), "osxkeychain is safe")
+    testing.expect(is_safe_cred_helper_name("ecr-login"), "ecr-login is safe")
+    testing.expect(is_safe_cred_helper_name("secretservice"), "secretservice is safe")
+    testing.expect(!is_safe_cred_helper_name("../evil"), "traversal rejected")
+    testing.expect(!is_safe_cred_helper_name("bin/evil"), "slash rejected")
+    testing.expect(!is_safe_cred_helper_name("-flag"), "leading dash rejected")
+    testing.expect(!is_safe_cred_helper_name(""), "empty rejected")
+
+    // 3. Precedence: credHelpers[registry] beats credsStore, with normalized host matching
+    cfg_src := "{\"auths\":{\"ghcr.io\":{}},\"credsStore\":\"globalmock\",\"credHelpers\":{\"ghcr.io\":\"ghmock\",\"https://reg.internal:5000/v2/\":\"intmock\",\"https://index.docker.io/v1/\":\"hubmock\"}}"
+    parsed := json.parse_borrowed(cfg_src) catch &json.Nil
+    srv: str = ""
+    testing.expect(lookup_docker_cred_helper(parsed, "ghcr.io", &srv) == "ghmock" && srv == "ghcr.io", "exact credHelpers match")
+    testing.expect(lookup_docker_cred_helper(parsed, "reg.internal:5000", &srv) == "intmock", "normalized host match in credHelpers")
+    testing.expect(lookup_docker_cred_helper(parsed, "registry-1.docker.io", &srv) == "hubmock", "Docker Hub alias match in credHelpers")
+    testing.expect(lookup_docker_cred_helper(parsed, "quay.io", &srv) == "globalmock" && srv == "quay.io", "falls back to credsStore")
+
+    // 4. End-to-end execution of mock `docker-credential-*` helper scripts
+    sc := scratch_enter("draw-cred-helper-test")
+    defer scratch_leave(&sc)
+    bin_dir := strings.format("{}/bin", sc.dir)
+    fs.make_directory_all(bin_dir) catch {}
+
+    mock_gh := strings.format("{}/docker-credential-ghmock", bin_dir)
+    ok1 := write_stub_tool(
+      mock_gh,
+      "#!/bin/sh\nread url\nif [ \"$1\" = \"get\" ] && [ \"$url\" = \"ghcr.io\" ]; then\n  printf '{\"Username\":\"ghuser\",\"Secret\":\"ghtoken123\"}\\n'\n  exit 0\nfi\nexit 1\n",
+    )
+    testing.expect(ok1, "wrote mock docker-credential-ghmock")
+
+    mock_store := strings.format("{}/docker-credential-globalmock", bin_dir)
+    ok2 := write_stub_tool(
+      mock_store,
+      "#!/bin/sh\nread url\nif [ \"$1\" = \"get\" ] && [ -n \"$url\" ]; then\n  printf '{\"Username\":\"storeuser\",\"Secret\":\"storepass:%s\"}\\n' \"$url\"\n  exit 0\nfi\nexit 1\n",
+    )
+    testing.expect(ok2, "wrote mock docker-credential-globalmock")
+
+    // Direct auths entry takes precedence when present
+    direct_json := "{\"auths\":{\"ghcr.io\":{\"auth\":\"ZGlyZWN0OnBhc3M=\"}},\"credHelpers\":{\"ghcr.io\":\"ghmock\"}}"
+    testing.expect(load_docker_basic_auth_from_json(#cast([]const u8, direct_json), "ghcr.io", bin_dir) == "ZGlyZWN0OnBhc3M=", "direct auth entry wins when non-empty")
+
+    // Empty auths entry falls through to credHelpers[ghcr.io]
+    got_gh := load_docker_basic_auth_from_json(#cast([]const u8, cfg_src), "ghcr.io", bin_dir)
+    testing.expect(got_gh == base64.encode_str("ghuser:ghtoken123"), "credHelpers invoked and base64-encoded")
+
+    // Missing auths falls through to credsStore
+    store_only := "{\"credsStore\":\"globalmock\"}"
+    got_store := load_docker_basic_auth_from_json(#cast([]const u8, store_only), "quay.io", bin_dir)
+    testing.expect(got_store == base64.encode_str("storeuser:storepass:quay.io"), "credsStore invoked with registry on stdin")
+
+    // Unsafe helper name is rejected safely
+    evil_cfg := "{\"credsStore\":\"../evil\"}"
+    testing.expect(load_docker_basic_auth_from_json(#cast([]const u8, evil_cfg), "quay.io", bin_dir) == "", "unsafe credsStore rejected")
+  }
+}
+
+progress_step_count: atomic.AtomicUsize
+
+fn record_progress_step(_step: str, _elapsed_s: i64) {
+  _ = atomic.fetch_add_usize(&progress_step_count, 1, atomic.AcqRel)
+}
+
+fn test_smart_tty_progress_extraction_and_streaming() {
+  region {
+    // 1. Line classifier for Podman, Buildah, Docker classic, and BuildKit
+    testing.expect(extract_build_progress_line("STEP 1/5: FROM alpine:3.20") == "STEP 1/5: FROM alpine:3.20", "Podman STEP matched")
+    testing.expect(extract_build_progress_line("[1/2] STEP 2/4: RUN apk add git") == "[1/2] STEP 2/4: RUN apk add git", "Podman multi-stage STEP matched")
+    testing.expect(extract_build_progress_line("COMMIT localhost/app:v1") == "COMMIT localhost/app:v1", "Podman COMMIT matched")
+    testing.expect(extract_build_progress_line("Step 2/5 : COPY . /app") == "Step 2/5 : COPY . /app", "Docker classic Step matched")
+    testing.expect(extract_build_progress_line("#5 [builder 2/4] RUN go build .") == "#5 [builder 2/4] RUN go build .", "BuildKit stage step matched")
+    testing.expect(extract_build_progress_line("#1 [internal] load build context") == "#1 [internal] load build context", "BuildKit internal step matched")
+    testing.expect(extract_build_progress_line("#8 exporting to image") == "#8 exporting to image", "BuildKit exporting matched")
+    testing.expect(extract_build_progress_line("#5 CACHED") == "#5 CACHED", "BuildKit CACHED matched")
+    testing.expect(extract_build_progress_line("#5 DONE 1.2s") == "#5 DONE 1.2s", "BuildKit DONE matched")
+    testing.expect(extract_build_progress_line("#5 0.423 Compiling serde v1.0") == "", "noisy BuildKit command output ignored")
+    testing.expect(extract_build_progress_line("Downloading https://example.com/pkg.tar.gz") == "", "plain command output ignored")
+    testing.expect(extract_build_progress_line("   ") == "", "blank line ignored")
+
+    // 2. Streaming pipe execution: progress callback + full error log on failure
+    sc := scratch_enter("draw-tty-progress-test")
+    defer scratch_leave(&sc)
+
+    ok_script := strings.format("{}/ok_build.sh", sc.dir)
+    testing.expect(
+      write_stub_tool(
+        ok_script,
+        "#!/bin/sh\necho 'STEP 1/3: FROM alpine:3.20'\necho 'noisy stdout line'\necho '#2 [stage 1/2] RUN echo hi' >&2\necho 'COMMIT localhost/demo:v1'\nexit 0\n",
+      ),
+      "wrote ok build stub",
+    )
+    atomic.store_usize(&progress_step_count, 0, atomic.Release)
+    berr: str = ""
+    ok := run_build_subprocess_ex(ok_script, [ok_script], inherit_env(), 15, false, true, record_progress_step, &berr)
+    testing.expect(ok, "streaming build stub succeeded")
+    testing.expect(berr.len == 0, "no error text on success")
+    testing.expect(atomic.load_usize(&progress_step_count, atomic.Acquire) == 3, "received all 3 step progress events")
+
+    fail_script := strings.format("{}/fail_build.sh", sc.dir)
+    testing.expect(
+      write_stub_tool(
+        fail_script,
+        "#!/bin/sh\necho 'STEP 1/2: RUN compile'\necho 'stdout build context line'\necho 'fatal compile error line 42' >&2\nexit 1\n",
+      ),
+      "wrote failing build stub",
+    )
+    atomic.store_usize(&progress_step_count, 0, atomic.Release)
+    ferr: str = ""
+    fok := run_build_subprocess_ex(fail_script, [fail_script], inherit_env(), 15, false, true, record_progress_step, &ferr)
+    testing.expect(!fok, "failing build stub returns false")
+    testing.expect(atomic.load_usize(&progress_step_count, atomic.Acquire) == 1, "received step before failure")
+    testing.expect(strings.contains(ferr, "fatal compile error line 42"), "full stderr preserved on failure")
+    testing.expect(strings.contains(ferr, "stdout build context line"), "full stdout preserved on failure")
+  }
+}
+
+fn test_dockerfile_import_upgrades() {
+  region {
+    // 1. Single-stage Dockerfile emits flat syntax (no `stages = [`), lifts cache/secret mounts,
+    //    and emits warnings for ADD URL/archive and unsupported directives.
+    df := "FROM docker.io/library/golang:1.23-alpine\nWORKDIR /src\nCOPY go.mod /src/\nRUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build,sharing=locked --mount=type=secret,id=gh_token go build -o /app .\nADD https://example.com/tool.tar.gz /tmp/tool.tar.gz\nADD data.tgz /opt/data/\nVOLUME /data\nSTOPSIGNAL SIGTERM\nSHELL [\"/bin/bash\", \"-c\"]\nONBUILD RUN echo child\nEXPOSE 8080\nCMD [\"/app\"]\n"
+    imp := import_dockerfile_to_dcf(df, "go-svc", "")
+    testing.expect(imp.stage_count == 1, "1 stage parsed")
+    testing.expect(!strings.contains(imp.dcf, "stages = ["), "single-stage uses flat syntax")
+    testing.expect(strings.contains(imp.dcf, "from = \"docker.io/library/golang:1.23-alpine\""), "flat top-level from emitted")
+    testing.expect(strings.contains(imp.dcf, "cache_mounts = [\"/go/pkg/mod\", \"/root/.cache/go-build\"]"), "RUN cache mounts lifted")
+    testing.expect(strings.contains(imp.dcf, "secrets = [\"gh_token\"]"), "RUN secret mounts lifted")
+    testing.expect(strings.contains(imp.dcf, "run = \"go build -o /app .\""), "lifted --mount flags stripped from RUN command")
+    testing.expect(imp.warnings.len == 6, "6 warnings emitted (ADD URL, ADD archive, VOLUME, STOPSIGNAL, SHELL, ONBUILD)")
+    testing.expect(strings.contains(imp.dcf, "// WARNING: ADD URL"), "ADD URL warning comment emitted")
+    testing.expect(strings.contains(imp.dcf, "// WARNING: ADD archive"), "ADD archive warning comment emitted")
+    testing.expect(strings.contains(imp.dcf, "// WARNING: unsupported Dockerfile directive 'VOLUME"), "VOLUME warning emitted")
+    testing.expect(strings.contains(imp.dcf, "// WARNING: unsupported Dockerfile directive 'STOPSIGNAL"), "STOPSIGNAL warning emitted")
+    testing.expect(strings.contains(imp.dcf, "// WARNING: unsupported Dockerfile directive 'SHELL"), "SHELL warning emitted")
+    testing.expect(strings.contains(imp.dcf, "// WARNING: unsupported Dockerfile directive 'ONBUILD"), "ONBUILD warning emitted")
+
+    // Must parse cleanly as a valid recipe and re-render with cache + secret mounts!
+    loaded := parse_recipe_source(imp.dcf, "go-svc.dcf")
+    testing.expect(loaded.ok, loaded.error)
+    testing.expect(loaded.recipe.stages.len == 1, "single stage decoded")
+    testing.expect(loaded.recipe.stages[0].cache_mounts.len == 2, "2 cache_mounts decoded")
+    testing.expect(loaded.recipe.stages[0].secrets.len == 1 && loaded.recipe.stages[0].secrets[0] == "gh_token", "secret decoded")
+    cf := render_containerfile(&loaded.recipe, "0011223344556677", &BuildOptions{})
+    testing.expect(strings.contains(cf, "RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build --mount=type=secret,id=gh_token go build -o /app ."), "lifted mounts round-trip into Containerfile")
+  }
+}
+
+fn test_oci_engine_override_and_no_sbom_finalize() {
+  region {
+    testing.expect(is_valid_oci_engine("podman"), "podman valid")
+    testing.expect(is_valid_oci_engine("docker"), "docker valid")
+    testing.expect(is_valid_oci_engine("buildah"), "buildah valid")
+    testing.expect(!is_valid_oci_engine("nerdctl"), "nerdctl rejected")
+    testing.expect(resolve_oci_builder("nonexistent-draw-engine-xyz") == "", "missing explicit engine returns empty")
+
+    sc := scratch_enter("draw-no-sbom-test")
+    defer scratch_leave(&sc)
+
+    loaded := parse_recipe_source("name = fast-dev\ntarget = oci\ntags = [\"localhost/fast-dev:v1\"]\nfrom = \"docker.io/library/alpine:3.20\"\n", "image.dcf")
+    testing.expect(loaded.ok, loaded.error)
+
+    // With no_sbom=true and no policy/sign: skips SBOM generation completely
+    base_res := BuildResult{
+      ok: true,
+      target: "oci",
+      primary_tag: "localhost/fast-dev:v1",
+      image_digest: TestDigest,
+      artifact_id: TestDigest,
+      recipe_hash: loaded.recipe.recipe_hash,
+      context_hash: "1122334455667788",
+    }
+    res_skip := finalize_build(&loaded.recipe, &BuildOptions{ no_sbom: true, image_not_local: true }, base_res)
+    testing.expect(res_skip.ok, res_skip.error)
+    testing.expect(res_skip.sbom_path.len == 0, "no_sbom skips SBOM file")
+    testing.expect(!fs.exists(".draw/fast-dev.sbom.json"), "no SBOM file written on disk")
+
+    // With no_sbom=true AND force_sign=true: signing still requires and writes SBOM
+    test_key := strings.format("{}/test-signing.key", sc.dir)
+    res_sign := finalize_build(&loaded.recipe, &BuildOptions{ no_sbom: true, force_sign: true, sign_key: test_key, image_not_local: true }, base_res)
+    testing.expect(res_sign.ok, res_sign.error)
+    testing.expect(res_sign.sbom_path.len > 0 && fs.exists(res_sign.sbom_path), "signing overrides --no-sbom and writes SBOM")
+  }
+}
+
+fn test_context_entries_include_kind_and_size() {
+  region {
+    sc := scratch_enter("draw-ctx-entries-size")
+    defer scratch_leave(&sc)
+    fs.write_text("hello.txt", "1234567890") catch {}
+    fs.write_text("ignored.log", "should-not-appear") catch {}
+    fs.symbolic_link("hello.txt", "link.txt") catch {}
+
+    entries := context_entries(sc.dir, "", ["*.log"])
+    found_file := false
+    found_link := false
+    found_ignored := false
+    for e in entries {
+      if e.rel == "hello.txt" {
+        found_file = true
+        testing.expect(e.kind == "file", "regular file kind")
+        testing.expect(e.size == 10, "exact byte size captured")
+      } else if e.rel == "link.txt" {
+        found_link = true
+        testing.expect(e.kind == "symlink", "symlink kind")
+      } else if e.rel == "ignored.log" {
+        found_ignored = true
+      }
+    }
+    testing.expect(found_file && found_link && !found_ignored, "context_entries lists exact included files + symlinks and skips ignored")
+  }
+}
+
+labeled_line_count: atomic.AtomicUsize
+labeled_amd64_seen: atomic.AtomicUsize
+labeled_arm64_seen: atomic.AtomicUsize
+
+fn record_labeled_line(label: str, _line: str) {
+  _ = atomic.fetch_add_usize(&labeled_line_count, 1, atomic.AcqRel)
+  if label == "linux/amd64" {
+    _ = atomic.fetch_add_usize(&labeled_amd64_seen, 1, atomic.AcqRel)
+  } else if label == "linux/arm64" {
+    _ = atomic.fetch_add_usize(&labeled_arm64_seen, 1, atomic.AcqRel)
+  }
+}
+
+fn test_stage_progress_and_parallel_multi_arch_verbose() {
+  region {
+    // 1. Stage progress detail and elapsed helpers
+    testing.expect(
+      format_oci_build_stage_detail(["linux/amd64", "linux/arm64"], "localhost/app:v1") == "Building linux/amd64, linux/arm64 in parallel...",
+      "multi-arch stage detail names platforms in parallel",
+    )
+    testing.expect(
+      format_oci_build_stage_detail(["linux/amd64"], "localhost/app:v1") == "Building localhost/app:v1 (linux/amd64)...",
+      "single-platform stage detail names tag and platform",
+    )
+    testing.expect(
+      format_oci_build_stage_detail([], "localhost/app:v1") == "Building localhost/app:v1...",
+      "host-platform stage detail names tag",
+    )
+    testing.expect(format_oci_elapsed(42 * time.Millisecond) == "42ms", "sub-second elapsed")
+    testing.expect(format_oci_elapsed(1500 * time.Millisecond) == "1.5s", "seconds elapsed")
+    testing.expect(format_oci_elapsed(65 * time.Second) == "1m5s", "minutes elapsed")
+
+    // 2. Labeled parallel streaming: verbose streams all lines, non-verbose streams only step lines
+    sc := scratch_enter("draw-labeled-multiarch-test")
+    defer scratch_leave(&sc)
+
+    stub := strings.format("{}/podman", sc.dir)
+    testing.expect(
+      write_stub_tool(
+        stub,
+        "#!/bin/sh\nif [ \"$1\" = \"manifest\" ]; then exit 0; fi\niid=\"\"\nplat=\"\"\nprev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"--iidfile\" ]; then iid=\"$a\"; fi\n  if [ \"$prev\" = \"--platform\" ]; then plat=\"$a\"; fi\n  prev=\"$a\"\ndone\necho \"STEP 1/2: FROM alpine:3.20 ($plat)\"\necho \"noisy detail line for $plat\"\necho \"COMMIT $plat\"\nif [ -n \"$iid\" ]; then printf 'sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\n' > \"$iid\"; fi\nexit 0\n",
+      ),
+      "wrote stub multi-arch podman",
+    )
+
+    log_lock := sync.locked<u8>(0)
+    atomic.store_usize(&labeled_line_count, 0, atomic.Release)
+    atomic.store_usize(&labeled_amd64_seen, 0, atomic.Release)
+    berr: str = ""
+    ok_v := run_build_subprocess_labeled(stub, [stub, "build", "--platform", "linux/amd64"], inherit_env(), 15, true, false, "linux/amd64", &log_lock, record_labeled_line, &berr)
+    testing.expect(ok_v, "verbose labeled subprocess succeeded")
+    testing.expect(atomic.load_usize(&labeled_line_count, atomic.Acquire) == 3, "verbose labeled streams all 3 lines")
+
+    atomic.store_usize(&labeled_line_count, 0, atomic.Release)
+    ok_p := run_build_subprocess_labeled(stub, [stub, "build", "--platform", "linux/amd64"], inherit_env(), 15, false, false, "linux/amd64", &log_lock, record_labeled_line, &berr)
+    testing.expect(ok_p, "non-verbose labeled subprocess succeeded")
+    testing.expect(atomic.load_usize(&labeled_line_count, atomic.Acquire) == 2, "non-verbose labeled streams only 2 step/commit lines")
+
+    // 3. Parallel multi-arch pool with opts.verbose=true runs both platforms via parallel worker pool
+    fs.make_directory_all(".draw") catch {}
+    cf := ".draw/multi.Containerfile"
+    fs.write_text(cf, "FROM docker.io/library/alpine:3.20\n") catch {}
+    loaded := parse_recipe_source("name = multi\ntarget = oci\ntags = [\"localhost/multi:v1\"]\nfrom = \"docker.io/library/alpine:3.20\"\n", "image.dcf")
+    testing.expect(loaded.ok, loaded.error)
+    v_opts := BuildOptions{ verbose: true, quiet: true }
+    merr := build_podman_multi_arch(stub, cf, &loaded.recipe, &v_opts, "multi", "localhost/multi:v1", ["linux/amd64", "linux/arm64"], inherit_env(), 15)
+    testing.expect(merr.len == 0, strings.format("parallel multi-arch with verbose succeeded: {}", merr))
+  }
+}
+
+fn test_signing_key_xdg_default_and_legacy_warning() {
+  region {
+    // 1. Precedence: explicit > DRAW_SIGNING_KEY > existing legacy .draw/signing.key > XDG default
+    testing.expect(
+      resolve_signing_key_path_with("/explicit/ci.key", "/env/key", true, "/home/u/.config/draw") == "/explicit/ci.key",
+      "explicit --key wins over env, legacy, and XDG",
+    )
+    testing.expect(
+      resolve_signing_key_path_with("", "/env/key", true, "/home/u/.config/draw") == "/env/key",
+      "DRAW_SIGNING_KEY wins over legacy and XDG",
+    )
+    testing.expect(
+      resolve_signing_key_path_with("", "", true, "/home/u/.config/draw") == ".draw/signing.key",
+      "existing legacy .draw/signing.key is honored when no explicit/env key set",
+    )
+    testing.expect(
+      resolve_signing_key_path_with("", "", false, "/home/u/.config/draw") == "/home/u/.config/draw/signing.key",
+      "default auto-generated signing key goes to XDG config dir",
+    )
+
+    // 2. Legacy warning when inside git repo without .draw/ in .gitignore
+    w_exposed := legacy_signing_key_warning_for("/repo/.git", "build/\n", "", "/home/u/.config/draw/signing.key")
+    testing.expect(w_exposed.len > 0 && strings.contains(w_exposed, ".draw/signing.key") && strings.contains(w_exposed, ".gitignore"), "warns when legacy key in git repo without .draw/ in .gitignore")
+    testing.expect(
+      legacy_signing_key_warning_for("/repo/.git", ".draw/\n", "", "/home/u/.config/draw/signing.key") == "",
+      "no warning when cwd .gitignore ignores .draw/",
+    )
+    testing.expect(
+      legacy_signing_key_warning_for("/repo/.git", "", "build/\n.draw/\n", "/home/u/.config/draw/signing.key") == "",
+      "no warning when repo-root .gitignore ignores .draw/",
+    )
+    testing.expect(
+      legacy_signing_key_warning_for("", "", "", "/home/u/.config/draw/signing.key") == "",
+      "no warning outside a git repository",
+    )
+
+    // 3. End-to-end legacy fallback loads existing .draw/signing.key without overwriting it
+    sc := scratch_enter("draw-sign-legacy-test")
+    defer scratch_leave(&sc)
+    fs.make_directory_all(".draw") catch {}
+    kp_init := generate_ed25519_keypair() catch SigningKeypair{}
+    testing.expect(kp_init.private_b64.len > 0, "generated seed keypair")
+    fs.write_text(".draw/signing.key", strings.format("{}\n", kp_init.private_b64)) catch {}
+    fs.write_text(".gitignore", ".draw/\n") catch {}
+    loaded_kp := ensure_signing_key("") catch SigningKeypair{}
+    testing.expect(loaded_kp.key_path == ".draw/signing.key", "legacy key loaded from .draw/signing.key")
+    testing.expect(loaded_kp.public_b64 == kp_init.public_b64, "loaded legacy key matches original public key")
+  }
+}

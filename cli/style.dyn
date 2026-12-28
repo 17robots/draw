@@ -1,41 +1,28 @@
-// Terminal styling (TTY-aware ANSI accents respecting NO_COLOR & TERM=dumb),
-// duration formatting, JSON output helpers, and Levenshtein command suggestion.
+// Terminal styling (delegated to kit/term.dyn & kit.did_you_mean),
+// duration/byte formatting, and JSON output helpers.
 
 use "core/strings"
-use "std/process"
-use "std/terminal"
+use kit "../deps/kit"
 
-const AnsiReset: str = "\x1b[0m"
-const AnsiBold: str = "\x1b[1m"
-const AnsiDim: str = "\x1b[2m"
-const AnsiRed: str = "\x1b[1;31m"
-const AnsiGreen: str = "\x1b[1;32m"
-const AnsiYellow: str = "\x1b[33m"
-const AnsiCyan: str = "\x1b[1;36m"
+const AnsiReset: str = kit.AnsiReset
+const AnsiBold: str = kit.AnsiBold
+const AnsiDim: str = kit.AnsiDim
+const AnsiRed: str = kit.AnsiBoldRed
+const AnsiGreen: str = kit.AnsiBoldGreen
+const AnsiYellow: str = kit.AnsiYellow
+const AnsiCyan: str = kit.AnsiCyan
 
-// Pure decision function so tests can verify NO_COLOR, TERM=dumb, and TTY handling directly.
+// Pure decision function delegated to `kit.use_color_from_env` so tests can verify NO_COLOR, TERM=dumb, and TTY handling directly.
 fn should_use_color(is_tty: bool, no_color: str, term: str) bool {
-  if !is_tty { return false }
-  if no_color.len > 0 { return false }
-  if term == "dumb" { return false }
-  return true
-}
-
-fn stream_uses_color(descriptor: isize) bool {
-  if !terminal.is_attached(descriptor) { return false }
-  region scratch(label: "draw.cli.color_env", limit: 16 * 1024) {
-    no_color := process.environment("NO_COLOR") catch ""
-    term := process.environment("TERM") catch ""
-    return should_use_color(true, no_color, term)
-  }
+  return kit.use_color_from_env(is_tty, no_color, "", term)
 }
 
 fn stdout_color() bool {
-  return stream_uses_color(1)
+  return kit.use_color(1)
 }
 
 fn stderr_color() bool {
-  return stream_uses_color(2)
+  return kit.use_color(2)
 }
 
 fn paint(enabled: bool, code: str, text: str) str in region {
@@ -60,11 +47,11 @@ fn out_cyan(text: str) str in region {
 }
 
 fn out_bold(text: str) str in region {
-  return paint(stdout_color(), AnsiBold, text)
+  return kit.bold(text, stdout_color())
 }
 
 fn out_dim(text: str) str in region {
-  return paint(stdout_color(), AnsiDim, text)
+  return kit.dim(text, stdout_color())
 }
 
 fn err_red(text: str) str in region {
@@ -79,9 +66,7 @@ fn err_yellow(text: str) str in region {
 fn format_duration_ms(ms: i64) str in region {
   v := ms
   if v < 0 { v = 0 }
-  if v < 1000 {
-    return strings.format("{}ms", v)
-  }
+  if v < 1000 { return strings.format("{}ms", v) }
   if v < 60000 {
     secs := v / 1000
     tenths := (v % 1000) / 100
@@ -159,60 +144,30 @@ fn push_json_kv_usize(b: *strings.Builder, comma: bool, key: str, val: usize) in
   strings.push_format(b, "{}", val)
 }
 
-fn ascii_lower(c: u8) u8 {
-  if c >= 'A' && c <= 'Z' { return c + 32 }
-  return c
+fn push_json_kv_u64(b: *strings.Builder, comma: bool, key: str, val: u64) in region {
+  push_json_key(b, comma, key)
+  strings.push_format(b, "{}", val)
 }
 
-// Case-insensitive Levenshtein edit distance for short CLI command names (<= 64 bytes).
-fn levenshtein_ascii_fold(a: str, b: str) usize {
-  if a.len == 0 { return b.len }
-  if b.len == 0 { return a.len }
-  if a.len > 64 || b.len > 64 { return 65 }
-
-  prev: [65]usize
-  curr: [65]usize
-  for j in 0..b.len + 1 {
-    prev[j] = j
+// Formats a byte count cleanly (e.g. `42 B`, `1.5 KiB`, `3.2 MiB`).
+fn format_human_bytes(n: u64) str in region {
+  if n < 1024 { return strings.format("{} B", n) }
+  if n < 1024 * 1024 {
+    whole := n / 1024
+    tenths := ((n % 1024) * 10) / 1024
+    return strings.format("{}.{} KiB", whole, tenths)
   }
-  for i in 0..a.len {
-    curr[0] = i + 1
-    ca := ascii_lower(a[i])
-    for j in 0..b.len {
-      cost: usize = 1
-      if ca == ascii_lower(b[j]) { cost = 0 }
-      del := prev[j + 1] + 1
-      ins := curr[j] + 1
-      sub := prev[j] + cost
-      best := del
-      if ins < best { best = ins }
-      if sub < best { best = sub }
-      curr[j + 1] = best
-    }
-    for j in 0..b.len + 1 {
-      prev[j] = curr[j]
-    }
+  if n < 1024 * 1024 * 1024 {
+    whole := n / (1024 * 1024)
+    tenths := ((n % (1024 * 1024)) * 10) / (1024 * 1024)
+    return strings.format("{}.{} MiB", whole, tenths)
   }
-  return prev[b.len]
+  whole := n / (1024 * 1024 * 1024)
+  tenths := ((n % (1024 * 1024 * 1024)) * 10) / (1024 * 1024 * 1024)
+  return strings.format("{}.{} GiB", whole, tenths)
 }
 
-// Finds the closest known command to `input`, or "" if no candidate is close enough.
+// Finds the closest known command or flag to `input`, or "" if no candidate is close enough.
 fn suggest_command(input: str, candidates: []const str) str {
-  if input.len == 0 || input.len > 64 { return "" }
-  max_dist: usize = 2
-  if input.len <= 2 {
-    max_dist = 1
-  } else if input.len >= 7 {
-    max_dist = 3
-  }
-  best_cmd: str = ""
-  best_dist: usize = max_dist + 1
-  for cand in candidates {
-    d := levenshtein_ascii_fold(input, cand)
-    if d < best_dist && d < cand.len {
-      best_dist = d
-      best_cmd = cand
-    }
-  }
-  return best_cmd
+  return kit.did_you_mean(input, candidates)
 }

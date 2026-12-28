@@ -483,10 +483,15 @@ pub fn os_package_purl(scan: *const PackageScan, p: *const OsPackage) str in reg
 /// by running a shell in it. The scan is incomplete (`complete == false`, `error` set) when no
 /// builder is available, the image cannot run here or has no shell (distroless, scratch), or the
 /// output was cut short.
-pub fn scan_live_oci_packages(image_tag: str, platform: str) PackageScan in region out {
+pub fn scan_live_oci_packages_with(engine: str, image_tag: str, platform: str) PackageScan in region out {
   if image_tag.len == 0 { return .{ error: "no image to scan" } }
   region scratch(label: "draw.oci.pkg_scan", limit: 80 * MiB, block: 64 * 1024) {
-    cli := detect_oci_runner(detect_oci_builder())
+    builder := detect_oci_builder()
+    if engine.len > 0 {
+      resolved := resolve_oci_builder(engine)
+      if resolved.len > 0 { builder = resolved }
+    }
+    cli := detect_oci_runner(builder)
     if cli.len == 0 {
       in out { return .{ error: "no OCI container runtime (podman or docker) found in PATH to scan the image" } }
     }
@@ -854,6 +859,23 @@ fn evaluate_recipe_sbom_policy(
   return strings.format("SBOM policy violated: {}", strings.join(pol.violations, "; "))
 }
 
+fn enforce_recipe_sbom_policy_with_scan_engine(
+  recipe: *const RecipeSpec,
+  engine: str,
+  image_tag: str,
+  platform: str,
+  allow_unenforced: bool,
+  warn: *str,
+  scan_out: *PackageScan,
+  scanned_out: *bool,
+) str in region {
+  if !sbom_policy_active(&recipe.sbom_policy) { return "" }
+  scan := scan_live_oci_packages_with(engine, image_tag, platform)
+  if scan_out != nil { scan_out.* = scan }
+  if scanned_out != nil { scanned_out.* = true }
+  return evaluate_recipe_sbom_policy(recipe, &scan, allow_unenforced, warn)
+}
+
 fn enforce_recipe_sbom_policy_with_scan(
   recipe: *const RecipeSpec,
   image_tag: str,
@@ -863,11 +885,11 @@ fn enforce_recipe_sbom_policy_with_scan(
   scan_out: *PackageScan,
   scanned_out: *bool,
 ) str in region {
-  if !sbom_policy_active(&recipe.sbom_policy) { return "" }
-  scan := scan_live_oci_packages(image_tag, platform)
-  if scan_out != nil { scan_out.* = scan }
-  if scanned_out != nil { scanned_out.* = true }
-  return evaluate_recipe_sbom_policy(recipe, &scan, allow_unenforced, warn)
+  return enforce_recipe_sbom_policy_with_scan_engine(recipe, "", image_tag, platform, allow_unenforced, warn, scan_out, scanned_out)
+}
+
+pub fn scan_live_oci_packages(image_tag: str, platform: str) PackageScan in region out {
+  return scan_live_oci_packages_with("", image_tag, platform)
 }
 
 pub struct PruneResult {

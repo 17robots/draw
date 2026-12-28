@@ -8,9 +8,11 @@ use "core/slice"
 use atomic "core/sync/atomic"
 use json "core/encoding/json"
 use "core/strings"
+use "std/console"
 use "std/fs"
 use "std/process"
 use "std/sync"
+use "std/terminal"
 use "std/time"
 use kit "../deps/kit"
 
@@ -64,6 +66,13 @@ pub struct BuildOptions {
   build_timeout_secs: i64,
   /// Stream builder stdout/stderr directly to the terminal instead of buffering silently.
   verbose: bool,
+  /// Suppress live TTY build progress (set by `--quiet`/`-q` and `--json`).
+  quiet: bool,
+  /// Skip the live-container SBOM package scan and SBOM file generation when no SBOM policy or
+  /// signing is active (fast inner-loop dev builds via `--no-sbom`).
+  no_sbom: bool,
+  /// Explicit OCI engine override (`podman`, `docker`, or `buildah`; CLI `--engine`).
+  engine: str,
   /// Internal: the built OCI image was pushed remotely and never loaded locally (buildx multi-arch
   /// or cache push, or `ssh://`), so `finalize_build` must never scan a stale local image.
   image_not_local: bool,
@@ -694,7 +703,36 @@ struct OciBuilderCache {
 
 oci_builder_cache: sync.Locked<OciBuilderCache>
 
-pub fn detect_oci_builder() str in region out {
+pub fn is_valid_oci_engine(name: str) bool {
+  return name == "podman" || name == "docker" || name == "buildah"
+}
+
+/// Resolves the OCI builder binary path. Precedence:
+/// 1. Explicit `engine_override` (`--engine <podman|docker|buildah>`)
+/// 2. `DRAW_BUILDER` environment variable
+/// 3. Cached PATH auto-detection (`podman`, then `docker`, then `buildah`).
+pub fn resolve_oci_builder(engine_override: str) str in region out {
+  pref := strings.trim(engine_override)
+  if pref.len == 0 {
+    region env_mem(label: "draw.oci.builder_env", limit: 16 * 1024) {
+      env_val := strings.trim(kit.env_or("DRAW_BUILDER", ""))
+      if env_val.len > 0 {
+        in out { pref = #clone(env_val) }
+      }
+    }
+  }
+  if pref.len > 0 {
+    if strings.contains(pref, "/") {
+      if fs.exists(pref) { return #clone(pref) }
+      return ""
+    }
+    region scratch(label: "draw.oci.find_engine", limit: 64 * 1024, block: 16 * 1024) {
+      found := process.find_executable(pref) catch ""
+      if found.len == 0 { return "" }
+      in out { return #clone(found) }
+    }
+  }
+
   local: [512]u8
   hit := false
   n: usize = 0
@@ -739,6 +777,10 @@ pub fn detect_oci_builder() str in region out {
       return #clone(found)
     }
   }
+}
+
+pub fn detect_oci_builder() str in region out {
+  return resolve_oci_builder("")
 }
 
 // Safe environment allowlist for subprocesses (`podman`, `docker`, `buildah`, `ssh`, `qemu-*`).
@@ -927,10 +969,116 @@ fn oci_tag_local(cli: str, src_tag: str, dst_tag: str) {
   }
 }
 
-// Runs a subprocess, either streaming live stdout/stderr when `verbose` is true or capturing
-// up to 8 MiB stdout / 4 MiB stderr inside an isolated scratch region when quiet so successful
-// builds retain zero capture bytes in `out`.
-fn run_build_subprocess(cli: str, args: []const str, env: []const str, timeout_s: i64, verbose: bool, err_out: *str) bool in region out {
+/// Extracts a concise step-progress header from a single builder output line
+/// (Podman/Buildah `STEP ...` / `[1/2] STEP ...` / `COMMIT ...`, Docker classic `Step N/M : ...`,
+/// or BuildKit `#N [...]` / `#N exporting ...` / `#N CACHED` / `#N DONE ...`), or "" for noisy lines.
+pub fn extract_build_progress_line(raw: str) str {
+  t := strings.trim(raw)
+  if t.len == 0 { return "" }
+  if strings.starts_with(t, "STEP ") || strings.starts_with(t, "COMMIT ") { return t }
+  if strings.starts_with(t, "[") && strings.contains(t, "] STEP ") { return t }
+  if strings.starts_with(t, "Step ") && strings.contains(t, " : ") { return t }
+  if t[0] == '#' && t.len >= 4 {
+    i: usize = 1
+    for i < t.len && t[i] >= '0' && t[i] <= '9' { i += 1 }
+    if i > 1 && i + 1 < t.len && t[i] == ' ' {
+      rest := t[i + 1..]
+      if strings.starts_with(rest, "[") || strings.starts_with(rest, "exporting ") || strings.starts_with(rest, "writing ") || strings.starts_with(rest, "naming ") || strings.starts_with(rest, "pushing ") || strings.starts_with(rest, "CACHED") || strings.starts_with(rest, "DONE") {
+        return t
+      }
+    }
+  }
+  return ""
+}
+
+fn format_progress_line(elapsed_s: i64, step: str) str in region {
+  secs := elapsed_s
+  if secs < 0 { secs = 0 }
+  clipped := step
+  max_w: usize = 96
+  if clipped.len > max_w {
+    clipped = strings.format("{}...", clipped[..max_w - 3])
+  }
+  if secs < 60 { return strings.format("\r\x1b[2K  [{}s] {}", secs, clipped) }
+  return strings.format("\r\x1b[2K  [{}m{}s] {}", secs / 60, secs % 60, clipped)
+}
+
+fn close_pipe_handle(h: *isize) {
+  if h.* >= 0 {
+    process.close_pipe(h.*)
+    h.* = -1
+  }
+}
+
+fn close_pipe_all(p: *process.Pipe) {
+  close_pipe_handle(&p.input)
+  close_pipe_handle(&p.output)
+}
+fn push_bounded(b: *strings.Builder, chunk: []const u8, limit: usize) in region {
+  cur := strings.len(b)
+  if cur >= limit || chunk.len == 0 { return }
+  take := chunk.len
+  if limit - cur < take { take = limit - cur }
+  strings.push_bytes(b, chunk[..take])
+}
+
+fn process_progress_chunk(
+  chunk: []const u8,
+  line_b: *strings.Builder,
+  step_buf: []u8,
+  step_len: *usize,
+  t_start: time.Instant,
+  last_draw_s: *i64,
+  drew_tty: *bool,
+  on_progress: fn(step: str, elapsed_s: i64),
+) in region {
+  for ch in chunk {
+    if ch == '\n' || ch == '\r' {
+      line := strings.text(line_b)
+      if line.len > 0 {
+        prog := extract_build_progress_line(line)
+        if prog.len > 0 {
+          n := prog.len
+          if n > step_buf.len { n = step_buf.len }
+          _ = slice.copy(step_buf[..n], prog[..n])
+          step_len.* = n
+          cur_s := time.since(t_start) / time.Second
+          if cur_s < 0 { cur_s = 0 }
+          cur_step := strings.from_bytes(step_buf[..n])
+          if on_progress != nil {
+            on_progress(cur_step, cur_s)
+          } else {
+            region draw_mem(label: "draw.oci.tty_line", limit: 16 * 1024) {
+              console.eprint("{}", format_progress_line(cur_s, cur_step))
+            }
+            drew_tty.* = true
+          }
+          last_draw_s.* = cur_s
+        }
+        strings.clear(line_b)
+      }
+    } else if strings.len(line_b) < 2048 {
+      strings.push_byte(line_b, ch)
+    }
+  }
+}
+
+// Runs a build subprocess:
+// - `verbose`: streams raw stdout/stderr directly to the terminal.
+// - `show_progress`: reads stdout/stderr pipes incrementally, rendering concise live step
+//   progress lines + elapsed timer on stderr (or `on_progress` in tests) while still capturing
+//   the complete log so failures print full diagnostics.
+// - otherwise: captures stdout/stderr quietly inside an isolated scratch region.
+fn run_build_subprocess_ex(
+  cli: str,
+  args: []const str,
+  env: []const str,
+  timeout_s: i64,
+  verbose: bool,
+  show_progress: bool,
+  on_progress: fn(step: str, elapsed_s: i64),
+  err_out: *str,
+) bool in region out {
   timeout_ns := timeout_s * time.Second
   if verbose {
     child := process.spawn(cli, args, .{ environment: env, group: true }) catch {
@@ -959,6 +1107,162 @@ fn run_build_subprocess(cli: str, args: []const str, env: []const str, timeout_s
       time.sleep(50 * time.Millisecond)
     }
   }
+  if show_progress {
+    region scratch(label: "draw.oci.build_tty", limit: 32 * MiB, block: 64 * 1024) {
+      stdout_p := process.open_pipe(.{ nonblocking_input: true }) catch {
+        in out { err_out.* = "failed to open stdout pipe for OCI build tool" }
+        return false
+      }
+      defer close_pipe_all(&stdout_p)
+      stderr_p := process.open_pipe(.{ nonblocking_input: true }) catch {
+        in out { err_out.* = "failed to open stderr pipe for OCI build tool" }
+        return false
+      }
+      defer close_pipe_all(&stderr_p)
+      child := process.spawn(
+        cli,
+        args,
+        .{
+          output: process.redirect(stdout_p.output),
+          error: process.redirect(stderr_p.output),
+          environment: env,
+          group: true,
+        },
+      ) catch {
+        in out { err_out.* = "failed to invoke OCI build tool" }
+        return false
+      }
+      close_pipe_handle(&stdout_p.output)
+      close_pipe_handle(&stderr_p.output)
+      defer process.close(child)
+
+      out_cap := strings.make_builder(4096)
+      err_cap := strings.make_builder(4096)
+      out_line := strings.make_builder(256)
+      err_line := strings.make_builder(256)
+      step_buf: [256]u8
+      init_step := "building image..."
+      _ = slice.copy(step_buf[..init_step.len], init_step)
+      step_len: usize = init_step.len
+      t_start := time.monotonic_now()
+      deadline := time.deadline_after(timeout_ns)
+      last_draw_s: i64 = -1
+      drew_tty := false
+      out_end := false
+      err_end := false
+      exited := process.Exit{}
+      timed_out := false
+      buf: [16384]u8
+
+      for {
+        got_data := false
+        if !out_end {
+          got_n := true
+          n: usize = 0
+          for _ in 0..1 {
+            n = process.read_pipe(stdout_p.input, buf[..]) catch err {
+              got_n = false
+              case err {
+                .WouldBlock => {}
+                _ => { out_end = true }
+              }
+              break
+            }
+          }
+          if got_n {
+            if n == 0 {
+              out_end = true
+            } else {
+              got_data = true
+              push_bounded(&out_cap, buf[..n], 8 * MiB)
+              process_progress_chunk(buf[..n], &out_line, step_buf[..], &step_len, t_start, &last_draw_s, &drew_tty, on_progress)
+            }
+          }
+        }
+        if !err_end {
+          got_n := true
+          n: usize = 0
+          for _ in 0..1 {
+            n = process.read_pipe(stderr_p.input, buf[..]) catch err {
+              got_n = false
+              case err {
+                .WouldBlock => {}
+                _ => { err_end = true }
+              }
+              break
+            }
+          }
+          if got_n {
+            if n == 0 {
+              err_end = true
+            } else {
+              got_data = true
+              push_bounded(&err_cap, buf[..n], 4 * MiB)
+              process_progress_chunk(buf[..n], &err_line, step_buf[..], &step_len, t_start, &last_draw_s, &drew_tty, on_progress)
+            }
+          }
+        }
+        if child.active {
+          ex := process.wait(child, true) catch exited
+          if ex.finished { exited = ex }
+        }
+        if out_end && err_end && !child.active { break }
+        if time.deadline_expired(&deadline) {
+          process.terminate_tree(child) catch {}
+          timed_out = true
+          break
+        }
+        cur_s := time.since(t_start) / time.Second
+        if cur_s >= 1 && cur_s > last_draw_s {
+          cur_step := strings.from_bytes(step_buf[..step_len])
+          if on_progress != nil {
+            on_progress(cur_step, cur_s)
+          } else {
+            region draw_mem(label: "draw.oci.tty_tick", limit: 16 * 1024) {
+              console.eprint("{}", format_progress_line(cur_s, cur_step))
+            }
+            drew_tty = true
+          }
+          last_draw_s = cur_s
+        }
+        if !got_data {
+          time.sleep(25 * time.Millisecond)
+        }
+      }
+
+      // Flush any trailing unterminated line fragments
+      if strings.len(&out_line) > 0 {
+        nl_b: [1]u8 = ['\n']
+        process_progress_chunk(nl_b[..], &out_line, step_buf[..], &step_len, t_start, &last_draw_s, &drew_tty, on_progress)
+      }
+      if strings.len(&err_line) > 0 {
+        nl_b: [1]u8 = ['\n']
+        process_progress_chunk(nl_b[..], &err_line, step_buf[..], &step_len, t_start, &last_draw_s, &drew_tty, on_progress)
+      }
+      if drew_tty {
+        console.eprint("\r\x1b[2K")
+      }
+      if timed_out {
+        in out { err_out.* = strings.format("timed out after {}s", timeout_s) }
+        return false
+      }
+      if !exited.finished || exited.code != 0 {
+        err_text := strings.trim(strings.text(&err_cap))
+        out_text := strings.trim(strings.text(&out_cap))
+        in out {
+          if out_text.len > 0 && err_text.len > 0 {
+            err_out.* = strings.format("{}\n{}", out_text, err_text)
+          } else if err_text.len > 0 {
+            err_out.* = #clone(err_text)
+          } else {
+            err_out.* = #clone(out_text)
+          }
+        }
+        return false
+      }
+    }
+    return true
+  }
   region scratch(label: "draw.oci.build_proc", limit: 16 * MiB, block: 64 * 1024) {
     cap := process.capture_text(
       cli,
@@ -982,6 +1286,250 @@ fn run_build_subprocess(cli: str, args: []const str, env: []const str, timeout_s
     }
   }
   return true
+}
+
+/// Formats the stage 2 build progress detail (naming all target platforms when multi-arch).
+pub fn format_oci_build_stage_detail(plats: []const str, primary_tag: str) str in region {
+  if plats.len > 1 {
+    return strings.format("Building {} in parallel...", strings.join(plats, ", "))
+  }
+  if plats.len == 1 { return strings.format("Building {} ({})...", primary_tag, plats[0]) }
+  return strings.format("Building {}...", primary_tag)
+}
+
+/// Formats an elapsed duration in nanoseconds for concise build stage completion output.
+pub fn format_oci_elapsed(ns: i64) str in region {
+  ms := ns / time.Millisecond
+  if ms < 0 { ms = 0 }
+  if ms < 1000 { return strings.format("{}ms", ms) }
+  if ms < 60000 { return strings.format("{}.{}s", ms / 1000, (ms % 1000) / 100) }
+  return strings.format("{}m{}s", ms / 60000, (ms % 60000) / 1000)
+}
+
+fn emit_oci_stage(prog: *kit.Progress, step: usize, detail: str, opts: *const BuildOptions, newline_on_tty: bool) {
+  if opts.quiet { return }
+  kit.progress_update(prog, step, detail)
+  if newline_on_tty && prog.interactive {
+    console.eprintln("")
+  }
+}
+
+fn clear_oci_progress_on_error(prog: *const kit.Progress, opts: *const BuildOptions) {
+  if !opts.quiet && prog.interactive {
+    console.eprint("\r\x1b[2K")
+  }
+}
+
+fn emit_labeled_line(lock: *sync.Locked<u8>, label: str, line: str, use_stage_style: bool) {
+  if lock != nil {
+    _ = sync.acquire(lock)
+    defer sync.release(lock)
+    if use_stage_style {
+      kit.print_stage(label, line)
+    } else {
+      console.eprintln("[{}] {}", label, line)
+    }
+    return
+  }
+  if use_stage_style {
+    kit.print_stage(label, line)
+  } else {
+    console.eprintln("[{}] {}", label, line)
+  }
+}
+
+fn process_labeled_chunk(
+  chunk: []const u8,
+  line_b: *strings.Builder,
+  label: str,
+  stream_all: bool,
+  log_lock: *sync.Locked<u8>,
+  on_line: fn(label: str, line: str),
+) in region {
+  for ch in chunk {
+    if ch == '\n' || ch == '\r' {
+      raw_line := strings.text(line_b)
+      if raw_line.len > 0 {
+        out_line: str = ""
+        if stream_all {
+          out_line = raw_line
+        } else {
+          out_line = extract_build_progress_line(raw_line)
+        }
+        if out_line.len > 0 {
+          if on_line != nil {
+            if log_lock != nil {
+              _ = sync.acquire(log_lock)
+              on_line(label, out_line)
+              sync.release(log_lock)
+            } else {
+              on_line(label, out_line)
+            }
+          } else {
+            emit_labeled_line(log_lock, label, out_line, !stream_all)
+          }
+        }
+        strings.clear(line_b)
+      }
+    } else if strings.len(line_b) < 2048 {
+      strings.push_byte(line_b, ch)
+    }
+  }
+}
+
+// Runs a build subprocess for a concurrent platform worker, prefixing streamed lines with `label`
+// under `log_lock` so parallel multi-arch builds stay parallel even under `-v` / live progress.
+fn run_build_subprocess_labeled(
+  cli: str,
+  args: []const str,
+  env: []const str,
+  timeout_s: i64,
+  verbose: bool,
+  quiet: bool,
+  label: str,
+  log_lock: *sync.Locked<u8>,
+  on_line: fn(label: str, line: str),
+  err_out: *str,
+) bool in region out {
+  if quiet && !verbose && on_line == nil {
+    return run_build_subprocess_ex(cli, args, env, timeout_s, false, false, nil, err_out)
+  }
+  timeout_ns := timeout_s * time.Second
+  region scratch(label: "draw.oci.build_labeled", limit: 32 * MiB, block: 64 * 1024) {
+    stdout_p := process.open_pipe(.{ nonblocking_input: true }) catch {
+      in out { err_out.* = "failed to open stdout pipe for OCI build tool" }
+      return false
+    }
+    defer close_pipe_all(&stdout_p)
+    stderr_p := process.open_pipe(.{ nonblocking_input: true }) catch {
+      in out { err_out.* = "failed to open stderr pipe for OCI build tool" }
+      return false
+    }
+    defer close_pipe_all(&stderr_p)
+    child := process.spawn(
+      cli,
+      args,
+      .{
+        output: process.redirect(stdout_p.output),
+        error: process.redirect(stderr_p.output),
+        environment: env,
+        group: true,
+      },
+    ) catch {
+      in out { err_out.* = "failed to invoke OCI build tool" }
+      return false
+    }
+    close_pipe_handle(&stdout_p.output)
+    close_pipe_handle(&stderr_p.output)
+    defer process.close(child)
+
+    out_cap := strings.make_builder(4096)
+    err_cap := strings.make_builder(4096)
+    out_line := strings.make_builder(256)
+    err_line := strings.make_builder(256)
+    deadline := time.deadline_after(timeout_ns)
+    out_end := false
+    err_end := false
+    exited := process.Exit{}
+    timed_out := false
+    buf: [16384]u8
+
+    for {
+      got_data := false
+      if !out_end {
+        got_n := true
+        n: usize = 0
+        for _ in 0..1 {
+          n = process.read_pipe(stdout_p.input, buf[..]) catch err {
+            got_n = false
+            case err {
+              .WouldBlock => {}
+              _ => { out_end = true }
+            }
+            break
+          }
+        }
+        if got_n {
+          if n == 0 {
+            out_end = true
+          } else {
+            got_data = true
+            push_bounded(&out_cap, buf[..n], 8 * MiB)
+            process_labeled_chunk(buf[..n], &out_line, label, verbose, log_lock, on_line)
+          }
+        }
+      }
+      if !err_end {
+        got_n := true
+        n: usize = 0
+        for _ in 0..1 {
+          n = process.read_pipe(stderr_p.input, buf[..]) catch err {
+            got_n = false
+            case err {
+              .WouldBlock => {}
+              _ => { err_end = true }
+            }
+            break
+          }
+        }
+        if got_n {
+          if n == 0 {
+            err_end = true
+          } else {
+            got_data = true
+            push_bounded(&err_cap, buf[..n], 4 * MiB)
+            process_labeled_chunk(buf[..n], &err_line, label, verbose, log_lock, on_line)
+          }
+        }
+      }
+      if child.active {
+        ex := process.wait(child, true) catch exited
+        if ex.finished { exited = ex }
+      }
+      if out_end && err_end && !child.active { break }
+      if time.deadline_expired(&deadline) {
+        process.terminate_tree(child) catch {}
+        timed_out = true
+        break
+      }
+      if !got_data {
+        time.sleep(25 * time.Millisecond)
+      }
+    }
+
+    if strings.len(&out_line) > 0 {
+      nl_b: [1]u8 = ['\n']
+      process_labeled_chunk(nl_b[..], &out_line, label, verbose, log_lock, on_line)
+    }
+    if strings.len(&err_line) > 0 {
+      nl_b: [1]u8 = ['\n']
+      process_labeled_chunk(nl_b[..], &err_line, label, verbose, log_lock, on_line)
+    }
+    if timed_out {
+      in out { err_out.* = strings.format("timed out after {}s", timeout_s) }
+      return false
+    }
+    if !exited.finished || exited.code != 0 {
+      err_text := strings.trim(strings.text(&err_cap))
+      out_text := strings.trim(strings.text(&out_cap))
+      in out {
+        if out_text.len > 0 && err_text.len > 0 {
+          err_out.* = strings.format("{}\n{}", out_text, err_text)
+        } else if err_text.len > 0 {
+          err_out.* = #clone(err_text)
+        } else {
+          err_out.* = #clone(out_text)
+        }
+      }
+      return false
+    }
+  }
+  return true
+}
+
+fn run_build_subprocess(cli: str, args: []const str, env: []const str, timeout_s: i64, verbose: bool, quiet: bool, err_out: *str) bool in region out {
+  show_progress := !verbose && !quiet && terminal.is_attached(2)
+  return run_build_subprocess_ex(cli, args, env, timeout_s, verbose, show_progress, nil, err_out)
 }
 
 /// The repository part of an image reference: `registry/repo:tag` and `registry/repo@sha256:...`
@@ -1461,8 +2009,9 @@ fn enforce_image_gates_ex(
 ) str in region out {
   if !recipe_has_gates(recipe) { return "" }
   has_sbom_pol := sbom_policy_active(&recipe.sbom_policy)
+  skip_sbom := opts.no_sbom && !build_signs(recipe, opts) && !has_sbom_pol
   if !multi {
-    want_sbom := has_sbom_pol || scan_out != nil
+    want_sbom := has_sbom_pol || (!skip_sbom && scan_out != nil)
     batch := run_image_inspection_batch(cli, tag, "", recipe.verify, want_sbom)
     if recipe.verify.len > 0 && !batch.verify_ok { return batch.verify_err }
     if want_sbom {
@@ -1476,7 +2025,7 @@ fn enforce_image_gates_ex(
   }
   for p in plats {
     region plat_mem(label: "draw.oci.gate_plat", limit: 32 * MiB, block: 64 * 1024) {
-      need_scan := has_sbom_pol || (scan_out != nil && scanned_out != nil && !scanned_out.*)
+      need_scan := has_sbom_pol || (!skip_sbom && scan_out != nil && scanned_out != nil && !scanned_out.*)
       batch := run_image_inspection_batch(cli, tag, p, recipe.verify, need_scan)
       if !batch.probed {
         if !opts.allow_unenforced_policy {
@@ -1536,6 +2085,8 @@ nocopy struct ArchBuildPool {
   ignore_file: str,
   build_env: []const str,
   timeout_s: i64,
+  log_lock: *sync.Locked<u8>,
+  on_line: fn(label: str, line: str),
   next: atomic.AtomicUsize,
 }
 
@@ -1551,9 +2102,28 @@ fn arch_build_worker(ctx: *ArchBuildWorkerCtx) {
     idx := atomic.fetch_add_usize(&p.next, 1, atomic.AcqRel)
     if idx >= p.plats.len { break }
     region scratch(label: "draw.oci.arch_step", limit: 32 * MiB, block: 64 * 1024) {
-      bargs := build_oci_command_args_ex(p.cli, p.cf_path, p.recipe, p.opts, p.plats[idx], "", p.iid_files[idx], p.ignore_file)
+      plat := p.plats[idx]
+      bargs := build_oci_command_args_ex(p.cli, p.cf_path, p.recipe, p.opts, plat, "", p.iid_files[idx], p.ignore_file)
       berr: str = ""
-      ok := run_build_subprocess(p.cli, bargs, p.build_env, p.timeout_s, false, &berr)
+      ok := run_build_subprocess_labeled(
+        p.cli,
+        bargs,
+        p.build_env,
+        p.timeout_s,
+        p.opts.verbose,
+        p.opts.quiet,
+        plat,
+        p.log_lock,
+        p.on_line,
+        &berr,
+      )
+      if !p.opts.quiet && p.on_line == nil {
+        if ok {
+          emit_labeled_line(p.log_lock, plat, "built", true)
+        } else {
+          emit_labeled_line(p.log_lock, plat, "failed", true)
+        }
+      }
       in out.mem {
         if ok {
           #push(&out.results, .{ plat_idx: idx, ok: true, error: "" })
@@ -1567,7 +2137,8 @@ fn arch_build_worker(ctx: *ArchBuildWorkerCtx) {
 
 // Builds all `plats` concurrently into isolated image IDs (`--iidfile`) with a single prewritten
 // ignorefile, then assembles the OCI manifest list sequentially in deterministic `plats` order
-// so Podman/Buildah never race on concurrent manifest-list mutations.
+// so Podman/Buildah never race on concurrent manifest-list mutations. Parallelism is preserved
+// even under `-v` / live progress by prefixing each worker's lines with `[<platform>]`.
 fn build_podman_multi_arch(
   cli: str,
   cf_path: str,
@@ -1580,8 +2151,7 @@ fn build_podman_multi_arch(
   timeout_s: i64,
 ) str in region out {
   ig_path := write_podman_ignore_file(recipe, opts)
-  // When verbose streaming is requested, run sequentially so terminal build logs stay readable.
-  if opts.verbose || plats.len <= 1 {
+  if plats.len <= 1 {
     empty_cap := process.Captured{}
     _ = process.capture(
       cli,
@@ -1604,7 +2174,7 @@ fn build_podman_multi_arch(
       region scratch(label: "draw.oci.arch_step", limit: 32 * MiB, block: 64 * 1024) {
         bargs := build_oci_command_args_ex(cli, cf_path, recipe, opts, p, primary_tag, "", ig_path)
         berr: str = ""
-        if !run_build_subprocess(cli, bargs, build_env, timeout_s, opts.verbose, &berr) {
+        if !run_build_subprocess(cli, bargs, build_env, timeout_s, opts.verbose, opts.quiet, &berr) {
           in out {
             return strings.format("OCI multi-arch build ({}) failed: {}", p, #clone(berr))
           }
@@ -1633,6 +2203,7 @@ fn build_podman_multi_arch(
   }
 
   build_err: str = ""
+  log_lock := sync.locked<u8>(0)
   region wave_mem(label: "draw.oci.multi_arch", limit: 16 * MiB, block: 64 * 1024) {
     pool := #alloc(ArchBuildPool)
     pool.* = .{
@@ -1645,6 +2216,8 @@ fn build_podman_multi_arch(
       ignore_file: ig_path,
       build_env: build_env,
       timeout_s: timeout_s,
+      log_lock: &log_lock,
+      on_line: nil,
       next: atomic.atomic_usize(0),
     }
     n_workers: usize = MaxMultiArchWorkers
@@ -1766,8 +2339,13 @@ pub fn build_oci_recipe(recipe: *const RecipeSpec, opts_in: *const BuildOptions)
   strings.push(&cf_b, "\"\n")
   cf_text := strings.text(&cf_b)
 
-  cli := detect_oci_builder()
+  cli := resolve_oci_builder(opts.engine)
   if cli.len == 0 {
+    req := opts.engine
+    if req.len == 0 { req = kit.env_or("DRAW_BUILDER", "") }
+    if req.len > 0 {
+      return .{ ok: false, error: strings.format("requested OCI builder '{}' not found in PATH", req) }
+    }
     return .{ ok: false, error: "no OCI builder found in PATH (install podman, docker, or buildah)" }
   }
   is_docker := strings.ends_with(cli, "docker")
@@ -1825,7 +2403,7 @@ pub fn build_oci_recipe(recipe: *const RecipeSpec, opts_in: *const BuildOptions)
       }
       cached_scan := PackageScan{}
       has_scan := false
-      gate := enforce_recipe_sbom_policy_with_scan(recipe, primary_tag, "", opts.allow_unenforced_policy, &warning, &cached_scan, &has_scan)
+      gate := enforce_recipe_sbom_policy_with_scan_engine(recipe, opts.engine, primary_tag, "", opts.allow_unenforced_policy, &warning, &cached_scan, &has_scan)
       if gate.len > 0 { return .{ ok: false, target: "oci", primary_tag: primary_tag, error: gate } }
       res.warning = warning
       if recipe.push || opts.force_push {
@@ -1844,16 +2422,30 @@ pub fn build_oci_recipe(recipe: *const RecipeSpec, opts_in: *const BuildOptions)
     }
   }
 
+  t_build := time.monotonic_now()
+  prog := kit.progress_start("draw build", 3)
+  emit_oci_stage(&prog, 1, "Rendering Containerfile", opts, false)
+
   fs.make_directory_all(".draw") catch {}
   cf_path := strings.format(".draw/{}.Containerfile", stem)
   fs.write_text(cf_path, cf_text) catch {
+    clear_oci_progress_on_error(&prog, opts)
     return .{ ok: false, error: strings.format("failed to write generated Containerfile '{}'", cf_path) }
   }
 
+  build_detail := format_oci_build_stage_detail(plats, primary_tag)
   if is_remote {
+    emit_oci_stage(&prog, 2, build_detail, opts, opts.verbose)
     opts.image_not_local = true
     rres := build_oci_remote_ssh(recipe, opts, cf_path, emit_path, tags, plats, ctx_hash)
     rres.warning = join_warning(warning, rres.warning)
+    if rres.ok {
+      if !opts.quiet {
+        kit.progress_done(&prog, strings.format("Done ({})", format_oci_elapsed(time.since(t_build))))
+      }
+    } else {
+      clear_oci_progress_on_error(&prog, opts)
+    }
     return rres
   }
 
@@ -1868,6 +2460,7 @@ pub fn build_oci_recipe(recipe: *const RecipeSpec, opts_in: *const BuildOptions)
     }
   }
 
+  emit_oci_stage(&prog, 2, build_detail, opts, opts.verbose || (is_multi_arch && !is_docker))
   timeout_s := effective_build_timeout_secs(opts)
   region env_sec(label: "draw.oci.build_env", limit: 64 * 1024, zero_on_exit: true) {
     build_env := inherit_env_for_opts(opts)
@@ -1876,7 +2469,10 @@ pub fn build_oci_recipe(recipe: *const RecipeSpec, opts_in: *const BuildOptions)
         // Podman / Buildah native OCI manifest list build across all target platforms (built in parallel,
         // then assembled into the manifest list sequentially in deterministic platform order).
         merr := build_podman_multi_arch(cli, cf_path, recipe, opts, stem, primary_tag, plats, build_env, timeout_s)
-        if merr.len > 0 { return .{ ok: false, error: merr } }
+        if merr.len > 0 {
+          clear_oci_progress_on_error(&prog, opts)
+          return .{ ok: false, error: merr }
+        }
         if !(recipe.push || opts.force_push) {
           for ti in 1..tags.len {
             oci_tag_local(cli, primary_tag, tags[ti])
@@ -1885,13 +2481,22 @@ pub fn build_oci_recipe(recipe: *const RecipeSpec, opts_in: *const BuildOptions)
       } else {
         bargs := build_oci_command_args(cli, cf_path, recipe, opts, "", "")
         berr: str = ""
-        if !run_build_subprocess(cli, bargs, build_env, timeout_s, opts.verbose, &berr) {
+        if !run_build_subprocess(cli, bargs, build_env, timeout_s, opts.verbose, opts.quiet, &berr) {
+          clear_oci_progress_on_error(&prog, opts)
           return .{ ok: false, error: strings.format("OCI build failed: {}", berr) }
         }
         already_pushed = pushes_unloaded
       }
     }
   }
+
+  stage3_detail: str = "Tagging & digest"
+  if recipe.push || opts.force_push {
+    stage3_detail = "Pushing, tagging & digest"
+  } else if recipe_has_gates(recipe) {
+    stage3_detail = "Verifying, tagging & digest"
+  }
+  emit_oci_stage(&prog, 3, stage3_detail, opts, false)
 
   img_id := ""
   if !already_pushed {
@@ -1908,7 +2513,10 @@ pub fn build_oci_recipe(recipe: *const RecipeSpec, opts_in: *const BuildOptions)
   has_built_scan := false
   if !(is_docker && is_multi_arch) && !pushes_unloaded {
     gate := enforce_image_gates_ex(cli, recipe, opts, primary_tag, plats, is_multi_arch, &warning, &built_scan, &has_built_scan)
-    if gate.len > 0 { return .{ ok: false, target: "oci", primary_tag: primary_tag, error: gate } }
+    if gate.len > 0 {
+      clear_oci_progress_on_error(&prog, opts)
+      return .{ ok: false, target: "oci", primary_tag: primary_tag, error: gate }
+    }
   }
 
   res := BuildResult{
@@ -1937,6 +2545,7 @@ pub fn build_oci_recipe(recipe: *const RecipeSpec, opts_in: *const BuildOptions)
   } else if recipe.push || opts.force_push {
     pushed_digest: str = ""
     if !push_oci_tags(cli, recipe, opts, stem, tags, is_multi_arch && !is_docker, &pushed_digest, &res.error) {
+      clear_oci_progress_on_error(&prog, opts)
       res.ok = false
       return res
     }
@@ -1945,8 +2554,20 @@ pub fn build_oci_recipe(recipe: *const RecipeSpec, opts_in: *const BuildOptions)
     res.digest_pullable = pushed_digest.len > 0
   }
   if res.image_digest.len == 0 && !res.pushed { res.image_digest = resolve_local_image_digest_src(cli, primary_tag, &res.digest_pullable) }
-  if has_built_scan { return finalize_build_with_scan(recipe, opts, res, &built_scan) }
-  return finalize_build(recipe, opts, res)
+  final_res := BuildResult{}
+  if has_built_scan {
+    final_res = finalize_build_with_scan(recipe, opts, res, &built_scan)
+  } else {
+    final_res = finalize_build(recipe, opts, res)
+  }
+  if final_res.ok {
+    if !opts.quiet {
+      kit.progress_done(&prog, strings.format("Done ({})", format_oci_elapsed(time.since(t_build))))
+    }
+  } else {
+    clear_oci_progress_on_error(&prog, opts)
+  }
+  return final_res
 }
 
 /// Runs all of the recipe's `verify` checks in `image_tag` (for `platform`, or the host's when "")
@@ -2304,30 +2925,33 @@ fn finalize_build_with_scan(recipe: *const RecipeSpec, opts: *const BuildOptions
     res.emitted_dcf_path = emit_path
   }
   will_sign := build_signs(recipe, opts)
+  skip_sbom := opts.no_sbom && !will_sign && !sbom_policy_active(&recipe.sbom_policy)
   existing_sbom := strings.format(".draw/{}.sbom.json", stem)
   // On a cache HIT where the regular SPDX SBOM on disk matches this exact artifact
   // (tag + recipe_hash + context_hash + digest), reuse it directly — including when `--sign`
   // is set — avoiding a redundant container boot to re-scan the unchanged image.
   sbom_sha: str = ""
-  reuse_cached_sbom := false
-  if res.cached && pre_scan == nil {
-    sha_ptr: *str = nil
-    if will_sign { sha_ptr = &sbom_sha }
-    reuse_cached_sbom = try_reuse_cached_sbom(existing_sbom, &res, sha_ptr)
-  }
-  if reuse_cached_sbom {
-    res.sbom_path = existing_sbom
-  } else {
-    scan := PackageScan{}
-    if pre_scan != nil {
-      scan = pre_scan.*
-    } else if is_oci && !opts.image_not_local && res.primary_tag.len > 0 && !strings.starts_with(opts.remote_builder, "ssh://") {
-      scan = scan_live_oci_packages(res.primary_tag, "")
+  if !skip_sbom {
+    reuse_cached_sbom := false
+    if res.cached && pre_scan == nil {
+      sha_ptr: *str = nil
+      if will_sign { sha_ptr = &sbom_sha }
+      reuse_cached_sbom = try_reuse_cached_sbom(existing_sbom, &res, sha_ptr)
     }
-    if will_sign {
-      res.sbom_path = write_sbom_as_with_sha(recipe, stem, &res, &scan, &sbom_sha)
+    if reuse_cached_sbom {
+      res.sbom_path = existing_sbom
     } else {
-      res.sbom_path = write_sbom_as(recipe, stem, &res, &scan)
+      scan := PackageScan{}
+      if pre_scan != nil {
+        scan = pre_scan.*
+      } else if is_oci && !opts.image_not_local && res.primary_tag.len > 0 && !strings.starts_with(opts.remote_builder, "ssh://") {
+        scan = scan_live_oci_packages_with(opts.engine, res.primary_tag, "")
+      }
+      if will_sign {
+        res.sbom_path = write_sbom_as_with_sha(recipe, stem, &res, &scan, &sbom_sha)
+      } else {
+        res.sbom_path = write_sbom_as(recipe, stem, &res, &scan)
+      }
     }
   }
   if will_sign {

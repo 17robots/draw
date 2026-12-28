@@ -12,6 +12,7 @@ use "std/console"
 use "std/crypto/random"
 use "std/fs"
 use "std/net/http"
+use "std/process"
 use "std/time"
 use kit "../deps/kit"
 
@@ -37,6 +38,99 @@ pub struct VerifyResult {
 
 /// Environment variable naming the trusted public key when `--pub` is not given.
 pub const TrustedKeyEnv: str = "DRAW_PUB_KEY"
+
+/// Environment variable naming the Ed25519 private signing key when `--key` is not given.
+pub const SigningKeyEnv: str = "DRAW_SIGNING_KEY"
+
+/// Legacy in-repo signing key path (still honored if already present, never auto-created by default).
+pub const LegacySigningKeyPath: str = ".draw/signing.key"
+
+/// Returns true when `.gitignore` content ignores `.draw/`.
+pub fn gitignore_ignores_draw_dir(content: str) bool {
+  ignored := false
+  pos: usize = 0
+  for pos < content.len {
+    nl := pos
+    for nl < content.len && content[nl] != '\n' { nl += 1 }
+    line := content[pos..nl]
+    pos = nl + 1
+    if line.len > 0 && line[line.len - 1] == '\r' { line = line[..line.len - 1] }
+    line = strings.trim(line)
+    if line.len == 0 || line[0] == '#' { continue }
+    if line == ".draw" || line == ".draw/" || line == "/.draw" || line == "/.draw/" || line == ".draw/*" || line == "/.draw/*" || line == ".draw/**" || line == "/.draw/**" {
+      ignored = true
+    } else if line == "!.draw" || line == "!.draw/" || line == "!/.draw" || line == "!/.draw/" {
+      ignored = false
+    }
+  }
+  return ignored
+}
+
+/// Default XDG config path for draw's auto-generated Ed25519 signing key.
+pub fn default_signing_key_path() str in region {
+  return strings.format("{}/signing.key", kit.xdg_config_dir("draw"))
+}
+
+/// Pure signing-key path resolver (exposed for deterministic testing).
+/// Precedence: explicit `--key`/recipe `signing_key` > `DRAW_SIGNING_KEY` > existing legacy
+/// `.draw/signing.key` > `<xdg_dir>/signing.key`.
+pub fn resolve_signing_key_path_with(
+  explicit_path: str,
+  env_path: str,
+  legacy_exists: bool,
+  xdg_dir: str,
+) str in region {
+  if explicit_path.len > 0 { return explicit_path }
+  if env_path.len > 0 { return env_path }
+  if legacy_exists { return LegacySigningKeyPath }
+  if xdg_dir.len > 0 { return strings.format("{}/signing.key", xdg_dir) }
+  return LegacySigningKeyPath
+}
+
+/// Resolves the active Ed25519 private signing key path using draw's standard precedence.
+pub fn resolve_signing_key_path(explicit_path: str) str in region {
+  env_path := strings.trim(kit.env_or(SigningKeyEnv, ""))
+  return resolve_signing_key_path_with(
+    explicit_path,
+    env_path,
+    fs.exists(LegacySigningKeyPath),
+    kit.xdg_config_dir("draw"),
+  )
+}
+
+/// Pure helper returning a warning message if a legacy `.draw/signing.key` sits inside a git
+/// repository whose `.gitignore` does not ignore `.draw/`, or `""` when safe.
+pub fn legacy_signing_key_warning_for(
+  git_path: str,
+  cwd_gitignore: str,
+  root_gitignore: str,
+  xdg_key: str,
+) str in region {
+  if git_path.len == 0 { return "" }
+  if gitignore_ignores_draw_dir(cwd_gitignore) || gitignore_ignores_draw_dir(root_gitignore) {
+    return ""
+  }
+  return strings.format(
+    "using legacy unencrypted '{}' inside a git repository without '.draw/' in .gitignore — move it to '{}' or add '.draw/' to .gitignore",
+    LegacySigningKeyPath,
+    xdg_key,
+  )
+}
+
+/// Checks whether a legacy `.draw/signing.key` in the current working directory is exposed inside
+/// a git repository without `.draw/` in `.gitignore`. Returns the warning text, or `""` if safe.
+pub fn check_legacy_signing_key_warning() str in region {
+  git_path := kit.find_upward("", ".git")
+  if git_path.len == 0 { return "" }
+  cwd_gi := fs.read_text_bounded(".gitignore", 512 * 1024) catch ""
+  root_gi: str = ""
+  repo_root := parent_dir(git_path)
+  if repo_root.len > 0 && repo_root != "." {
+    root_gi_path := strings.format("{}/.gitignore", repo_root)
+    root_gi = fs.read_text_bounded(root_gi_path, 512 * 1024) catch ""
+  }
+  return legacy_signing_key_warning_for(git_path, cwd_gi, root_gi, default_signing_key_path())
+}
 
 pub const DsseInTotoType: str = "application/vnd.in-toto+json"
 
@@ -129,12 +223,26 @@ pub fn generate_ed25519_keypair() SigningKeypair!io.IoErr in region out {
   }
 }
 
-// Loads an existing Ed25519 private key from `key_path`, or atomically generates & publishes a new
-// one (plus `<key_path>.pub`) via `fs.create_private` + `fs.rename_exclusive` so concurrent
-// `draw bake --sign` workers (and processes) never race or hold a mutex across file I/O.
+// Loads an existing Ed25519 private key from `key_path` (or `DRAW_SIGNING_KEY`, existing legacy
+// `.draw/signing.key`, else `<xdg_config_dir("draw")>/signing.key`), or atomically generates &
+// publishes a new one (plus `<key_path>.pub`) via `fs.create_private` + `fs.rename_exclusive` so
+// concurrent `draw bake --sign` workers (and processes) never race or hold a mutex across file I/O.
 pub fn ensure_signing_key(key_path: str) SigningKeypair!io.IoErr in region out {
-  path: str = ".draw/signing.key"
-  if key_path.len > 0 { path = key_path }
+  env_path := strings.trim(kit.env_or(SigningKeyEnv, ""))
+  path := resolve_signing_key_path_with(
+    key_path,
+    env_path,
+    fs.exists(LegacySigningKeyPath),
+    kit.xdg_config_dir("draw"),
+  )
+  if key_path.len == 0 && env_path.len == 0 && path == LegacySigningKeyPath {
+    region warn_mem(label: "draw.sign.legacy_warn", limit: 64 * 1024) {
+      w := check_legacy_signing_key_warning()
+      if w.len > 0 {
+        console.eprintln("{}", kit.format_warning(w, kit.use_color(2)))
+      }
+    }
+  }
   pub_path := strings.format("{}.pub", path)
 
   if fs.exists(path) { return try load_existing_signing_key(path, pub_path) }
@@ -932,6 +1040,315 @@ fn lookup_docker_auth_entry(auths: *const json.Value, registry: str) str in regi
   return ""
 }
 
+pub struct CredHelperStatus {
+  registry: str,
+  helper: str,
+  binary_found: bool,
+  binary_path: str,
+}
+
+pub struct AuthConfigStatus {
+  path: str,
+  exists: bool,
+  parse_ok: bool,
+  auth_entries: usize,
+  creds_store: str,
+  creds_store_found: bool,
+  cred_helpers: []CredHelperStatus,
+}
+
+pub fn is_safe_cred_helper_name(name: str) bool {
+  if name.len == 0 || name.len > 64 { return false }
+  if name[0] == '.' || name[0] == '-' { return false }
+  if strings.contains(name, "..") { return false }
+  for ch in name {
+    ok := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-'
+    if !ok { return false }
+  }
+  return true
+}
+
+fn normalize_registry_host(raw: str) str {
+  s := strings.trim(raw)
+  if s.len >= 8 && strings.equal_ascii_fold(s[..8], "https://") {
+    s = s[8..]
+  } else if s.len >= 7 && strings.equal_ascii_fold(s[..7], "http://") {
+    s = s[7..]
+  }
+  sl := strings.find_byte(s, '/') catch s.len
+  s = strings.trim(s[..sl])
+  if strings.equal_ascii_fold(s, "index.docker.io") || strings.equal_ascii_fold(s, "registry-1.docker.io") || strings.equal_ascii_fold(s, "docker.io") {
+    return "docker.io"
+  }
+  return s
+}
+
+/// Parses `docker-credential-<helper> get` JSON stdout (`{"Username":"...","Secret":"..."}`)
+/// and returns base64-encoded `Username:Secret`, or "" if invalid or missing `Secret`.
+pub fn parse_docker_credential_json(raw: str) str in region out {
+  region cred_sec(label: "draw.oci.cred_parse", limit: 64 * 1024, zero_on_exit: true) {
+    trimmed := strings.trim(raw)
+    if trimmed.len == 0 { return "" }
+    doc := json.parse_borrowed(trimmed) catch { return "" }
+    if !json.is_object(doc) { return "" }
+    user := json.get<str>(doc, "Username") catch ""
+    secret := json.get<str>(doc, "Secret") catch ""
+    if secret.len == 0 { return "" }
+    cred := strings.format("{}:{}", user, secret)
+    in out { return base64.encode_str(cred) }
+  }
+}
+
+/// Looks up the Docker/Podman credential helper for `registry` from parsed auth JSON:
+/// prefers `credHelpers[registry]` (exact or normalized host match) over global `credsStore`.
+/// Sets `server_url_out` to the server URL to pass on stdin to `docker-credential-<helper> get`.
+pub fn lookup_docker_cred_helper(parsed: *const json.Value, registry: str, server_url_out: *str) str in region {
+  server_url_out.* = ""
+  if !json.is_object(parsed) || registry.len == 0 { return "" }
+  norm_reg := normalize_registry_host(registry)
+
+  helpers := json.object_get(parsed, "credHelpers")
+  if json.is_object(helpers) {
+    candidates: [6]str
+    nc: usize = 0
+    candidates[nc] = registry
+    nc += 1
+    candidates[nc] = strings.format("https://{}", registry)
+    nc += 1
+    if norm_reg == "docker.io" {
+      candidates[nc] = "https://index.docker.io/v1/"
+      nc += 1
+      candidates[nc] = "index.docker.io"
+      nc += 1
+      candidates[nc] = "docker.io"
+      nc += 1
+      candidates[nc] = "https://registry-1.docker.io/v2/"
+      nc += 1
+    }
+    for key in candidates[..nc] {
+      v := json.object_get(helpers, key)
+      if json.is_string(v) && v.text.len > 0 {
+        server_url_out.* = key
+        return v.text
+      }
+    }
+    it := helpers.first
+    for it != nil {
+      if it.key.len > 0 && json.is_string(it) && it.text.len > 0 {
+        if strings.equal_ascii_fold(normalize_registry_host(it.key), norm_reg) {
+          server_url_out.* = it.key
+          return it.text
+        }
+      }
+      it = it.next
+    }
+  }
+
+  store := json.get<str>(parsed, "credsStore") catch ""
+  if store.len > 0 {
+    if norm_reg == "docker.io" {
+      server_url_out.* = "https://index.docker.io/v1/"
+    } else {
+      server_url_out.* = registry
+    }
+    return store
+  }
+  return ""
+}
+
+fn write_all_pipe(handle: isize, data: []const u8) bool {
+  off: usize = 0
+  for off < data.len {
+    n := process.write_pipe(handle, data[off..]) catch { return false }
+    if n == 0 { return false }
+    off += n
+  }
+  return true
+}
+
+/// Invokes `docker-credential-<helper> get` passing `server_url` on stdin and returns
+/// base64(`Username:Secret`), or "" on failure. When `helper_dir` is non-empty, resolves the
+/// helper binary from that directory instead of searching `$PATH` (used by unit tests).
+pub fn invoke_docker_credential_helper(helper: str, server_url: str, helper_dir: str) str in region out {
+  if !is_safe_cred_helper_name(helper) { return "" }
+  if server_url.len == 0 || server_url.len > 512 || has_control_byte(server_url) { return "" }
+  region cred_sec(label: "draw.oci.cred_helper", limit: 256 * 1024, zero_on_exit: true) {
+    bin_name := strings.format("docker-credential-{}", helper)
+    bin_path: str = ""
+    if helper_dir.len > 0 {
+      cand := strings.format("{}/{}", trim_trailing_slash(helper_dir), bin_name)
+      if fs.exists(cand) { bin_path = cand }
+    } else {
+      bin_path = process.find_executable(bin_name) catch ""
+    }
+    if bin_path.len == 0 { return "" }
+
+    in_pipe := process.open_pipe(.{}) catch { return "" }
+    defer close_pipe_all(&in_pipe)
+    wrote := write_all_pipe(in_pipe.output, #cast([]const u8, server_url))
+    close_pipe_handle(&in_pipe.output)
+    if !wrote { return "" }
+
+    helper_env_keys: []const str = [
+      "DBUS_SESSION_BUS_ADDRESS",
+      "GNUPGHOME",
+      "PASSWORD_STORE_DIR",
+      "AWS_PROFILE",
+      "AWS_REGION",
+      "AWS_DEFAULT_REGION",
+      "AWS_SHARED_CREDENTIALS_FILE",
+      "AWS_CONFIG_FILE",
+      "AWS_ACCESS_KEY_ID",
+      "AWS_SECRET_ACCESS_KEY",
+      "AWS_SESSION_TOKEN",
+      "AWS_ROLE_ARN",
+      "AWS_WEB_IDENTITY_TOKEN_FILE",
+      "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+      "GOOGLE_APPLICATION_CREDENTIALS",
+      "CLOUDSDK_CONFIG",
+    ]
+    env := inherit_env_extra(helper_env_keys)
+    cap := process.capture_text(
+      bin_path,
+      [bin_path, "get"],
+      .{ input: process.redirect(in_pipe.input), environment: env, group: true },
+      .{ timeout: 10 * time.Second, output_limit: 64 * 1024, error_limit: 8 * 1024 },
+    ) catch {
+      return ""
+    }
+    if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 { return "" }
+    b64 := parse_docker_credential_json(cap.output)
+    if b64.len > 0 {
+      in out { return #clone(b64) }
+    }
+  }
+  return ""
+}
+
+/// Resolves Basic auth base64(`user:pass`) for `registry` from raw Docker/Podman config JSON bytes:
+/// checks `auths[registry].auth`, then `credHelpers[registry]`, then `credsStore`.
+pub fn load_docker_basic_auth_from_json(raw_bytes: []const u8, registry: str, helper_dir: str) str in region out {
+  region auth_sec(label: "draw.oci.auth_json", limit: 512 * 1024, zero_on_exit: true) {
+    parsed := json.parse_borrowed_bytes(raw_bytes) catch { return "" }
+    auths := json.object_get(parsed, "auths")
+    if json.is_object(auths) {
+      b64 := lookup_docker_auth_entry(auths, registry)
+      if b64.len > 0 {
+        in out { return #clone(b64) }
+      }
+    }
+    server_url: str = ""
+    helper := lookup_docker_cred_helper(parsed, registry, &server_url)
+    if helper.len > 0 {
+      b64 := invoke_docker_credential_helper(helper, server_url, helper_dir)
+      if b64.len == 0 && server_url != registry {
+        b64 = invoke_docker_credential_helper(helper, registry, helper_dir)
+      }
+      if b64.len == 0 && !strings.starts_with(server_url, "https://") {
+        b64 = invoke_docker_credential_helper(helper, strings.format("https://{}", registry), helper_dir)
+      }
+      if b64.len > 0 {
+        in out { return #clone(b64) }
+      }
+    }
+  }
+  return ""
+}
+
+fn docker_auth_config_paths() []str in region {
+  list: [..]str
+  #reserve(&list, 5)
+  raf := kit.env_or("REGISTRY_AUTH_FILE", "")
+  if raf.len > 0 { #push(&list, raf) }
+  dcfg := kit.env_or("DOCKER_CONFIG", "")
+  if dcfg.len > 0 {
+    #push(&list, strings.format("{}/config.json", trim_trailing_slash(dcfg)))
+  }
+  xdg_rt := kit.env_or("XDG_RUNTIME_DIR", "")
+  if xdg_rt.len > 0 {
+    #push(&list, strings.format("{}/containers/auth.json", xdg_rt))
+  }
+  home := kit.env_or("HOME", "")
+  if home.len > 0 {
+    #push(&list, strings.format("{}/.docker/config.json", home))
+    #push(&list, strings.format("{}/.config/containers/auth.json", home))
+  }
+  return list[..]
+}
+
+/// Inspects standard Docker/Podman auth files and credential helper availability for `draw doctor`.
+/// Reads config JSON inside a zero-on-exit region and NEVER returns credentials or tokens.
+pub fn inspect_registry_auth_configs() []AuthConfigStatus in region out {
+  results: [..]AuthConfigStatus
+  region auth_sec(label: "draw.doctor.auth", limit: 512 * 1024, zero_on_exit: true) {
+    paths := docker_auth_config_paths()
+    for fp in paths {
+      st := AuthConfigStatus{}
+      in out { st.path = #clone(fp) }
+      if !fs.exists(fp) {
+        in out { #push(&results, st) }
+        continue
+      }
+      st.exists = true
+      raw_bytes := read_secret_file(fp, 256 * 1024) catch {
+        in out { #push(&results, st) }
+        continue
+      }
+      parsed := json.parse_borrowed_bytes(raw_bytes) catch {
+        in out { #push(&results, st) }
+        continue
+      }
+      if !json.is_object(parsed) {
+        in out { #push(&results, st) }
+        continue
+      }
+      st.parse_ok = true
+      auths := json.object_get(parsed, "auths")
+      if json.is_object(auths) {
+        it := auths.first
+        for it != nil {
+          if it.key.len > 0 { st.auth_entries += 1 }
+          it = it.next
+        }
+      }
+      store := json.get<str>(parsed, "credsStore") catch ""
+      if store.len > 0 {
+        bin_p: str = ""
+        if is_safe_cred_helper_name(store) {
+          bin_p = process.find_executable(strings.format("docker-credential-{}", store)) catch ""
+        }
+        in out { st.creds_store = #clone(store) }
+        st.creds_store_found = bin_p.len > 0
+      }
+      helpers := json.object_get(parsed, "credHelpers")
+      if json.is_object(helpers) {
+        in out {
+          hlist: [..]CredHelperStatus
+          it := helpers.first
+          for it != nil {
+            if it.key.len > 0 && json.is_string(it) && it.text.len > 0 {
+              bin_p: str = ""
+              if is_safe_cred_helper_name(it.text) {
+                bin_p = process.find_executable(strings.format("docker-credential-{}", it.text)) catch ""
+              }
+              #push(&hlist, .{
+                registry: #clone(it.key),
+                helper: #clone(it.text),
+                binary_found: bin_p.len > 0,
+                binary_path: bin_p,
+              })
+            }
+            it = it.next
+          }
+          st.cred_helpers = hlist[..]
+        }
+      }
+      in out { #push(&results, st) }
+    }
+  }
+  return results[..]
+}
+
 fn load_docker_basic_auth(registry: str) str in region out {
   region auth_sec(label: "draw.oci.auth_load", limit: 512 * 1024, zero_on_exit: true) {
     // 1. Explicit env vars: REGISTRY_USER + REGISTRY_PASSWORD
@@ -942,37 +1359,11 @@ fn load_docker_basic_auth(registry: str) str in region out {
       in out { return base64.encode_str(cred) }
     }
     // 2. Standard Podman/Docker auth files (honouring REGISTRY_AUTH_FILE and DOCKER_CONFIG)
-    paths: [5]str
-    n_paths: usize = 0
-    raf := kit.env_or("REGISTRY_AUTH_FILE", "")
-    if raf.len > 0 {
-      paths[n_paths] = raf
-      n_paths += 1
-    }
-    dcfg := kit.env_or("DOCKER_CONFIG", "")
-    if dcfg.len > 0 {
-      paths[n_paths] = strings.format("{}/config.json", trim_trailing_slash(dcfg))
-      n_paths += 1
-    }
-    xdg_rt := kit.env_or("XDG_RUNTIME_DIR", "")
-    if xdg_rt.len > 0 {
-      paths[n_paths] = strings.format("{}/containers/auth.json", xdg_rt)
-      n_paths += 1
-    }
-    home := kit.env_or("HOME", "")
-    if home.len > 0 {
-      paths[n_paths] = strings.format("{}/.docker/config.json", home)
-      n_paths += 1
-      paths[n_paths] = strings.format("{}/.config/containers/auth.json", home)
-      n_paths += 1
-    }
-    for fp in paths[..n_paths] {
+    paths := docker_auth_config_paths()
+    for fp in paths {
       if !fs.exists(fp) { continue }
       raw_bytes := read_secret_file(fp, 256 * 1024) catch { continue }
-      parsed := json.parse_borrowed_bytes(raw_bytes) catch { continue }
-      auths := json.object_get(parsed, "auths")
-      if !json.is_object(auths) { continue }
-      b64 := lookup_docker_auth_entry(auths, registry)
+      b64 := load_docker_basic_auth_from_json(raw_bytes, registry, "")
       if b64.len > 0 {
         in out { return #clone(b64) }
       }

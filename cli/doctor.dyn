@@ -1,0 +1,417 @@
+// `draw doctor`: environment diagnostics powered by `kit/doctor.dyn`.
+// Checks draw version, dcf & $draw schema prefix, OCI runtime (podman/docker/buildah + buildx),
+// binfmt/QEMU multi-arch, registry auth & credential helpers (never printing secrets),
+// VM prereqs (qemu-img, qemu-system-x86_64, genisoimage/mkisofs, ssh), signing key location &
+// permissions, and detected cloud env credentials (AWS_*, GCP_ACCESS_TOKEN, DIGITALOCEAN_TOKEN).
+
+use "core/strings"
+use "std/console"
+use "std/fs"
+use "std/process"
+use "std/time"
+use core "../core"
+use kit "../deps/kit"
+
+fn first_line_trimmed(s: str) str {
+  nl := strings.find_byte(s, '\n') catch s.len
+  line := s[..nl]
+  if line.len > 0 && line[line.len - 1] == '\r' { line = line[..line.len - 1] }
+  return strings.trim(line)
+}
+
+fn probe_tool_version(bin_path: str, args: []const str) str in region out {
+  if bin_path.len == 0 { return "" }
+  region scratch(label: "draw.doctor.ver", limit: 128 * 1024, block: 16 * 1024) {
+    path_env := kit.env_or("PATH", "")
+    home_env := kit.env_or("HOME", "")
+    env_buf: [2]str
+    ne: usize = 0
+    if path_env.len > 0 {
+      env_buf[ne] = strings.format("PATH={}", path_env)
+      ne += 1
+    }
+    if home_env.len > 0 {
+      env_buf[ne] = strings.format("HOME={}", home_env)
+      ne += 1
+    }
+    cap := process.capture_text(
+      bin_path,
+      args,
+      .{ environment: env_buf[..ne], group: true },
+      .{ timeout: 5 * time.Second, output_limit: 8192, error_limit: 4096 },
+    ) catch {
+      return ""
+    }
+    if cap.timed_out || !cap.exit.finished || cap.exit.code != 0 { return "" }
+    line := first_line_trimmed(cap.output)
+    if line.len == 0 { line = first_line_trimmed(cap.errors) }
+    if line.len == 0 { return "" }
+    in out { return #clone(line) }
+  }
+}
+
+// Scans Linux `/proc/sys/fs/binfmt_misc` for enabled `qemu-*` handlers.
+fn detect_binfmt_qemu(supported_out: *bool) []str in region out {
+  supported_out.* = false
+  binfmt_dir := "/proc/sys/fs/binfmt_misc"
+  if !fs.exists(binfmt_dir) { return [] }
+  supported_out.* = true
+  arches: [..]str
+  region scratch(label: "draw.doctor.binfmt", limit: 256 * 1024, block: 16 * 1024) {
+    entries := fs.list(binfmt_dir) catch { return [] }
+    for e in entries {
+      if !strings.starts_with(e.name, "qemu-") { continue }
+      region item_mem(label: "draw.doctor.binfmt_item", limit: 16 * 1024) {
+        full := strings.format("{}/{}", binfmt_dir, e.name)
+        body := fs.read_text_bounded(full, 4096) catch ""
+        if strings.starts_with(strings.trim(body), "enabled") {
+          in out { #push(&arches, #clone(e.name)) }
+        }
+      }
+    }
+  }
+  return arches[..]
+}
+
+fn format_octal_mode(perm: u32) str in region {
+  d0 := #cast(u8, '0' + ((perm >> 6) & 7))
+  d1 := #cast(u8, '0' + ((perm >> 3) & 7))
+  d2 := #cast(u8, '0' + (perm & 7))
+  out: [4]u8 = ['0', d0, d1, d2]
+  return #clone(strings.from_bytes(out[..]))
+}
+
+fn check_signing_key_status(
+  resolved_path: str,
+  exists: bool,
+  mode: u32,
+  legacy_warn: str,
+) kit.DoctorCheck in region {
+  if !exists {
+    return .{
+      name: "signing key",
+      status: .Ok,
+      detail: strings.format("not yet generated (default: {})", resolved_path),
+    }
+  }
+  perm := mode & 0o777
+  if perm != 0 && (perm & 0o077) != 0 {
+    return .{
+      name: "signing key",
+      status: .Warn,
+      detail: strings.format("{} (permissions {} are too open)", resolved_path, format_octal_mode(perm)),
+      hint: strings.format("run `chmod 600 {}` so only your user can read the private key", resolved_path),
+    }
+  }
+  if legacy_warn.len > 0 {
+    return .{
+      name: "signing key",
+      status: .Warn,
+      detail: legacy_warn,
+      hint: strings.format("move {} to {} or add '.draw/' to .gitignore", core.LegacySigningKeyPath, core.default_signing_key_path()),
+    }
+  }
+  if perm != 0 {
+    return .{
+      name: "signing key",
+      status: .Ok,
+      detail: strings.format("{} (mode {})", resolved_path, format_octal_mode(perm)),
+    }
+  }
+  return .{
+    name: "signing key",
+    status: .Ok,
+    detail: resolved_path,
+  }
+}
+
+fn check_signing_key_doctor() kit.DoctorCheck in region {
+  resolved := core.resolve_signing_key_path("")
+  exists := fs.exists(resolved)
+  mode: u32 = 0
+  if exists {
+    meta := fs.metadata(resolved) catch fs.Metadata{}
+    mode = meta.mode
+  }
+  legacy_warn: str = ""
+  if exists && resolved == core.LegacySigningKeyPath && strings.trim(kit.env_or(core.SigningKeyEnv, "")).len == 0 {
+    legacy_warn = core.check_legacy_signing_key_warning()
+  }
+  return check_signing_key_status(resolved, exists, mode, legacy_warn)
+}
+
+fn check_cloud_credentials_with(
+  aws_id: str,
+  aws_secret: str,
+  gcp_token: str,
+  do_token: str,
+  spaces_id: str,
+  spaces_secret: str,
+) kit.DoctorCheck in region {
+  detected: [..]str
+  notes: [..]str
+  #reserve(&detected, 4)
+  #reserve(&notes, 4)
+
+  has_aws_id := aws_id.len > 0
+  has_aws_secret := aws_secret.len > 0
+  if has_aws_id && has_aws_secret {
+    #push(&detected, "AWS (AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY)")
+  } else if has_aws_id || has_aws_secret {
+    #push(&notes, "AWS credentials incomplete (set both AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY)")
+  }
+
+  if gcp_token.len > 0 {
+    #push(&detected, "GCP (GCP_ACCESS_TOKEN)")
+  }
+
+  has_do := do_token.len > 0
+  has_spaces := spaces_id.len > 0 && spaces_secret.len > 0
+  if has_do && has_spaces {
+    #push(&detected, "DigitalOcean (DIGITALOCEAN_TOKEN + SPACES_*)")
+  } else if has_do {
+    #push(&detected, "DigitalOcean (DIGITALOCEAN_TOKEN)")
+    #push(&notes, "SPACES_ACCESS_KEY_ID/SPACES_SECRET_ACCESS_KEY unset (required for do_image uploads)")
+  }
+
+  if notes.len > 0 {
+    detail: str = strings.join(notes[..], "; ")
+    if detected.len > 0 {
+      detail = strings.format("detected: {}; {}", strings.join(detected[..], ", "), detail)
+    }
+    return .{
+      name: "cloud credentials",
+      status: .Warn,
+      detail: detail,
+    }
+  }
+  if detected.len > 0 {
+    return .{
+      name: "cloud credentials",
+      status: .Ok,
+      detail: strings.format("detected: {}", strings.join(detected[..], ", ")),
+    }
+  }
+  return .{
+    name: "cloud credentials",
+    status: .Warn,
+    detail: "none detected (optional; only needed for cloud VM targets)",
+    hint: "set AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY, GCP_ACCESS_TOKEN, or DIGITALOCEAN_TOKEN for cloud VM builds",
+  }
+}
+
+fn check_cloud_credentials_doctor() kit.DoctorCheck in region {
+  return check_cloud_credentials_with(
+    kit.env_or("AWS_ACCESS_KEY_ID", ""),
+    kit.env_or("AWS_SECRET_ACCESS_KEY", ""),
+    kit.env_or("GCP_ACCESS_TOKEN", ""),
+    kit.env_or("DIGITALOCEAN_TOKEN", ""),
+    kit.env_or("SPACES_ACCESS_KEY_ID", ""),
+    kit.env_or("SPACES_SECRET_ACCESS_KEY", ""),
+  )
+}
+
+fn check_registry_auth_doctor() kit.DoctorCheck in region {
+  tok_set := kit.env_or("REGISTRY_TOKEN", "").len > 0
+  basic_set := kit.env_or("REGISTRY_USER", "").len > 0 && kit.env_or("REGISTRY_PASSWORD", "").len > 0
+  auth_cfgs := core.inspect_registry_auth_configs()
+
+  parts: [..]str
+  warns: [..]str
+  #reserve(&parts, 6)
+  #reserve(&warns, 4)
+
+  if tok_set { #push(&parts, "REGISTRY_TOKEN env") }
+  if basic_set { #push(&parts, "REGISTRY_USER/REGISTRY_PASSWORD env") }
+
+  for ac in auth_cfgs {
+    if !ac.exists { continue }
+    if !ac.parse_ok {
+      #push(&warns, strings.format("{} (unreadable or invalid JSON)", ac.path))
+      continue
+    }
+    #push(&parts, strings.format("{} ({} auth(s))", ac.path, ac.auth_entries))
+    if ac.creds_store.len > 0 && !ac.creds_store_found {
+      #push(&warns, strings.format("credsStore '{}' missing docker-credential-{} on PATH", ac.creds_store, ac.creds_store))
+    }
+    for ch in ac.cred_helpers {
+      if !ch.binary_found {
+        #push(&warns, strings.format("credHelper {} missing docker-credential-{} on PATH", ch.registry, ch.helper))
+      }
+    }
+  }
+
+  if warns.len > 0 {
+    return .{
+      name: "registry auth",
+      status: .Warn,
+      detail: strings.join(warns[..], "; "),
+      hint: "install missing docker-credential-* helper or fix auth.json / config.json",
+    }
+  }
+  if parts.len > 0 {
+    return .{
+      name: "registry auth",
+      status: .Ok,
+      detail: strings.join(parts[..], ", "),
+    }
+  }
+  return .{
+    name: "registry auth",
+    status: .Warn,
+    detail: "no Docker/Podman auth files or REGISTRY_* env vars found (optional)",
+    hint: "run `podman login` or `docker login` before pushing images",
+  }
+}
+
+fn collect_doctor_checks(engine_override: str) []kit.DoctorCheck in region {
+  checks: [..]kit.DoctorCheck
+  #reserve(&checks, 14)
+
+  // 1. draw version
+  #push(&checks, .{
+    name: "draw version",
+    status: .Ok,
+    detail: core.draw_version(),
+  })
+
+  // 2. dcf binary & $draw schema prefix
+  dcf_path := process.find_executable("dcf") catch ""
+  if dcf_path.len > 0 {
+    dcf_ver := probe_tool_version(dcf_path, [dcf_path, "--version"])
+    detail := dcf_path
+    if dcf_ver.len > 0 { detail = strings.format("{} ({})", dcf_path, dcf_ver) }
+    #push(&checks, .{ name: "dcf", status: .Ok, detail: detail })
+  } else {
+    #push(&checks, .{
+      name: "dcf",
+      status: .Warn,
+      detail: "not found on PATH (optional)",
+      hint: "install dcf for schema validation and editor LSP",
+    })
+  }
+  #push(&checks, kit.check_dcf_prefix("draw"))
+
+  // 3. OCI runtime (podman / docker / buildah + docker buildx)
+  env_builder := kit.env_or("DRAW_BUILDER", "")
+  active_path := core.resolve_oci_builder(engine_override)
+  if active_path.len > 0 {
+    active_ver := probe_tool_version(active_path, [active_path, "--version"])
+    detail := active_path
+    if active_ver.len > 0 { detail = strings.format("{} ({})", active_path, active_ver) }
+    if engine_override.len > 0 {
+      detail = strings.format("{} [--engine={}]", detail, engine_override)
+    } else if env_builder.len > 0 {
+      detail = strings.format("{} [DRAW_BUILDER={}]", detail, env_builder)
+    }
+    #push(&checks, .{ name: "oci runtime", status: .Ok, detail: detail })
+  } else if engine_override.len > 0 || env_builder.len > 0 {
+    req := engine_override
+    if req.len == 0 { req = env_builder }
+    #push(&checks, .{
+      name: "oci runtime",
+      status: .Fail,
+      detail: strings.format("requested OCI builder '{}' not found on PATH", req),
+      hint: "install podman, docker, or buildah, or clear --engine / DRAW_BUILDER",
+    })
+  } else {
+    #push(&checks, .{
+      name: "oci runtime",
+      status: .Warn,
+      detail: "no OCI builder found on PATH (podman, docker, or buildah)",
+      hint: "install podman or docker to build OCI container images",
+    })
+  }
+
+  docker_path := process.find_executable("docker") catch ""
+  buildx_ver: str = ""
+  if docker_path.len > 0 {
+    buildx_ver = probe_tool_version(docker_path, [docker_path, "buildx", "version"])
+  }
+  if buildx_ver.len > 0 {
+    #push(&checks, .{ name: "docker buildx", status: .Ok, detail: buildx_ver })
+  } else if strings.ends_with(active_path, "podman") || strings.ends_with(active_path, "buildah") {
+    #push(&checks, .{
+      name: "multi-arch build",
+      status: .Ok,
+      detail: strings.format("native OCI manifest-list builds via {}", active_path),
+    })
+  } else if docker_path.len > 0 {
+    #push(&checks, .{
+      name: "docker buildx",
+      status: .Warn,
+      detail: "docker buildx not detected",
+      hint: "install docker-buildx-plugin for Docker multi-arch builds & registry cache",
+    })
+  }
+
+  binfmt_ok := false
+  binfmt_arches := detect_binfmt_qemu(&binfmt_ok)
+  if binfmt_ok {
+    if binfmt_arches.len > 0 {
+      #push(&checks, .{
+        name: "binfmt_misc",
+        status: .Ok,
+        detail: strings.format("{} QEMU handler(s): {}", binfmt_arches.len, strings.join(binfmt_arches, ", ")),
+      })
+    } else {
+      #push(&checks, .{
+        name: "binfmt_misc",
+        status: .Warn,
+        detail: "no qemu-* handlers enabled in /proc/sys/fs/binfmt_misc (optional)",
+        hint: "install qemu-user-static for cross-arch OCI builds",
+      })
+    }
+  }
+
+  // 4. Registry auth & credential helpers (never prints secrets)
+  #push(&checks, check_registry_auth_doctor())
+
+  // 5. VM & remote builder prerequisites (optional/warn)
+  #push(&checks, kit.check_binary_on_path("qemu-img", false, "install qemu-utils / qemu for local QEMU & DigitalOcean VM image builds"))
+  #push(&checks, kit.check_binary_on_path("qemu-system-x86_64", false, "install qemu-system-x86 for booted QEMU & DigitalOcean VM provisioning"))
+  geniso := process.find_executable("genisoimage") catch ""
+  mkiso := process.find_executable("mkisofs") catch ""
+  if geniso.len > 0 {
+    #push(&checks, .{ name: "genisoimage/mkisofs", status: .Ok, detail: geniso })
+  } else if mkiso.len > 0 {
+    #push(&checks, .{ name: "genisoimage/mkisofs", status: .Ok, detail: mkiso })
+  } else {
+    #push(&checks, .{
+      name: "genisoimage/mkisofs",
+      status: .Warn,
+      detail: "not found on PATH (optional)",
+      hint: "install genisoimage or mkisofs for cloud-init seed ISO creation",
+    })
+  }
+  #push(&checks, kit.check_binary_on_path("ssh", false, "install openssh-client for remote --builder ssh://... OCI builds"))
+
+  // 6. Signing key location & permissions
+  #push(&checks, check_signing_key_doctor())
+
+  // 7. Cloud VM credentials in environment (never prints secret values)
+  #push(&checks, check_cloud_credentials_doctor())
+
+  return checks[..]
+}
+
+fn cmd_doctor(args: []const str) i32 in region {
+  if want_help(args) {
+    help_doctor()
+    return 0
+  }
+  ferr := validate_flags("doctor", args, ["--json"], ["--engine"])
+  if ferr.len > 0 {
+    console.eprintln("{} {}", err_red("error:"), ferr)
+    return 2
+  }
+  eerr := validate_build_engine(args)
+  if eerr.len > 0 {
+    console.eprintln("{}", eerr)
+    return 2
+  }
+  as_json := kit.has_flag(args, "--json")
+  eng := kit.find_flag(args, "--engine")
+  checks := collect_doctor_checks(eng)
+  return kit.run_doctor_report("draw", core.draw_version(), checks, as_json)
+}

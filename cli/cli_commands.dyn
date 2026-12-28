@@ -5,6 +5,7 @@ use "core/parse"
 use "core/strings"
 use "std/console"
 use "std/fs"
+use "std/process"
 use "std/time"
 use core "../core"
 use kit "../deps/kit"
@@ -13,6 +14,7 @@ const BuildBoolFlags: []const str = [
   "--push",
   "--sign",
   "--no-cache",
+  "--no-sbom",
   "--dry-run",
   "--allow-unenforced-policy",
   "--no-tls-verify",
@@ -24,6 +26,7 @@ const BuildJsonBoolFlags: []const str = [
   "--push",
   "--sign",
   "--no-cache",
+  "--no-sbom",
   "--dry-run",
   "--allow-unenforced-policy",
   "--no-tls-verify",
@@ -32,7 +35,25 @@ const BuildJsonBoolFlags: []const str = [
   "--json",
 ]
 
+const BuildCmdBoolFlags: []const str = [
+  "--push",
+  "--sign",
+  "--no-cache",
+  "--no-sbom",
+  "--dry-run",
+  "--allow-unenforced-policy",
+  "--no-tls-verify",
+  "-q",
+  "--quiet",
+  "-v",
+  "--verbose",
+  "--json",
+]
+
 const BuildValFlags: []const str = [
+  "-t",
+  "--tag",
+  "--engine",
   "--arg",
   "--secret",
   "--platform",
@@ -43,6 +64,120 @@ const BuildValFlags: []const str = [
   "--emit-dcf",
   "--timeout",
 ]
+
+fn sanitize_recipe_name(raw: str, fallback: str) str in region {
+  b := strings.make_builder(raw.len)
+  prev_dash := false
+  for ch in raw {
+    c := ch
+    if c >= 'A' && c <= 'Z' { c = c + 32 }
+    ok := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'
+    if ok {
+      if c == '.' && strings.len(&b) == 0 { continue }
+      if c == '.' && strings.len(&b) > 0 && strings.text(&b)[strings.len(&b) - 1] == '.' { continue }
+      strings.push_byte(&b, c)
+      prev_dash = c == '-'
+    } else if !prev_dash && strings.len(&b) > 0 {
+      strings.push_byte(&b, '-')
+      prev_dash = true
+    }
+  }
+  s := strings.text(&b)
+  for s.len > 0 && (s[0] == '-' || s[0] == '.') { s = s[1..] }
+  for s.len > 0 && (s[s.len - 1] == '-' || s[s.len - 1] == '.') { s = s[..s.len - 1] }
+  if s.len > 64 { s = s[..64] }
+  if s.len == 0 || !core.is_safe_recipe_name(s) { return fallback }
+  return s
+}
+
+fn infer_cwd_recipe_name(fallback: str) str in region {
+  cwd := process.current_directory() catch ""
+  if cwd.len == 0 { return fallback }
+  t := cwd
+  for t.len > 1 && (t[t.len - 1] == '/' || t[t.len - 1] == '\\') { t = t[..t.len - 1] }
+  slash := t.len
+  i := t.len
+  for i > 0 {
+    i -= 1
+    if t[i] == '/' || t[i] == '\\' {
+      slash = i
+      break
+    }
+  }
+  base := t
+  if slash < t.len { base = t[slash + 1..] }
+  return sanitize_recipe_name(base, fallback)
+}
+
+fn gitignore_ignores_draw(content: str) bool {
+  return core.gitignore_ignores_draw_dir(content)
+}
+
+fn warn_if_draw_not_gitignored() in region {
+  if fs.exists(".gitignore") {
+    raw := fs.read_text_bounded(".gitignore", 512 * 1024) catch ""
+    if gitignore_ignores_draw(raw) { return }
+    console.eprintln("{} .draw/ is not listed in .gitignore — add '.draw/' so build scratch files and history logs are not committed", err_yellow("note:"))
+    return
+  }
+  console.eprintln("{} no .gitignore found — add '.draw/' to .gitignore so build scratch files and history logs are not committed", err_yellow("note:"))
+}
+
+fn detect_project_stack() str {
+  if fs.exists("Dockerfile") { return "dockerfile" }
+  if fs.exists("Containerfile") { return "containerfile" }
+  if fs.exists("dyn.dcf") { return "dyn" }
+  if fs.exists("go.mod") { return "go" }
+  if fs.exists("Cargo.toml") { return "rust" }
+  if fs.exists("package.json") { return "node" }
+  if fs.exists("pyproject.toml") { return "python" }
+  return ""
+}
+
+fn render_stack_oci_body(stack: str, app_name: str) str in region {
+  case stack {
+    "dyn" => {
+      return strings.format(
+        "// Multi-stage Dyn OCI image recipe (auto-detected dyn.dcf)\nname = \"{}\"\ntarget = oci\ntags = [\"localhost/{}:v1\"]\nignore = [\".git/\", \".draw/\", \"build/\"]\noutput_dcf = \"./generated/image.dcf\"\n\nstages {{\n  builder {{\n    from = \"docker.io/library/debian:bookworm-slim\"\n    workdir = /src\n    steps = [\n      {{ copy = {{ src = \".\", dst = \"/src\" }} }}\n      {{ run = \"mkdir -p /out && dyn build . --release --output /out/app\" }}\n    ]\n  }}\n  runtime {{\n    from = \"docker.io/library/debian:bookworm-slim\"\n    workdir = /app\n    run = [\"apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*\"]\n    copy = [{{ src = \"/out/app\", dst = \"/app/app\", from = builder }}]\n    user = \"65532:65532\"\n    expose = 8080\n    entrypoint = [\"/app/app\"]\n  }}\n}}\n",
+        app_name,
+        app_name,
+      )
+    }
+    "go" => {
+      return strings.format(
+        "// Multi-stage Go OCI image recipe (auto-detected go.mod)\nname = \"{}\"\ntarget = oci\ntags = [\"localhost/{}:v1\"]\nignore = [\".git/\", \".draw/\", \"bin/\"]\noutput_dcf = \"./generated/image.dcf\"\n\nstages {{\n  builder {{\n    from = \"docker.io/library/golang:1.23-alpine\"\n    workdir = /src\n    cache_mounts = [\"/go/pkg/mod\", \"/root/.cache/go-build\"]\n    steps = [\n      {{ copy = {{ src = \"go.*\", dst = \"/src/\" }} }}\n      {{ run = \"go mod download\" }}\n      {{ copy = {{ src = \".\", dst = \"/src\" }} }}\n      {{ run = \"CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/app .\" }}\n    ]\n  }}\n  runtime {{\n    from = \"gcr.io/distroless/static-debian12:nonroot\"\n    workdir = /app\n    copy = [{{ src = \"/out/app\", dst = \"/app/app\", from = builder }}]\n    expose = 8080\n    entrypoint = [\"/app/app\"]\n  }}\n}}\n",
+        app_name,
+        app_name,
+      )
+    }
+    "rust" => {
+      return strings.format(
+        "// Multi-stage Rust OCI image recipe (auto-detected Cargo.toml)\nname = \"{}\"\ntarget = oci\ntags = [\"localhost/{}:v1\"]\nignore = [\".git/\", \".draw/\", \"target/\"]\noutput_dcf = \"./generated/image.dcf\"\n\nstages {{\n  builder {{\n    from = \"docker.io/library/rust:1.83-slim\"\n    workdir = /src\n    cache_mounts = [\"/usr/local/cargo/registry\", \"/src/target\"]\n    steps = [\n      {{ copy = {{ src = \".\", dst = \"/src\" }} }}\n      {{ run = \"cargo build --release && mkdir -p /out && cp target/release/{} /out/app\" }}\n    ]\n  }}\n  runtime {{\n    from = \"docker.io/library/debian:bookworm-slim\"\n    workdir = /app\n    run = [\"apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*\"]\n    copy = [{{ src = \"/out/app\", dst = \"/app/app\", from = builder }}]\n    user = \"65532:65532\"\n    expose = 8080\n    entrypoint = [\"/app/app\"]\n  }}\n}}\n",
+        app_name,
+        app_name,
+        app_name,
+      )
+    }
+    "node" => {
+      return strings.format(
+        "// Multi-stage Node.js OCI image recipe (auto-detected package.json)\nname = \"{}\"\ntarget = oci\ntags = [\"localhost/{}:v1\"]\nignore = [\".git/\", \".draw/\", \"node_modules/\"]\noutput_dcf = \"./generated/image.dcf\"\n\nstages {{\n  deps {{\n    from = \"docker.io/library/node:22-alpine\"\n    workdir = /app\n    cache_mounts = [\"/root/.npm\"]\n    steps = [\n      {{ copy = {{ src = \"package*.json\", dst = \"/app/\" }} }}\n      {{ run = \"npm ci --omit=dev\" }}\n    ]\n  }}\n  runtime {{\n    from = \"docker.io/library/node:22-alpine\"\n    workdir = /app\n    env {{ NODE_ENV = prod }}\n    copy = [\n      {{ src = \"/app/node_modules\", dst = \"/app/node_modules\", from = deps }}\n      {{ src = \".\", dst = \"/app\" }}\n    ]\n    user = \"node\"\n    expose = 3000\n    cmd = [\"node\", \"index.js\"]\n  }}\n}}\n",
+        app_name,
+        app_name,
+      )
+    }
+    "python" => {
+      return strings.format(
+        "// Multi-stage Python OCI image recipe (auto-detected pyproject.toml)\nname = \"{}\"\ntarget = oci\ntags = [\"localhost/{}:v1\"]\nignore = [\".git/\", \".draw/\", \".venv/\", \"__pycache__/\"]\noutput_dcf = \"./generated/image.dcf\"\n\nstages {{\n  builder {{\n    from = \"docker.io/library/python:3.12-slim\"\n    workdir = /src\n    cache_mounts = [\"/root/.cache/pip\"]\n    steps = [\n      {{ copy = {{ src = \"pyproject.toml\", dst = \"/src/\" }} }}\n      {{ copy = {{ src = \".\", dst = \"/src\" }} }}\n      {{ run = \"python -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir .\" }}\n    ]\n  }}\n  runtime {{\n    from = \"docker.io/library/python:3.12-slim\"\n    workdir = /app\n    env {{\n      PATH = \"/opt/venv/bin:/usr/local/bin:/usr/bin:/bin\"\n      PYTHONUNBUFFERED = \"1\"\n    }}\n    copy = [{{ src = \"/opt/venv\", dst = \"/opt/venv\", from = builder }}]\n    user = \"65532:65532\"\n    expose = 8000\n    cmd = [\"python\", \"-m\", \"{}\"]\n  }}\n}}\n",
+        app_name,
+        app_name,
+        app_name,
+      )
+    }
+    _ => {
+      return "// OCI container image recipe (add `stages { builder { ... } runtime { ... } }` for multi-stage builds)\nname = my-app\ntags = [\"localhost/my-app:v1\"]\nfrom = \"docker.io/library/alpine:3.20\"\nworkdir = /app\nenv { APP_ENV = prod }\nrun = [\"echo 'hello from draw' > /app/banner.txt\"]\nexpose = 8080\ncmd = \"cat /app/banner.txt\"\noutput_dcf = \"./generated/image.dcf\"\n"
+    }
+  }
+}
 
 fn cmd_init(args: []const str) i32 in region {
   if want_help(args) {
@@ -67,21 +202,72 @@ fn cmd_init(args: []const str) i32 in region {
     console.eprintln("{} unknown --target '{}' (expected oci, aws_ami, gcp_image, qemu, or do_image)", err_red("error:"), tgt)
     return 2
   }
-  body: str = ""
+  content: str = ""
+  detected_stack: str = ""
   case tgt {
-    "aws_ami" => { body = "// Golden AWS EC2 worker AMI recipe (Podman + desk agent pre-baked)\nname = desk-worker-ami\ntarget = aws_ami\ntags = [\"desk-worker\"]\noutput_dcf = \"./generated/ami.dcf\"\n\nvm {\n  base_image = \"ami-0c55b159cbfafe1f0\"\n  region = us-east-1\n  instance_type = t3.small\n  disk_size = 20GB\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent, version = \"0.1.0\" }\n  { kind = shell, name = tune, inline = [\"sysctl -w net.ipv4.ip_forward=1\"] }\n]\n" }
-    "gcp_image" => { body = "// Golden GCP Compute worker image recipe (Podman + desk agent pre-baked)\nname = desk-worker-gcp\ntarget = gcp_image\ntags = [\"desk-worker\"]\noutput_dcf = \"./generated/gcp_image.dcf\"\n\nvm {\n  base_image = \"projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64\"\n  project = \"my-gcp-project\"\n  region = us-central1\n  zone = us-central1-a\n  instance_type = e2-small\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent, version = \"0.1.0\" }\n]\n" }
-    "do_image" => { body = "// Golden DigitalOcean custom image recipe: a local QEMU boot runs the provisioners, then draw flattens the\n// disk, uploads it to Spaces and imports it (needs `qemu-img`, `qemu-system-x86_64`, `genisoimage` or `mkisofs`,\n// and DIGITALOCEAN_TOKEN, SPACES_ACCESS_KEY_ID, SPACES_SECRET_ACCESS_KEY in the environment)\nname = desk-worker-do\ntarget = do_image\ntags = [\"desk-worker\"]\noutput_dcf = \"./generated/do_image.dcf\"\n\nvm {\n  base_image = \"./noble-server-cloudimg-amd64.img\"\n  boot = true\n  region = nyc3\n  spaces_bucket = \"my-images\"\n  distribution = \"Ubuntu\"\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent, version = \"0.1.0\" }\n]\n" }
-    "qemu" => { body = "// Local QEMU qcow2 golden VM recipe (needs `qemu-img` on PATH and an existing base_image)\nname = local-vm\ntarget = qemu\ntags = [\"local-vm\"]\noutput_dcf = \"./generated/vm.dcf\"\n\nvm {\n  base_image = \"./base-ubuntu.qcow2\"\n  disk_size = 10GB\n}\n\nprovisioners = [\n  { kind = podman }\n  { kind = desk_agent }\n]\n" }
-    _ => { body = "// OCI container image recipe (add `stages { builder { ... } runtime { ... } }` for multi-stage builds)\nname = my-app\ntags = [\"localhost/my-app:v1\"]\nfrom = \"docker.io/library/alpine:3.20\"\nworkdir = /app\nenv { APP_ENV = prod }\nrun = [\"echo 'hello from draw' > /app/banner.txt\"]\nexpose = 8080\ncmd = \"cat /app/banner.txt\"\noutput_dcf = \"./generated/image.dcf\"\n" }
+    "aws_ami" => { content = strings.format("//@schema {}\n// Golden AWS EC2 worker AMI recipe (Podman + desk agent pre-baked)\nname = desk-worker-ami\ntarget = aws_ami\ntags = [\"desk-worker\"]\noutput_dcf = \"./generated/ami.dcf\"\n\nvm {{\n  base_image = \"ami-0c55b159cbfafe1f0\"\n  region = us-east-1\n  instance_type = t3.small\n  disk_size = 20GB\n}}\n\nprovisioners = [\n  {{ kind = podman }}\n  {{ kind = desk_agent, version = \"0.28.23\" }}\n  {{ kind = shell, name = tune, inline = [\"sysctl -w net.ipv4.ip_forward=1\"] }}\n]\n", schema_path) }
+    "gcp_image" => { content = strings.format("//@schema {}\n// Golden GCP Compute worker image recipe (Podman + desk agent pre-baked)\nname = desk-worker-gcp\ntarget = gcp_image\ntags = [\"desk-worker\"]\noutput_dcf = \"./generated/gcp_image.dcf\"\n\nvm {{\n  base_image = \"projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64\"\n  project = \"my-gcp-project\"\n  region = us-central1\n  zone = us-central1-a\n  instance_type = e2-small\n}}\n\nprovisioners = [\n  {{ kind = podman }}\n  {{ kind = desk_agent, version = \"0.28.23\" }}\n]\n", schema_path) }
+    "do_image" => { content = strings.format("//@schema {}\n// Golden DigitalOcean custom image recipe: a local QEMU boot runs the provisioners, then draw flattens the\n// disk, uploads it to Spaces and imports it (needs `qemu-img`, `qemu-system-x86_64`, `genisoimage` or `mkisofs`,\n// and DIGITALOCEAN_TOKEN, SPACES_ACCESS_KEY_ID, SPACES_SECRET_ACCESS_KEY in the environment)\nname = desk-worker-do\ntarget = do_image\ntags = [\"desk-worker\"]\noutput_dcf = \"./generated/do_image.dcf\"\n\nvm {{\n  base_image = \"./noble-server-cloudimg-amd64.img\"\n  boot = true\n  region = nyc3\n  spaces_bucket = \"my-images\"\n  distribution = \"Ubuntu\"\n}}\n\nprovisioners = [\n  {{ kind = podman }}\n  {{ kind = desk_agent, version = \"0.28.23\" }}\n]\n", schema_path) }
+    "qemu" => { content = strings.format("//@schema {}\n// Local QEMU qcow2 golden VM recipe (needs `qemu-img` on PATH and an existing base_image)\nname = local-vm\ntarget = qemu\ntags = [\"local-vm\"]\noutput_dcf = \"./generated/vm.dcf\"\n\nvm {{\n  base_image = \"./base-ubuntu.qcow2\"\n  disk_size = 10GB\n}}\n\nprovisioners = [\n  {{ kind = podman }}\n  {{ kind = desk_agent }}\n]\n", schema_path) }
+    _ => {
+      detected_stack = detect_project_stack()
+      app_name := infer_cwd_recipe_name("my-app")
+      if detected_stack == "dockerfile" || detected_stack == "containerfile" {
+        df_file: str = "Dockerfile"
+        if detected_stack == "containerfile" { df_file = "Containerfile" }
+        raw_df := fs.read_text_bounded(df_file, 4 * 1024 * 1024) catch ""
+        if raw_df.len > 0 {
+          imp := core.import_dockerfile_to_dcf(raw_df, app_name, schema_path)
+          content = imp.dcf
+          warn_p := err_yellow("warning:")
+          for w in imp.warnings {
+            console.eprintln("{} {}", warn_p, w)
+          }
+        } else {
+          detected_stack = ""
+          content = strings.format("//@schema {}\n{}", schema_path, render_stack_oci_body("", app_name))
+        }
+      } else {
+        content = strings.format("//@schema {}\n{}", schema_path, render_stack_oci_body(detected_stack, app_name))
+      }
+    }
   }
-  content := strings.format("//@schema {}\n{}", schema_path, body)
   fs.write_text(out_path, content) catch {
     console.eprintln("{} failed to write '{}'", err_red("error:"), out_path)
     return 1
   }
-  console.println("{} '{}' (target={}, schemas installed for dcf lsp; run: draw validate {} && draw build {})", out_green("created"), out_path, tgt, out_path, out_path)
+  if detected_stack == "dockerfile" {
+    console.println("{} '{}' by importing ./Dockerfile (re-run anytime with: draw import Dockerfile -o {} --force)", out_green("created"), out_path, out_path)
+  } else if detected_stack == "containerfile" {
+    console.println("{} '{}' by importing ./Containerfile (re-run anytime with: draw import Containerfile -o {} --force)", out_green("created"), out_path, out_path)
+  } else if detected_stack.len > 0 {
+    console.println("{} '{}' (target={}, stack={}, schemas installed for dcf lsp; run: draw validate {} && draw build {})", out_green("created"), out_path, tgt, detected_stack, out_path, out_path)
+  } else {
+    console.println("{} '{}' (target={}, schemas installed for dcf lsp; run: draw validate {} && draw build {})", out_green("created"), out_path, tgt, out_path, out_path)
+  }
+  warn_if_draw_not_gitignored()
   return 0
+}
+
+fn format_import_json(in_path: str, out_path: str, name: str, imp: *const core.ImportDockerfileResult) str in region {
+  b := strings.make_builder(512)
+  strings.push_byte(&b, '{')
+  push_json_kv_bool(&b, false, "ok", true)
+  push_json_kv_str(&b, true, "input", in_path)
+  if out_path.len > 0 { push_json_kv_str(&b, true, "output", out_path) }
+  push_json_kv_str(&b, true, "name", name)
+  push_json_kv_usize(&b, true, "stages", imp.stage_count)
+  strings.push(&b, ",\"warnings\":[")
+  for i in 0..imp.warnings.len {
+    if i > 0 { strings.push_byte(&b, ',') }
+    push_json_str(&b, imp.warnings[i])
+  }
+  strings.push_byte(&b, ']')
+  if out_path.len == 0 {
+    push_json_kv_str(&b, true, "content", imp.dcf)
+  }
+  strings.push_byte(&b, '}')
+  return strings.text(&b)
 }
 
 fn cmd_import(args: []const str) i32 in region {
@@ -89,42 +275,94 @@ fn cmd_import(args: []const str) i32 in region {
     help_import()
     return 0
   }
-  ferr := validate_flags("import", args, ["-f", "--force"], ["-o", "--out", "--name"])
+  ferr := validate_flags("import", args, ["-f", "--force", "--json"], ["-o", "--out", "--name"])
   if ferr.len > 0 {
     console.eprintln("{} {}", err_red("error:"), ferr)
     return 2
   }
+  as_json := kit.has_flag(args, "--json")
   in_path := first_positional(args)
   if in_path.len == 0 {
-    console.eprintln("usage: draw import <Dockerfile> [-o|--out image.dcf] [--name NAME] [-f|--force]")
-    return 2
+    if fs.exists("Dockerfile") {
+      in_path = "Dockerfile"
+    } else if fs.exists("Containerfile") {
+      in_path = "Containerfile"
+    } else {
+      msg := "no Dockerfile given and neither ./Dockerfile nor ./Containerfile found"
+      if as_json {
+        console.println("{}", format_error_json("", msg, 0))
+      } else {
+        console.eprintln("{} {}; usage: draw import [Dockerfile] [-o|--out image.dcf] [--name NAME] [-f|--force] [--json]", err_red("error:"), msg)
+      }
+      return 2
+    }
   }
   out_path := kit.find_flag(args, "-o")
   if out_path.len == 0 { out_path = kit.find_flag(args, "--out") }
   force := kit.has_flag(args, "--force") || kit.has_flag(args, "-f")
-  rname := flag_or(args, "--name", "imported-app")
+  rname := kit.find_flag(args, "--name")
+  if rname.len == 0 {
+    rname = infer_cwd_recipe_name("imported-app")
+  }
   if !core.is_safe_recipe_name(rname) {
-    console.eprintln("{} invalid --name '{}': only letters, digits, '.', '_' and '-' are allowed (cannot start with '.' or contain '..')", err_red("error:"), rname)
+    msg := strings.format("invalid --name '{}': only letters, digits, '.', '_' and '-' are allowed (cannot start with '.' or contain '..')", rname)
+    if as_json {
+      console.println("{}", format_error_json(in_path, msg, 0))
+    } else {
+      console.eprintln("{} {}", err_red("error:"), msg)
+    }
     return 2
   }
   if out_path.len > 0 && fs.exists(out_path) && !force {
-    console.eprintln("{} '{}' already exists (pass --force to overwrite)", err_red("error:"), out_path)
+    msg := strings.format("'{}' already exists (pass --force to overwrite)", out_path)
+    if as_json {
+      console.println("{}", format_error_json(out_path, msg, 0))
+    } else {
+      console.eprintln("{} {}", err_red("error:"), msg)
+    }
     return 1
   }
   raw := fs.read_text_bounded(in_path, 4 * 1024 * 1024) catch {
-    console.eprintln("{} cannot read '{}'", err_red("error:"), in_path)
+    msg := strings.format("cannot read '{}'", in_path)
+    if as_json {
+      console.println("{}", format_error_json(in_path, msg, 0))
+    } else {
+      console.eprintln("{} {}", err_red("error:"), msg)
+    }
     return 1
   }
   schema_path := "$draw/recipe"
-  dcf_text := core.convert_dockerfile_to_dcf(raw, rname, schema_path)
+  imp := core.import_dockerfile_to_dcf(raw, rname, schema_path)
   if out_path.len > 0 {
-    fs.write_text(out_path, dcf_text) catch {
-      console.eprintln("{} failed to write '{}'", err_red("error:"), out_path)
+    fs.write_text(out_path, imp.dcf) catch {
+      msg := strings.format("failed to write '{}'", out_path)
+      if as_json {
+        console.println("{}", format_error_json(out_path, msg, 0))
+      } else {
+        console.eprintln("{} {}", err_red("error:"), msg)
+      }
       return 1
     }
+    if as_json {
+      console.println("{}", format_import_json(in_path, out_path, rname, &imp))
+      return 0
+    }
+    warn_p := err_yellow("warning:")
+    for w in imp.warnings {
+      console.eprintln("{} {}", warn_p, w)
+    }
     console.println("{} '{}' -> '{}' (run: draw validate {} && draw build {})", out_green("converted"), in_path, out_path, out_path, out_path)
+    warn_if_draw_not_gitignored()
   } else {
-    console.print("{}", dcf_text)
+    if as_json {
+      console.println("{}", format_import_json(in_path, "", rname, &imp))
+      return 0
+    }
+    warn_p := err_yellow("warning:")
+    for w in imp.warnings {
+      console.eprintln("{} {}", warn_p, w)
+    }
+    console.print("{}", imp.dcf)
   }
   return 0
 }
@@ -188,6 +426,7 @@ fn cmd_render(args: []const str) i32 in region {
     "--push",
     "--sign",
     "--no-cache",
+    "--no-sbom",
     "--dry-run",
     "--allow-unenforced-policy",
     "--no-tls-verify",
@@ -198,6 +437,11 @@ fn cmd_render(args: []const str) i32 in region {
   ferr := validate_flags("render", args, render_bools, BuildValFlags)
   if ferr.len > 0 {
     console.eprintln("{} {}", err_red("error:"), ferr)
+    return 2
+  }
+  eerr := validate_build_engine(args)
+  if eerr.len > 0 {
+    console.eprintln("{}", eerr)
     return 2
   }
   path := resolve_recipe_path(args)
@@ -273,12 +517,22 @@ fn format_error_json(path: str, err: str, duration_ms: i64) str in region {
   return strings.text(&b)
 }
 
+fn quiet_build_ref(res: *const core.BuildResult) str in region {
+  if res.target == "oci" {
+    if res.pushed && res.digest_pullable && res.image_digest.len > 0 {
+      return core.image_digest_ref(res)
+    }
+    return res.primary_tag
+  }
+  return res.artifact_id
+}
+
 fn cmd_build(args: []const str) i32 in region {
   if want_help(args) {
     help_build()
     return 0
   }
-  ferr := validate_flags("build", args, BuildJsonBoolFlags, BuildValFlags)
+  ferr := validate_flags("build", args, BuildCmdBoolFlags, BuildValFlags)
   if ferr.len > 0 {
     console.eprintln("{} {}", err_red("error:"), ferr)
     return 2
@@ -288,7 +542,13 @@ fn cmd_build(args: []const str) i32 in region {
     console.eprintln("{}", terr)
     return 2
   }
+  eerr := validate_build_engine(args)
+  if eerr.len > 0 {
+    console.eprintln("{}", eerr)
+    return 2
+  }
   as_json := kit.has_flag(args, "--json")
+  quiet := kit.has_flag(args, "--quiet") || kit.has_flag(args, "-q")
   path := resolve_recipe_path(args)
   if path.len == 0 {
     print_missing_recipe_error()
@@ -318,6 +578,15 @@ fn cmd_build(args: []const str) i32 in region {
     console.println("{}", format_build_json(&res, opts.dry_run, dur_ms))
     if res.ok { return 0 }
     return 1
+  }
+
+  if quiet {
+    if !res.ok {
+      console.eprintln("{} {} ({})", err_red("build failed:"), res.error, format_duration_ms(dur_ms))
+      return 1
+    }
+    console.println("{}", quiet_build_ref(&res))
+    return 0
   }
 
   if res.warning.len > 0 {
@@ -405,6 +674,7 @@ fn cmd_bake(args: []const str) i32 in region {
   }
   bake_vals: []const str = [
     "--target",
+    "--engine",
     "--arg",
     "--secret",
     "--platform",
@@ -415,7 +685,7 @@ fn cmd_bake(args: []const str) i32 in region {
     "--emit-dcf",
     "--timeout",
   ]
-  ferr := validate_flags("bake", args, BuildJsonBoolFlags, bake_vals)
+  ferr := validate_flags("bake", args, BuildCmdBoolFlags, bake_vals)
   if ferr.len > 0 {
     console.eprintln("{} {}", err_red("error:"), ferr)
     return 2
@@ -425,7 +695,13 @@ fn cmd_bake(args: []const str) i32 in region {
     console.eprintln("{}", terr)
     return 2
   }
+  eerr := validate_build_engine(args)
+  if eerr.len > 0 {
+    console.eprintln("{}", eerr)
+    return 2
+  }
   as_json := kit.has_flag(args, "--json")
+  quiet := kit.has_flag(args, "--quiet") || kit.has_flag(args, "-q")
   path := first_positional(args)
   if path.len == 0 { path = "bake.dcf" }
   t0 := time.monotonic_now()
@@ -441,7 +717,7 @@ fn cmd_bake(args: []const str) i32 in region {
   selected := collect_multi_flag(args, "--target")
   opts := build_opts_from_args(args)
   run_res := core.BakeRunResult{}
-  if as_json {
+  if as_json || quiet {
     run_res = core.run_bake(&loaded.bake, selected, &opts)
   } else {
     run_res = core.run_bake_with_progress(&loaded.bake, selected, &opts, print_bake_progress)
@@ -454,6 +730,18 @@ fn cmd_bake(args: []const str) i32 in region {
     if run_res.ok { return 0 }
     return 1
   }
+  if quiet {
+    if !run_res.ok {
+      console.eprintln("{} {} ({})", err_red("bake failed:"), run_res.error, format_duration_ms(total_ms))
+      return 1
+    }
+    for tr in run_res.results {
+      region ref_mem(label: "draw.bake.quiet_ref", limit: 16 * 1024) {
+        console.println("{}", quiet_build_ref(&tr.result))
+      }
+    }
+    return 0
+  }
   if !run_res.ok {
     console.eprintln("{} {} ({})", err_red("bake failed:"), run_res.error, format_duration_ms(total_ms))
     return 1
@@ -463,29 +751,68 @@ fn cmd_bake(args: []const str) i32 in region {
   return 0
 }
 
+fn format_sign_json(
+  name: str,
+  tag: str,
+  digest: str,
+  sig_path: str,
+  prov_path: str,
+  sbom_path: str,
+  pub_path: str,
+  pushed: bool,
+) str in region {
+  b := strings.make_builder(384)
+  strings.push_byte(&b, '{')
+  push_json_kv_bool(&b, false, "ok", true)
+  push_json_kv_str(&b, true, "name", name)
+  push_json_kv_str(&b, true, "tag", tag)
+  push_json_kv_str(&b, true, "digest", digest)
+  push_json_kv_str(&b, true, "signature_path", sig_path)
+  if prov_path.len > 0 { push_json_kv_str(&b, true, "provenance_path", prov_path) }
+  if sbom_path.len > 0 { push_json_kv_str(&b, true, "sbom_path", sbom_path) }
+  if pub_path.len > 0 { push_json_kv_str(&b, true, "pubkey_path", pub_path) }
+  push_json_kv_bool(&b, true, "pushed", pushed)
+  strings.push_byte(&b, '}')
+  return strings.text(&b)
+}
+
 fn cmd_sign(args: []const str) i32 in region out {
   if want_help(args) {
     help_sign()
     return 0
   }
-  ferr := validate_flags("sign", args, ["--push", "--no-tls-verify"], ["--key"])
+  ferr := validate_flags("sign", args, ["--push", "--no-tls-verify", "--json"], ["--key"])
   if ferr.len > 0 {
     console.eprintln("{} {}", err_red("error:"), ferr)
     return 2
   }
+  as_json := kit.has_flag(args, "--json")
   path := resolve_recipe_path(args)
   if path.len == 0 {
-    print_missing_recipe_error()
+    if as_json {
+      console.println("{}", format_error_json("", format_missing_recipe_error(), 0))
+    } else {
+      print_missing_recipe_error()
+    }
     return 2
   }
   loaded := core.load_recipe_file(path)
   if !loaded.ok {
-    console.eprintln("error: {}", loaded.error)
+    if as_json {
+      console.println("{}", format_error_json(path, loaded.error, 0))
+    } else {
+      console.eprintln("error: {}", loaded.error)
+    }
     return 1
   }
   r := &loaded.recipe
   if r.target != "oci" {
-    console.eprintln("error: draw sign signs OCI images; sign '{}' ({}) with `draw build --sign`", r.name, r.target)
+    msg := strings.format("draw sign signs OCI images; sign '{}' ({}) with `draw build --sign`", r.name, r.target)
+    if as_json {
+      console.println("{}", format_error_json(path, msg, 0))
+    } else {
+      console.eprintln("error: {}", msg)
+    }
     return 1
   }
   tag: str = ""
@@ -509,25 +836,28 @@ fn cmd_sign(args: []const str) i32 in region out {
   }
   if push {
     if core.local_image_id(cli, tag).len == 0 {
-      console.eprintln("error: no local image '{}'; build and push it first (draw build {} --push) — draw signs the image it pushed, never whatever the registry tag points at", tag, path)
+      msg := strings.format("no local image '{}'; build and push it first (draw build {} --push) — draw signs the image it pushed, never whatever the registry tag points at", tag, path)
+      if as_json { console.println("{}", format_error_json(path, msg, 0)) } else { console.eprintln("error: {}", msg) }
       return 1
     }
     digest = core.local_pushed_digest(cli, tag)
     if digest.len == 0 {
-      console.eprintln("error: the local image '{}' has no record of being pushed; push it with `draw build {} --push` first — draw signs the digest it pushed, never whatever the registry tag points at", tag, path)
+      msg := strings.format("the local image '{}' has no record of being pushed; push it with `draw build {} --push` first — draw signs the digest it pushed, never whatever the registry tag points at", tag, path)
+      if as_json { console.println("{}", format_error_json(path, msg, 0)) } else { console.eprintln("error: {}", msg) }
       return 1
     }
     sess = core.oci_session_open(tag, "pull,push", tls_v)
     has_sess = true
     merr := core.oci_session_tag_mismatch(&sess, tag, digest)
     if merr.len > 0 {
-      console.eprintln("error: {}", merr)
+      if as_json { console.println("{}", format_error_json(path, merr, 0)) } else { console.eprintln("error: {}", merr) }
       return 1
     }
   } else {
     digest = core.resolve_local_image_digest(cli, tag)
     if digest.len == 0 {
-      console.eprintln("error: cannot resolve the digest of image '{}'; build it first (draw build {}) — draw signs the image digest, never a tag or recipe hash", tag, path)
+      msg := strings.format("cannot resolve the digest of image '{}'; build it first (draw build {}) — draw signs the image digest, never a tag or recipe hash", tag, path)
+      if as_json { console.println("{}", format_error_json(path, msg, 0)) } else { console.eprintln("error: {}", msg) }
       return 1
     }
   }
@@ -557,7 +887,8 @@ fn cmd_sign(args: []const str) i32 in region out {
 
   kpath := flag_or(args, "--key", r.signing_key)
   sig_path := core.sign_build_result(r.name, &res, kpath) catch {
-    console.eprintln("error: failed to sign artifact '{}'", r.name)
+    msg := strings.format("failed to sign artifact '{}'", r.name)
+    if as_json { console.println("{}", format_error_json(path, msg, 0)) } else { console.eprintln("error: {}", msg) }
     return 1
   }
   pub_path: str = ""
@@ -569,31 +900,41 @@ fn cmd_sign(args: []const str) i32 in region out {
     }
   }
   prov_path := strings.format(".draw/{}.slsa.intoto.json", r.name)
+  has_prov := fs.exists(prov_path)
   if push {
     perr := core.oci_session_push_attestation(&sess, tag, digest, sig_path)
     if perr.len > 0 {
-      console.eprintln("error: failed to push OCI attestation for '{}': {}", tag, perr)
+      msg := strings.format("failed to push OCI attestation for '{}': {}", tag, perr)
+      if as_json { console.println("{}", format_error_json(path, msg, 0)) } else { console.eprintln("error: {}", msg) }
       return 1
     }
-    console.println("pushed OCI attestation -> {}.sig", tag)
-    if fs.exists(prov_path) {
+    if !as_json { console.println("pushed OCI attestation -> {}.sig", tag) }
+    if has_prov {
       prerr := core.oci_session_push_provenance(&sess, tag, digest, prov_path)
       if prerr.len > 0 {
-        console.eprintln("error: failed to push OCI provenance for '{}': {}", tag, prerr)
+        msg := strings.format("failed to push OCI provenance for '{}': {}", tag, prerr)
+        if as_json { console.println("{}", format_error_json(path, msg, 0)) } else { console.eprintln("error: {}", msg) }
         return 1
       }
-      console.println("pushed OCI DSSE SLSA v1.0 provenance -> {}.att", tag)
+      if !as_json { console.println("pushed OCI DSSE SLSA v1.0 provenance -> {}.att", tag) }
     }
     if fs.exists(res.sbom_path) {
       serr := core.oci_session_push_signed_sbom(&sess, tag, digest, res.sbom_path)
       if serr.len > 0 {
-        console.eprintln("error: failed to push the signed SBOM for '{}': {}", tag, serr)
+        msg := strings.format("failed to push the signed SBOM for '{}': {}", tag, serr)
+        if as_json { console.println("{}", format_error_json(path, msg, 0)) } else { console.eprintln("error: {}", msg) }
         return 1
       }
-      console.println("pushed signed SPDX SBOM -> {}.spdx", tag)
+      if !as_json { console.println("pushed signed SPDX SBOM -> {}.spdx", tag) }
     }
   }
-  if fs.exists(prov_path) {
+  prov_out: str = ""
+  if has_prov { prov_out = prov_path }
+  if as_json {
+    console.println("{}", format_sign_json(r.name, tag, digest, sig_path, prov_out, res.sbom_path, pub_path, push))
+    return 0
+  }
+  if has_prov {
     console.println("signed '{}' {} -> {} + {} (pubkey={})", r.name, digest, sig_path, prov_path, pub_path)
   } else {
     console.println("signed '{}' {} -> {} (pubkey={})", r.name, digest, sig_path, pub_path)
@@ -611,19 +952,40 @@ fn looks_like_local_file_path(s: str) bool {
   return false
 }
 
+fn format_verify_json(vr: *const core.VerifyResult) str in region {
+  b := strings.make_builder(256)
+  strings.push_byte(&b, '{')
+  push_json_kv_bool(&b, false, "ok", vr.ok)
+  if vr.artifact.len > 0 { push_json_kv_str(&b, true, "artifact", vr.artifact) }
+  if vr.primary_tag.len > 0 { push_json_kv_str(&b, true, "primary_tag", vr.primary_tag) }
+  if vr.digest.len > 0 { push_json_kv_str(&b, true, "digest", vr.digest) }
+  push_json_kv_bool(&b, true, "slsa_verified", vr.slsa_verified)
+  push_json_kv_bool(&b, true, "sbom_verified", vr.sbom_verified)
+  push_json_kv_bool(&b, true, "sbom_skipped", vr.sbom_skipped)
+  if vr.error.len > 0 { push_json_kv_str(&b, true, "error", vr.error) }
+  strings.push_byte(&b, '}')
+  return strings.text(&b)
+}
+
 fn cmd_verify(args: []const str) i32 in region {
   if want_help(args) {
     help_verify()
     return 0
   }
-  ferr := validate_flags("verify", args, ["--provenance", "--skip-sbom", "--no-tls-verify"], ["--pub"])
+  ferr := validate_flags("verify", args, ["--provenance", "--skip-sbom", "--no-tls-verify", "--json"], ["--pub"])
   if ferr.len > 0 {
     console.eprintln("{} {}", err_red("error:"), ferr)
     return 2
   }
+  as_json := kit.has_flag(args, "--json")
   sig_path := first_positional(args)
   if sig_path.len == 0 {
-    console.eprintln("usage: draw verify <sig.json|slsa.intoto.json|registry/repo:tag> --pub KEY [--provenance] [--skip-sbom] [--no-tls-verify]")
+    if as_json {
+      vr_err := core.VerifyResult{ ok: false, error: "missing signature, provenance, or image argument" }
+      console.println("{}", format_verify_json(&vr_err))
+    } else {
+      console.eprintln("usage: draw verify <sig.json|slsa.intoto.json|registry/repo:tag> --pub KEY [--provenance] [--skip-sbom] [--no-tls-verify] [--json]")
+    }
     return 2
   }
   // The trust root comes from the caller: --pub, else $DRAW_PUB_KEY. Never from the signature itself.
@@ -632,7 +994,13 @@ fn cmd_verify(args: []const str) i32 in region {
     pub_arg = kit.env_or(core.TrustedKeyEnv, "")
   }
   if pub_arg.len == 0 {
-    console.eprintln("{} no trusted public key given: pass --pub <key.pub|base64> (or set {}); draw never trusts the key embedded in a signature", err_red("VERIFY FAILED:"), core.TrustedKeyEnv)
+    msg := strings.format("no trusted public key given: pass --pub <key.pub|base64> (or set {}); draw never trusts the key embedded in a signature", core.TrustedKeyEnv)
+    if as_json {
+      vr_err := core.VerifyResult{ ok: false, error: msg }
+      console.println("{}", format_verify_json(&vr_err))
+    } else {
+      console.eprintln("{} {}", err_red("VERIFY FAILED:"), msg)
+    }
     return 1
   }
   want_prov := kit.has_flag(args, "--provenance")
@@ -650,6 +1018,11 @@ fn cmd_verify(args: []const str) i32 in region {
     vr = core.verify_slsa_provenance_file(sig_path, pub_arg, require_sbom)
   } else {
     vr = core.verify_signature_file(sig_path, pub_arg, require_sbom)
+  }
+  if as_json {
+    console.println("{}", format_verify_json(&vr))
+    if vr.ok { return 0 }
+    return 1
   }
   if !vr.ok {
     console.eprintln("{} {}", err_red("VERIFY FAILED:"), vr.error)
@@ -720,6 +1093,7 @@ fn cmd_watch(args: []const str) i32 in region {
     "--push",
     "--sign",
     "--no-cache",
+    "--no-sbom",
     "--dry-run",
     "--allow-unenforced-policy",
     "--no-tls-verify",
@@ -728,6 +1102,9 @@ fn cmd_watch(args: []const str) i32 in region {
   ]
   watch_vals: []const str = [
     "--interval",
+    "-t",
+    "--tag",
+    "--engine",
     "--arg",
     "--secret",
     "--platform",
@@ -746,6 +1123,11 @@ fn cmd_watch(args: []const str) i32 in region {
   terr := validate_build_timeout(args)
   if terr.len > 0 {
     console.eprintln("{}", terr)
+    return 2
+  }
+  eerr := validate_build_engine(args)
+  if eerr.len > 0 {
+    console.eprintln("{}", eerr)
     return 2
   }
   path := resolve_recipe_path(args)
@@ -942,7 +1324,7 @@ fn cmd_watch(args: []const str) i32 in region {
   return 0
 }
 
-fn format_inspect_json(
+fn format_inspect_json_ex(
   r: *const core.RecipeSpec,
   primary_tag: str,
   ctx_h: str,
@@ -950,8 +1332,10 @@ fn format_inspect_json(
   render_h: str,
   cache_status: str,
   cache_id: str,
+  include_files: bool,
+  entries: []const core.ContextEntry,
 ) str in region {
-  b := strings.make_builder(384)
+  b := strings.make_builder(384 + entries.len * 64)
   strings.push_byte(&b, '{')
   push_json_kv_bool(&b, false, "ok", true)
   push_json_kv_str(&b, true, "recipe", r.name)
@@ -963,8 +1347,41 @@ fn format_inspect_json(
   if render_h.len > 0 { push_json_kv_str(&b, true, "render_hash", render_h) }
   if cache_status.len > 0 { push_json_kv_str(&b, true, "cache_status", cache_status) }
   if cache_id.len > 0 { push_json_kv_str(&b, true, "cache_id", cache_id) }
+  if include_files {
+    file_count: usize = 0
+    total_bytes: u64 = 0
+    strings.push(&b, ",\"context_files\":[")
+    emitted: usize = 0
+    for e in entries {
+      if e.rel.len == 0 || e.kind == "dir" { continue }
+      if emitted > 0 { strings.push_byte(&b, ',') }
+      strings.push_byte(&b, '{')
+      push_json_kv_str(&b, false, "path", e.rel)
+      push_json_kv_str(&b, true, "kind", e.kind)
+      push_json_kv_u64(&b, true, "size", e.size)
+      strings.push_byte(&b, '}')
+      emitted += 1
+      file_count += 1
+      if e.kind == "file" { total_bytes += e.size }
+    }
+    strings.push_byte(&b, ']')
+    push_json_kv_usize(&b, true, "context_file_count", file_count)
+    push_json_kv_u64(&b, true, "context_total_bytes", total_bytes)
+  }
   strings.push_byte(&b, '}')
   return strings.text(&b)
+}
+
+fn format_inspect_json(
+  r: *const core.RecipeSpec,
+  primary_tag: str,
+  ctx_h: str,
+  emit_p: str,
+  render_h: str,
+  cache_status: str,
+  cache_id: str,
+) str in region {
+  return format_inspect_json_ex(r, primary_tag, ctx_h, emit_p, render_h, cache_status, cache_id, false, [])
 }
 
 fn cmd_inspect(args: []const str) i32 in region {
@@ -972,12 +1389,31 @@ fn cmd_inspect(args: []const str) i32 in region {
     help_inspect()
     return 0
   }
-  ferr := validate_flags("inspect", args, BuildJsonBoolFlags, BuildValFlags)
+  inspect_bools: []const str = [
+    "--files",
+    "--push",
+    "--sign",
+    "--no-cache",
+    "--no-sbom",
+    "--dry-run",
+    "--allow-unenforced-policy",
+    "--no-tls-verify",
+    "-v",
+    "--verbose",
+    "--json",
+  ]
+  ferr := validate_flags("inspect", args, inspect_bools, BuildValFlags)
   if ferr.len > 0 {
     console.eprintln("{} {}", err_red("error:"), ferr)
     return 2
   }
+  eerr := validate_build_engine(args)
+  if eerr.len > 0 {
+    console.eprintln("{}", eerr)
+    return 2
+  }
   as_json := kit.has_flag(args, "--json")
+  want_files := kit.has_flag(args, "--files")
   path := resolve_recipe_path(args)
   if path.len == 0 {
     print_missing_recipe_error()
@@ -998,8 +1434,12 @@ fn cmd_inspect(args: []const str) i32 in region {
   opts := build_opts_from_args(args)
   emit_p := effective_emit_path(r, &opts)
   ctx_h: str = ""
+  ctx_entries: []core.ContextEntry
   if r.target == "oci" {
     ctx_h = core.hash_context_dir_with_ignores(r.context, emit_p, r.ignore)
+    if want_files {
+      ctx_entries = core.context_entries(r.context, emit_p, r.ignore)
+    }
   } else {
     ctx_h = core.sha256_short_hex(core.render_vm_provision_script(r))
   }
@@ -1009,7 +1449,7 @@ fn cmd_inspect(args: []const str) i32 in region {
   cache_id: str = ""
   if r.target == "oci" {
     render_h = core.containerfile_render_hash(r, ctx_h, &opts)
-    cli := core.detect_oci_builder()
+    cli := core.resolve_oci_builder(opts.engine)
     if cli.len > 0 {
       cid := core.check_oci_cache(cli, primary_tag, r.recipe_hash, ctx_h, render_h)
       if cid.len > 0 {
@@ -1021,7 +1461,7 @@ fn cmd_inspect(args: []const str) i32 in region {
     }
   }
   if as_json {
-    console.println("{}", format_inspect_json(r, primary_tag, ctx_h, emit_p, render_h, cache_status, cache_id))
+    console.println("{}", format_inspect_json_ex(r, primary_tag, ctx_h, emit_p, render_h, cache_status, cache_id, want_files, ctx_entries))
     return 0
   }
   console.println("{}       {}", out_cyan("Recipe:"), r.name)
@@ -1038,6 +1478,29 @@ fn cmd_inspect(args: []const str) i32 in region {
       console.println("{} {} ({})", out_cyan("Cache Status:"), out_green("HIT"), cache_id)
     } else if cache_status == "MISS" {
       console.println("{} {} (rebuild required)", out_cyan("Cache Status:"), out_yellow("MISS"))
+    }
+    if want_files {
+      file_count: usize = 0
+      total_bytes: u64 = 0
+      for e in ctx_entries {
+        if e.rel.len == 0 || e.kind == "dir" { continue }
+        file_count += 1
+        if e.kind == "file" { total_bytes += e.size }
+      }
+      console.println("{} ({} file(s), {})", out_cyan("Context Files:"), file_count, format_human_bytes(total_bytes))
+      for e in ctx_entries {
+        if e.rel.len == 0 || e.kind == "dir" { continue }
+        region row_mem(label: "draw.inspect.file_row", limit: 16 * 1024) {
+          sz_s := format_human_bytes(e.size)
+          if e.kind == "symlink" { sz_s = "symlink" } else if e.kind != "file" { sz_s = e.kind }
+          pad_b := strings.make_builder(16)
+          if sz_s.len < 10 {
+            for _ in 0..10 - sz_s.len { strings.push_byte(&pad_b, ' ') }
+          }
+          strings.push(&pad_b, sz_s)
+          console.println("  {}  {}", out_dim(strings.text(&pad_b)), e.rel)
+        }
+      }
     }
   }
   return 0
@@ -1117,19 +1580,13 @@ fn parse_history_entries(raw: str, limit: usize) []HistoryEntry in region {
     #push(&entries, parse_history_line(line))
   }
   all := entries[..]
-  if limit > 0 && all.len > limit {
-    return all[all.len - limit..]
-  }
+  if limit > 0 && all.len > limit { return all[all.len - limit..] }
   return all
 }
 
 fn short_artifact_id(id: str) str in region {
-  if strings.starts_with(id, "sha256:") && id.len > 19 {
-    return id[..19]
-  }
-  if id.len > 32 {
-    return strings.format("{}...", id[..29])
-  }
+  if strings.starts_with(id, "sha256:") && id.len > 19 { return id[..19] }
+  if id.len > 32 { return strings.format("{}...", id[..29]) }
   return id
 }
 
@@ -1280,19 +1737,57 @@ fn cmd_history(args: []const str) i32 in region {
   return 0
 }
 
+fn format_sbom_json(
+  ok: bool,
+  path: str,
+  components: usize,
+  sha256_val: str,
+  policy_checked: bool,
+  policy_passed: bool,
+  violations: []const str,
+  pushed: bool,
+  err: str,
+) str in region {
+  b := strings.make_builder(384)
+  strings.push_byte(&b, '{')
+  push_json_kv_bool(&b, false, "ok", ok)
+  if path.len > 0 { push_json_kv_str(&b, true, "path", path) }
+  push_json_kv_usize(&b, true, "components", components)
+  if sha256_val.len > 0 { push_json_kv_str(&b, true, "sha256", sha256_val) }
+  push_json_kv_bool(&b, true, "policy_checked", policy_checked)
+  push_json_kv_bool(&b, true, "policy_passed", policy_passed)
+  if violations.len > 0 {
+    strings.push(&b, ",\"violations\":[")
+    for i in 0..violations.len {
+      if i > 0 { strings.push_byte(&b, ',') }
+      push_json_str(&b, violations[i])
+    }
+    strings.push_byte(&b, ']')
+  }
+  push_json_kv_bool(&b, true, "pushed", pushed)
+  if err.len > 0 { push_json_kv_str(&b, true, "error", err) }
+  strings.push_byte(&b, '}')
+  return strings.text(&b)
+}
+
 fn cmd_sbom(args: []const str) i32 in region {
   if want_help(args) {
     help_sbom()
     return 0
   }
-  ferr := validate_flags("sbom", args, ["--push", "--no-inspect", "--no-tls-verify", "--require-packages"], ["-o", "--out", "--deny-pkg", "--max-components"])
+  ferr := validate_flags("sbom", args, ["--push", "--no-inspect", "--no-tls-verify", "--require-packages", "--json"], ["-o", "--out", "--deny-pkg", "--max-components"])
   if ferr.len > 0 {
     console.eprintln("{} {}", err_red("error:"), ferr)
     return 2
   }
+  as_json := kit.has_flag(args, "--json")
   path := resolve_recipe_path(args)
   if path.len == 0 {
-    print_missing_recipe_error()
+    if as_json {
+      console.println("{}", format_error_json("", format_missing_recipe_error(), 0))
+    } else {
+      print_missing_recipe_error()
+    }
     return 2
   }
   max_c_raw := kit.find_flag(args, "--max-components")
@@ -1307,7 +1802,11 @@ fn cmd_sbom(args: []const str) i32 in region {
   }
   loaded := core.load_recipe_file(path)
   if !loaded.ok {
-    console.eprintln("error: {}", loaded.error)
+    if as_json {
+      console.println("{}", format_error_json(path, loaded.error, 0))
+    } else {
+      console.eprintln("error: {}", loaded.error)
+    }
     return 1
   }
   r := &loaded.recipe
@@ -1341,10 +1840,16 @@ fn cmd_sbom(args: []const str) i32 in region {
   if out_arg.len == 0 { out_arg = kit.find_flag(args, "-o") }
   sb := core.write_cyclonedx_sbom(r, &res, out_arg, inspect_live)
   if !sb.ok {
-    console.eprintln("error: {}", sb.error)
+    if as_json {
+      console.println("{}", format_sbom_json(false, "", 0, "", false, false, [], false, sb.error))
+    } else {
+      console.eprintln("error: {}", sb.error)
+    }
     return 1
   }
-  console.println("wrote CycloneDX 1.5 SBOM -> {} ({} component(s), sha256={})", sb.path, sb.components, sb.sha256)
+  if !as_json {
+    console.println("wrote CycloneDX 1.5 SBOM -> {} ({} component(s), sha256={})", sb.path, sb.components, sb.sha256)
+  }
   // The recipe's `sbom { ... }` gate always applies; CLI flags add to it.
   cli_deny := collect_multi_flag(args, "--deny-pkg")
   deny_list: [..]str
@@ -1354,45 +1859,78 @@ fn cmd_sbom(args: []const str) i32 in region {
   deny_pkgs := deny_list[..]
   if max_c == 0 { max_c = r.sbom_policy.max_components }
   require_pkgs := r.sbom_policy.require_packages || kit.has_flag(args, "--require-packages")
+  policy_checked := false
+  policy_passed := true
   if deny_pkgs.len > 0 || max_c > 0 || require_pkgs {
+    policy_checked = true
     // A policy is never judged on a partial package list.
     if sb.scan_error.len > 0 {
-      console.eprintln("{} package scan of '{}' did not complete, so the policy cannot be enforced: {}", err_red("SBOM POLICY VIOLATION:"), tag, sb.scan_error)
+      msg := strings.format("package scan of '{}' did not complete, so the policy cannot be enforced: {}", tag, sb.scan_error)
+      if as_json {
+        console.println("{}", format_sbom_json(false, sb.path, sb.components, sb.sha256, true, false, [msg], false, msg))
+      } else {
+        console.eprintln("{} {}", err_red("SBOM POLICY VIOLATION:"), msg)
+      }
       return 1
     }
     pol := core.check_sbom_policy_ext(sb.path, deny_pkgs, max_c, require_pkgs)
     if !pol.ok {
-      viol_prefix := err_red("SBOM POLICY VIOLATION:")
-      for v in pol.violations {
-        console.eprintln("{} {}", viol_prefix, v)
+      if as_json {
+        console.println("{}", format_sbom_json(false, sb.path, sb.components, sb.sha256, true, false, pol.violations, false, "SBOM policy violation"))
+      } else {
+        viol_prefix := err_red("SBOM POLICY VIOLATION:")
+        for v in pol.violations {
+          console.eprintln("{} {}", viol_prefix, v)
+        }
       }
       return 1
     }
-    console.println("SBOM policy check {} ({} component(s))", out_green("PASSED"), pol.components)
+    if !as_json {
+      console.println("SBOM policy check {} ({} component(s))", out_green("PASSED"), pol.components)
+    }
   }
+  pushed := false
   if kit.has_flag(args, "--push") {
     tls_v := r.tls_verify && !kit.has_flag(args, "--no-tls-verify")
     // Bind the pushed SBOM to the digest this machine pushed, refusing if the registry tag moved.
     pushed_dig := core.local_pushed_digest(cli, tag)
     if pushed_dig.len == 0 {
-      console.eprintln("error: the local image '{}' has no record of being pushed; push it with `draw build {} --push` first — draw attaches SBOMs to the digest it pushed, never whatever the registry tag points at", tag, path)
+      msg := strings.format("the local image '{}' has no record of being pushed; push it with `draw build {} --push` first — draw attaches SBOMs to the digest it pushed, never whatever the registry tag points at", tag, path)
+      if as_json { console.println("{}", format_sbom_json(false, sb.path, sb.components, sb.sha256, policy_checked, policy_passed, [], false, msg)) } else { console.eprintln("error: {}", msg) }
       return 1
     }
     sess := core.oci_session_open(tag, "pull,push", tls_v)
     defer core.oci_session_close(&sess)
     merr := core.oci_session_tag_mismatch(&sess, tag, pushed_dig)
     if merr.len > 0 {
-      console.eprintln("error: {}", merr)
+      if as_json { console.println("{}", format_sbom_json(false, sb.path, sb.components, sb.sha256, policy_checked, policy_passed, [], false, merr)) } else { console.eprintln("error: {}", merr) }
       return 1
     }
     perr := core.oci_session_push_sbom(&sess, tag, pushed_dig, sb.path)
     if perr.len > 0 {
-      console.eprintln("error: failed to push CycloneDX SBOM for '{}': {}", tag, perr)
+      msg := strings.format("failed to push CycloneDX SBOM for '{}': {}", tag, perr)
+      if as_json { console.println("{}", format_sbom_json(false, sb.path, sb.components, sb.sha256, policy_checked, policy_passed, [], false, msg)) } else { console.eprintln("error: {}", msg) }
       return 1
     }
-    console.println("pushed OCI CycloneDX SBOM -> {}.sbom", tag)
+    pushed = true
+    if !as_json { console.println("pushed OCI CycloneDX SBOM -> {}.sbom", tag) }
+  }
+  if as_json {
+    console.println("{}", format_sbom_json(true, sb.path, sb.components, sb.sha256, policy_checked, policy_passed, [], pushed, ""))
   }
   return 0
+}
+
+fn format_prune_json(pr: *const core.PruneResult, img_s: str) str in region {
+  b := strings.make_builder(192)
+  strings.push_byte(&b, '{')
+  push_json_kv_bool(&b, false, "ok", true)
+  push_json_kv_usize(&b, true, "files_removed", pr.files_removed)
+  push_json_kv_usize(&b, true, "history_trimmed", pr.history_trimmed)
+  push_json_kv_bool(&b, true, "images_pruned", pr.images_pruned)
+  push_json_kv_str(&b, true, "images", img_s)
+  strings.push_byte(&b, '}')
+  return strings.text(&b)
 }
 
 fn cmd_prune(args: []const str) i32 in region {
@@ -1400,11 +1938,12 @@ fn cmd_prune(args: []const str) i32 in region {
     help_prune()
     return 0
   }
-  ferr := validate_flags("prune", args, ["--images"], ["--keep"])
+  ferr := validate_flags("prune", args, ["--images", "--json"], ["--keep"])
   if ferr.len > 0 {
     console.eprintln("{} {}", err_red("error:"), ferr)
     return 2
   }
+  as_json := kit.has_flag(args, "--json")
   keep_raw := kit.find_flag(args, "--keep")
   keep: usize = 20
   if keep_raw.len > 0 {
@@ -1422,6 +1961,10 @@ fn cmd_prune(args: []const str) i32 in region {
     img_s = "skipped"
   } else if pr.images_pruned {
     img_s = "pruned"
+  }
+  if as_json {
+    console.println("{}", format_prune_json(&pr, img_s))
+    return 0
   }
   console.println("pruned .draw: removed {} scratch file(s), trimmed {} history line(s), images={}", pr.files_removed, pr.history_trimmed, img_s)
   return 0

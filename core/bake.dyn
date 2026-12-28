@@ -441,6 +441,9 @@ fn bake_run_target(ctx: *BakeWorkerCtx) {
         no_tls_verify: ctx.base_opts.no_tls_verify,
         build_timeout_secs: ctx.base_opts.build_timeout_secs,
         verbose: ctx.base_opts.verbose,
+        quiet: true,
+        no_sbom: ctx.base_opts.no_sbom,
+        engine: ctx.base_opts.engine,
       }
 
       if loaded.recipe.target == "oci" {

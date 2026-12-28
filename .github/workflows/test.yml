@@ -23,7 +23,7 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     env:
-      DYN_VERSION: 0.1.0-preview.98
+      DYN_VERSION: 0.1.0-preview.100
     steps:
       - uses: actions/checkout@v7
 
@@ -41,7 +41,7 @@ jobs:
       - name: Install DCF
         env:
           GH_TOKEN: ${{ github.token }}
-          DCF_VERSION: 0.18.15
+          DCF_VERSION: 0.18.16
         run: |
           gh release download "v$DCF_VERSION" -R 17robots/dcf \
             -p "dcf-$DCF_VERSION-linux-x86_64.tar.gz" -D "$RUNNER_TEMP"
@@ -55,6 +55,8 @@ jobs:
           dyn vet .
           dyn test core --check-memory
           dyn test core --race
+          dyn test cli --check-memory
+          dyn test cli --race
           dyn fuzz core --iterations 2000 --check-memory
           mkdir -p build
           dyn build . --release --output build/draw
@@ -71,7 +73,7 @@ jobs:
     # Release builds for macOS are otherwise only compiled; run them for real.
     runs-on: macos-15
     env:
-      DYN_VERSION: 0.1.0-preview.98
+      DYN_VERSION: 0.1.0-preview.100
     steps:
       - uses: actions/checkout@v7
 
@@ -99,7 +101,7 @@ jobs:
       - name: Install DCF
         env:
           GH_TOKEN: ${{ github.token }}
-          DCF_VERSION: 0.18.15
+          DCF_VERSION: 0.18.16
         run: |
           gh release download "v$DCF_VERSION" -R 17robots/dcf \
             -p "dcf-$DCF_VERSION-macos-aarch64.tar.gz" -D "$RUNNER_TEMP"
@@ -111,6 +113,7 @@ jobs:
       - name: Test and build
         run: |
           dyn test core
+          dyn test cli
           mkdir -p build
           dyn build . --release --output build/draw
 

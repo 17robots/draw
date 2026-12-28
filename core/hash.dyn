@@ -548,6 +548,8 @@ fn sha256_update_str(st: *sha256.State, s: str) {
 pub struct ContextEntry {
   rel: str,
   line: str,
+  kind: str,
+  size: u64,
 }
 
 const WalkModeEntries: u8 = 0
@@ -602,7 +604,7 @@ fn walk_context_dir(
     entries := fs.list(dir_path) catch {
       if sink.mode == WalkModeEntries {
         in out {
-          #push(sink.entries, .{ rel: "", line: strings.format("{}/ unreadable\n", prefix) })
+          #push(sink.entries, .{ rel: "", line: strings.format("{}/ unreadable\n", prefix), kind: "unreadable", size: 0 })
         }
       } else if sink.mode == WalkModeHash || sink.mode == WalkModeStatSig {
         sha256_update_str(sink.hasher, prefix)
@@ -658,7 +660,7 @@ fn walk_context_dir(
           if sink.mode == WalkModeEntries {
             in out {
               rel_out := #clone(rel)
-              #push(sink.entries, .{ rel: rel_out, line: strings.format("{} unreadable\n", rel_out) })
+              #push(sink.entries, .{ rel: rel_out, line: strings.format("{} unreadable\n", rel_out), kind: "unreadable", size: 0 })
             }
           } else if sink.mode == WalkModePaths {
             in out {
@@ -690,7 +692,7 @@ fn walk_context_dir(
           if sink.mode == WalkModeEntries {
             in out {
               rel_out := #clone(rel)
-              #push(sink.entries, .{ rel: rel_out, line: strings.format("{}/\n", rel_out) })
+              #push(sink.entries, .{ rel: rel_out, line: strings.format("{}/\n", rel_out), kind: "dir", size: 0 })
             }
           } else if sink.mode == WalkModePaths {
             in out {
@@ -716,7 +718,7 @@ fn walk_context_dir(
         if sink.mode == WalkModeEntries {
           in out {
             rel_out := #clone(rel)
-            #push(sink.entries, .{ rel: rel_out, line: strings.format("{} -> {}\n", rel_out, target) })
+            #push(sink.entries, .{ rel: rel_out, line: strings.format("{} -> {}\n", rel_out, target), kind: "symlink", size: meta.size })
           }
         } else {
           sha256_update_str(sink.hasher, rel)
@@ -740,7 +742,7 @@ fn walk_context_dir(
           if sink.mode == WalkModeEntries {
             in out {
               rel_out := #clone(rel)
-              #push(sink.entries, .{ rel: rel_out, line: strings.format("{}:{}:{}\n", rel_out, h, x) })
+              #push(sink.entries, .{ rel: rel_out, line: strings.format("{}:{}:{}\n", rel_out, h, x), kind: "file", size: meta.size })
             }
           } else {
             sha256_update_str(sink.hasher, rel)
@@ -757,7 +759,7 @@ fn walk_context_dir(
         if sink.mode == WalkModeEntries {
           in out {
             rel_out := #clone(rel)
-            #push(sink.entries, .{ rel: rel_out, line: strings.format("{} special {}\n", rel_out, strings.from_bytes(mode_s)) })
+            #push(sink.entries, .{ rel: rel_out, line: strings.format("{} special {}\n", rel_out, strings.from_bytes(mode_s)), kind: "special", size: meta.size })
           }
         } else {
           sha256_update_str(sink.hasher, rel)
