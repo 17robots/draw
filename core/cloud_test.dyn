@@ -13,6 +13,7 @@ use socket "std/net/socket"
 use "std/thread"
 use "std/time"
 use "std/testing"
+use "core/mem"
 
 struct MockReply {
   status: u16,
@@ -70,7 +71,7 @@ struct MockCalls {
 }
 
 fn xml(body: str) MockReply in region {
-  return .{ status: 200, body: #clone(body) }
+  return .{ status: 200, body: mem.clone(body) }
 }
 
 fn console_reply(text: str) MockReply in region {
@@ -216,7 +217,7 @@ fn content_length(head: []const u8) usize {
 
 // Answers one request; true when it asked the server to stop.
 fn mock_handle(m: *MockCloud, conn: *net.Connection) bool in region {
-  buf := #alloc([]u8, 1024 * 1024)
+  buf := #alloc_many(u8, 1024 * 1024)
   got: usize = 0
   head_end: usize = 0
   want: usize = 0
@@ -285,8 +286,8 @@ fn mock_start(scenario: str, m: *MockCloud) *thread.Thread in region {
     scenario: scenario,
     listener: #take(&listener),
     port: (#cast(u16, bound.bytes[2]) << 8) | #cast(u16, bound.bytes[3]),
-    log_buf: #alloc([]u8, 512 * 1024),
-    storage: #alloc([]u8, 4 * 1024 * 1024),
+    log_buf: #alloc_many(u8, 512 * 1024),
+    storage: #alloc_many(u8, 4 * 1024 * 1024),
   }
   t := spawn_borrowed_thread(mock_serve, m, 512 * KiB)
   if t == nil {
@@ -299,7 +300,7 @@ fn mock_start(scenario: str, m: *MockCloud) *thread.Thread in region {
 fn mock_stop(m: *MockCloud, t: *thread.Thread) str in region out {
   _ = curl_request("GET", strings.format("http://127.0.0.1:{}/__stop", m.port), [], "")
   thread.join(t) catch {}
-  log := #clone(mock_log_text(m))
+  log := mem.clone(mock_log_text(m))
   net.listener_close(&m.listener)
   return log
 }

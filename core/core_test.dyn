@@ -365,7 +365,7 @@ fn test_dsse_slsa_provenance_and_sbom_policy() {
     no_scan := PackageScan{}
     res.sbom_path = write_sbom(&loaded.recipe, &res, &no_scan)
     res.image_digest = strings.format("ghcr.io/17robots/slsa-unit@{}", TestDigest)
-    _ = sign_build_result(loaded.recipe.name, &res, key_path) catch ""
+    _ = sign_build_result(loaded.recipe.name, &res, key_path) catch {}
     res.provenance_path = ".draw/slsa-unit.slsa.intoto.json"
     testing.expect(fs.exists(res.provenance_path), "DSSE SLSA v1.0 provenance file written")
 

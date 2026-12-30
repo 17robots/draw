@@ -6,6 +6,7 @@ use "core/strings"
 use "std/fs"
 use "std/process"
 use "std/time"
+use "core/mem"
 use kit "../deps/kit"
 
 // Raw contents of core/VERSION, embedded at build time. VERSION is the single
@@ -342,7 +343,7 @@ fn split_bar_into(buf: []str, line: str) []str {
 fn clone_package_scan(scan: *const PackageScan) PackageScan in region {
   pkgs: []OsPackage
   if scan.packages.len > 0 {
-    arr := #alloc([]OsPackage, scan.packages.len)
+    arr := #alloc_many(OsPackage, scan.packages.len)
     for i in 0..scan.packages.len {
       p := &scan.packages[i]
       arr[i] = .{
@@ -616,7 +617,7 @@ pub fn write_cyclonedx_sbom(
       scan = scan_live_oci_packages(res.primary_tag, "")
       has_scan = true
       if !scan.complete {
-        in out { scan_err = #clone(scan.error) }
+        in out { scan_err = mem.clone(scan.error) }
       }
     }
 

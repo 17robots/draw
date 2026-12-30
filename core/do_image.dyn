@@ -25,6 +25,7 @@ use "std/fs"
 use "std/net/http"
 use "std/process"
 use "std/time"
+use "core/mem"
 use kit "../deps/kit"
 
 /// The size of one part of a multipart upload to Spaces when `BuildOptions.upload_part_size` is unset.
@@ -70,7 +71,7 @@ fn build_do_image(recipe: *const RecipeSpec, opts: *const BuildOptions, script: 
     }
     problem := do_credentials_problem(&creds)
     if problem.len > 0 {
-      in out { return .{ ok: false, target: "do_image", error: #clone(problem) } }
+      in out { return .{ ok: false, target: "do_image", error: mem.clone(problem) } }
     }
     in out { return bake_do_image(recipe, opts, &creds, script, ctx_hash, tag_name) }
   }
@@ -307,8 +308,8 @@ fn spaces_call_step(p: *SpacesPreparedCall) PollStep in region {
   // CompleteMultipartUpload can answer 200 with an error document: that is a failure to retry.
   if r.ok && !strings.contains(r.body, "<Error>") {
     in c.keep {
-      c.etag = #clone(r.etag)
-      c.answer = #clone(r.body)
+      c.etag = mem.clone(r.etag)
+      c.answer = mem.clone(r.body)
     }
     return .{ state: PollDone }
   }
@@ -344,7 +345,8 @@ fn spaces_call_abortable(
   if abort != nil && atomic.load_u32(abort, atomic.Acquire) != 0 {
     return .{ ok: false, error: SpacesAbortedSentinel }
   }
-  region prep(label: "draw.spaces.prep", limit: 256 * 1024, block: 16 * 1024) {
+  prep_buf: [8192]u8
+  region prep(prep_buf[..], label: "draw.spaces.prep") {
     path := spaces_object_path(c.api, c.key)
     origin := spaces_origin(c.api.endpoint)
     host := extract_host_from_url(c.api.endpoint)
@@ -352,7 +354,7 @@ fn spaces_call_abortable(
     if c.query.len > 0 && !strings.contains(c.query, "=") {
       canon_query = strings.format("{}=", c.query)
     } else {
-      canon_query = #clone(c.query)
+      canon_query = mem.clone(c.query)
     }
     url: str = ""
     if c.query.len > 0 {
@@ -400,7 +402,7 @@ fn spaces_cleanup(api: *const SpacesApi, key: str, query: str, what: str, interv
       } else {
         hr := HttpResp{ status: r.status, body: r.body, ok: r.ok }
         detail := http_failure_detail(what, &hr)
-        in out { last = #clone(detail) }
+        in out { last = mem.clone(detail) }
         if !transient_status(r.status) { stop = true }
       }
     }
@@ -428,7 +430,7 @@ fn read_into(f: *fs.File, dst: []u8) []u8 {
 // Reads up to `n` bytes of `f` into the active region; fewer only at the end of the file, on a read
 // error, or when allocation exceeds the region limit.
 fn read_up_to(f: *fs.File, n: u64) []u8 in region {
-  buf := #try_alloc([]u8, #cast(usize, n)) catch { return [] }
+  buf := #try_alloc_many(u8, #cast(usize, n)) catch { return [] }
   return read_into(f, buf)
 }
 
@@ -493,7 +495,7 @@ fn spaces_upload_worker(ctx: *SpacesUploadWorkerCtx) {
     local_api := p.api.*
     local_api.pool = &worker_http
 
-    part_buf := #try_alloc([]u8, #cast(usize, p.part_size)) catch {
+    part_buf := #try_alloc_many(u8, #cast(usize, p.part_size)) catch {
       idx := atomic.fetch_add_usize(&p.next_part, 1, atomic.AcqRel)
       if idx < p.total_parts {
         in out.mem {
@@ -503,6 +505,7 @@ fn spaces_upload_worker(ctx: *SpacesUploadWorkerCtx) {
       atomic.store_u32(&p.aborted, 1, atomic.Release)
       return
     }
+    part_mem := region(label: "draw.spaces.part", limit: 4 * MiB, block: 64 * 1024)
     for {
       if atomic.load_u32(&p.aborted, atomic.Acquire) != 0 { break }
       idx := atomic.fetch_add_usize(&p.next_part, 1, atomic.AcqRel)
@@ -514,7 +517,8 @@ fn spaces_upload_worker(ctx: *SpacesUploadWorkerCtx) {
       if n > p.part_size { n = p.part_size }
 
       failed := false
-      region part_mem(label: "draw.spaces.part", limit: 4 * MiB, block: 64 * 1024) {
+      #clear(&part_mem)
+      in part_mem {
         seek_ok := true
         data := part_buf[..0]
         for _ in 0..1 {
@@ -542,14 +546,14 @@ fn spaces_upload_worker(ctx: *SpacesUploadWorkerCtx) {
             perr = strings.format("Spaces UploadPart {} returned no ETag", part_num)
           } else {
             in out.mem {
-              #push(&out.results, .{ part_idx: idx, ok: true, etag: #clone(c.etag) })
+              #push(&out.results, .{ part_idx: idx, ok: true, etag: mem.clone(c.etag) })
             }
           }
           #clear(&c.keep)
         }
         if perr.len > 0 {
           in out.mem {
-            #push(&out.results, .{ part_idx: idx, ok: false, error: #clone(perr) })
+            #push(&out.results, .{ part_idx: idx, ok: false, error: mem.clone(perr) })
           }
           if perr != SpacesAbortedSentinel {
             atomic.store_u32(&p.aborted, 1, atomic.Release)
@@ -627,7 +631,7 @@ fn spaces_upload(api: *const SpacesApi, key: str, path: str, part_size: u64, wai
 
   part_err: str = ""
   region upload_mem(label: "draw.spaces.upload", limit: 16 * MiB, block: 64 * 1024) {
-    pool_id_q := #clone(id_q)
+    pool_id_q := mem.clone(id_q)
     pool := #alloc(SpacesUploadPool)
     pool.* = .{
       api: api,
@@ -650,7 +654,7 @@ fn spaces_upload(api: *const SpacesApi, key: str, path: str, part_size: u64, wai
     for _ in 0..n_workers {
       #push(&outs, .{})
     }
-    ctxs := #alloc([]SpacesUploadWorkerCtx, n_workers)
+    ctxs := #alloc_many(SpacesUploadWorkerCtx, n_workers)
     for w in 0..n_workers {
       ctxs[w] = .{ pool: pool, out: &outs[w] }
     }
@@ -658,9 +662,9 @@ fn spaces_upload(api: *const SpacesApi, key: str, path: str, part_size: u64, wai
     run_scoped_slice(ctxs, 512 * KiB, spaces_upload_worker)
 
     // Collate worker results into deterministic ascending part order (1..=total_parts).
-    etags := #alloc([]str, total_parts)
-    errs := #alloc([]str, total_parts)
-    ok_flags := #alloc([]bool, total_parts)
+    etags := #alloc_many(str, total_parts)
+    errs := #alloc_many(str, total_parts)
+    ok_flags := #alloc_many(bool, total_parts)
     for i in 0..total_parts {
       etags[i] = ""
       errs[i] = ""
@@ -672,9 +676,9 @@ fn spaces_upload(api: *const SpacesApi, key: str, path: str, part_size: u64, wai
         if r.part_idx < total_parts {
           ok_flags[r.part_idx] = r.ok
           if r.ok {
-            etags[r.part_idx] = #clone(r.etag)
+            etags[r.part_idx] = mem.clone(r.etag)
           } else {
-            errs[r.part_idx] = #clone(r.error)
+            errs[r.part_idx] = mem.clone(r.error)
           }
         }
       }
@@ -686,9 +690,9 @@ fn spaces_upload(api: *const SpacesApi, key: str, path: str, part_size: u64, wai
       if !ok_flags[i] {
         e := errs[i]
         if part_err.len == 0 && e.len > 0 && e != SpacesAbortedSentinel {
-          in out { part_err = #clone(e) }
+          in out { part_err = mem.clone(e) }
         } else if fallback_err.len == 0 && e.len > 0 {
-          in out { fallback_err = #clone(e) }
+          in out { fallback_err = mem.clone(e) }
         }
       }
     }
@@ -783,7 +787,7 @@ fn do_delete_image(api: *const DoApi, image_id: str, interval: i64) str in regio
         done = true
       } else {
         detail := http_failure_detail(strings.format("DigitalOcean DELETE image {}", image_id), &r)
-        in out { last = #clone(detail) }
+        in out { last = mem.clone(detail) }
         if !transient_status(r.status) { stop = true }
       }
     }

@@ -6,6 +6,7 @@ use "core/strings"
 use "std/fs"
 use "std/process"
 use "std/time"
+use "core/mem"
 
 fn sh_escape_sq(s: str) str in region {
   has_sq := false
@@ -324,7 +325,7 @@ fn build_oci_remote_ssh(
     } else if recipe.push || opts.force_push {
       dig := parse_remote_pushed_digest(cap.output, primary_tag)
       if dig.len > 0 {
-        in out { pushed_digest = #clone(dig) }
+        in out { pushed_digest = mem.clone(dig) }
       }
     }
   }

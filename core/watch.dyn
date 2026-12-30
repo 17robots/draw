@@ -99,13 +99,13 @@ pub fn context_watcher_sync(
     #reserve(&seen, 16)
     rdir := watch_parent_dir(recipe_path)
     if rdir.len > 0 && fs.exists(rdir) && !(rdir in seen) {
-      seen[rdir] = true
+      #set(&seen, rdir, true)
       #push(&dirs, rdir)
     }
     for ep in extra_paths {
       pdir := watch_parent_dir(ep)
       if pdir.len > 0 && fs.exists(pdir) && !(pdir in seen) {
-        seen[pdir] = true
+        #set(&seen, pdir, true)
         #push(&dirs, pdir)
       }
     }
@@ -115,7 +115,7 @@ pub fn context_watcher_sync(
       #reserve(&seen, dirs.len + ctx_dirs.len)
       for cd in ctx_dirs {
         if !(cd in seen) {
-          seen[cd] = true
+          #set(&seen, cd, true)
           #push(&dirs, cd)
           if dirs.len > limit { break }
         }
@@ -134,7 +134,7 @@ pub fn context_watcher_sync(
     }
 
     in cw.mem {
-      cw.storage = #alloc([]u8, 16 * 1024)
+      cw.storage = #alloc_many(u8, 16 * 1024)
       w := watch.open(cw.storage) catch {
         cw.os_active = false
         return false

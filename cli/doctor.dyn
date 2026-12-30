@@ -9,6 +9,7 @@ use "std/console"
 use "std/fs"
 use "std/process"
 use "std/time"
+use "core/mem"
 use core "../core"
 use kit "../deps/kit"
 
@@ -46,7 +47,7 @@ fn probe_tool_version(bin_path: str, args: []const str) str in region out {
     line := first_line_trimmed(cap.output)
     if line.len == 0 { line = first_line_trimmed(cap.errors) }
     if line.len == 0 { return "" }
-    in out { return #clone(line) }
+    in out { return mem.clone(line) }
   }
 }
 
@@ -59,13 +60,14 @@ fn detect_binfmt_qemu(supported_out: *bool) []str in region out {
   arches: [..]str
   region scratch(label: "draw.doctor.binfmt", limit: 256 * 1024, block: 16 * 1024) {
     entries := fs.list(binfmt_dir) catch { return [] }
+    item_buf: [6144]u8
     for e in entries {
       if !strings.starts_with(e.name, "qemu-") { continue }
-      region item_mem(label: "draw.doctor.binfmt_item", limit: 16 * 1024) {
+      region item_mem(item_buf[..], label: "draw.doctor.binfmt_item") {
         full := strings.format("{}/{}", binfmt_dir, e.name)
         body := fs.read_text_bounded(full, 4096) catch ""
         if strings.starts_with(strings.trim(body), "enabled") {
-          in out { #push(&arches, #clone(e.name)) }
+          in out { #push(&arches, mem.clone(e.name)) }
         }
       }
     }
@@ -78,7 +80,7 @@ fn format_octal_mode(perm: u32) str in region {
   d1 := #cast(u8, '0' + ((perm >> 3) & 7))
   d2 := #cast(u8, '0' + (perm & 7))
   out: [4]u8 = ['0', d0, d1, d2]
-  return #clone(strings.from_bytes(out[..]))
+  return mem.clone(strings.from_bytes(out[..]))
 }
 
 fn check_signing_key_status(

@@ -3,6 +3,7 @@
 use "core/io"
 use "core/strings"
 use "std/fs"
+use "core/mem"
 use dcf "../deps/dcf"
 use schemas "../schemas"
 
@@ -188,7 +189,7 @@ fn normalize_path_dots(raw: str) str in region {
     if part == "." { continue }
     if part == ".." {
       if segs.len > 0 && segs[segs.len - 1] != ".." {
-        _ = #pop(&segs) catch ""
+        _ = #pop(&segs) catch {}
         continue
       }
       if is_abs { continue }
@@ -239,7 +240,7 @@ fn fs_loader_fn(rec: *ImportRecorder, base_path: str, import_path: str) dcf.Sche
         break
       }
     }
-    if !seen { #push(&rec.paths, #clone(resolved)) }
+    if !seen { #push(&rec.paths, mem.clone(resolved)) }
   }
   return .{ ok: true, source: data, resolved_path: resolved }
 }
@@ -280,7 +281,7 @@ pub fn load_recipe_file(path: str) LoadRecipeResult in region out {
     if base != "." {
       if res.recipe.context.len > 0 && res.recipe.context[0] != '/' {
         if res.recipe.context == "." {
-          res.recipe.context = #clone(base)
+          res.recipe.context = mem.clone(base)
         } else {
           res.recipe.context = join_path(base, res.recipe.context)
         }
@@ -300,7 +301,7 @@ pub fn parse_recipe_source(source: str, virtual_path: str) LoadRecipeResult in r
     loader := dcf.schema_loader(&rec, fs_loader_fn, nil)
     raw := dcf.parse_tree_with_loader(source, virtual_path, &loader, &problem) catch {
       err := dcf.describe(&problem)
-      in out { return .{ ok: false, error: #clone(err) } }
+      in out { return .{ ok: false, error: mem.clone(err) } }
     }
     raw_vm := dcf.get(raw, "vm")
     has_explicit_disk := false
@@ -328,7 +329,7 @@ pub fn parse_recipe_source(source: str, virtual_path: str) LoadRecipeResult in r
     }
     resolved := dcf.resolve(raw, schema, &problem) catch {
       err := dcf.describe(&problem)
-      in out { return .{ ok: false, error: #clone(err) } }
+      in out { return .{ ok: false, error: mem.clone(err) } }
     }
     in out {
       res := decode_recipe(resolved)
@@ -343,7 +344,7 @@ pub fn parse_recipe_source(source: str, virtual_path: str) LoadRecipeResult in r
 
 fn clone_nonempty(s: str) str in region {
   if s.len == 0 { return "" }
-  return #clone(s)
+  return mem.clone(s)
 }
 
 fn val_str(v: *const dcf.Value, fallback: str) str {
@@ -374,7 +375,7 @@ fn val_u64(v: *const dcf.Value, fallback: u64) u64 {
 
 fn decode_str_list(v: *const dcf.Value) []str in region {
   if dcf.kind(v) == .String {
-    out := #alloc([]str, 1)
+    out := #alloc_many(str, 1)
     out[0] = clone_nonempty(v.text)
     return out
   }
@@ -386,7 +387,7 @@ fn decode_str_list(v: *const dcf.Value) []str in region {
     it = it.next
   }
   if n == 0 { return [] }
-  out := #alloc([]str, n)
+  out := #alloc_many(str, n)
   k: usize = 0
   it = v.first
   for it != nil {
@@ -402,10 +403,10 @@ fn decode_str_list(v: *const dcf.Value) []str in region {
 fn split_cmd_string(raw: str) []str in region {
   for ch in raw {
     if ch == '|' || ch == '&' || ch == ';' || ch == '>' || ch == '<' || ch == '$' || ch == '`' || ch == '\n' {
-      out := #alloc([]str, 3)
+      out := #alloc_many(str, 3)
       out[0] = "sh"
       out[1] = "-c"
-      out[2] = #clone(raw)
+      out[2] = mem.clone(raw)
       return out
     }
   }
@@ -452,7 +453,7 @@ fn decode_cmd_list(v: *const dcf.Value) []str in region {
 
 fn decode_u16_list(v: *const dcf.Value) []u16 in region {
   if dcf.kind(v) == .Integer && !v.negative && v.magnitude <= 65535 {
-    out := #alloc([]u16, 1)
+    out := #alloc_many(u16, 1)
     out[0] = #cast(u16, v.magnitude)
     return out
   }
@@ -464,7 +465,7 @@ fn decode_u16_list(v: *const dcf.Value) []u16 in region {
     it = it.next
   }
   if n == 0 { return [] }
-  out := #alloc([]u16, n)
+  out := #alloc_many(u16, n)
   k: usize = 0
   it = v.first
   for it != nil {
@@ -622,12 +623,12 @@ fn decode_kv_map(v: *const dcf.Value) []KvPair in region {
     it = it.next
   }
   if n == 0 { return [] }
-  out := #alloc([]KvPair, n)
+  out := #alloc_many(KvPair, n)
   k: usize = 0
   it = v.first
   for it != nil {
     if it.key.len > 0 && dcf.kind(it) == .String {
-      out[k] = .{ key: #clone(it.key), value: clone_nonempty(it.text) }
+      out[k] = .{ key: mem.clone(it.key), value: clone_nonempty(it.text) }
       k += 1
     }
     it = it.next
@@ -689,7 +690,7 @@ fn decode_recipe(root: *const dcf.Value) LoadRecipeResult in region {
     it = st_node.first
     for it != nil {
       if dcf.kind(it) == .Table && it.key.len > 0 {
-        #push(&st_list, decode_stage_node(it, #clone(it.key)))
+        #push(&st_list, decode_stage_node(it, mem.clone(it.key)))
       }
       it = it.next
     }
@@ -787,7 +788,7 @@ fn decode_recipe(root: *const dcf.Value) LoadRecipeResult in region {
     it = pr_node.first
     for it != nil {
       if dcf.kind(it) == .String && it.text.len > 0 {
-        lines := #alloc([]str, 1)
+        lines := #alloc_many(str, 1)
         lines[0] = clone_nonempty(it.text)
         #push(&pr_list, .{ kind: "shell", inline: lines })
       } else if dcf.kind(it) == .Table {

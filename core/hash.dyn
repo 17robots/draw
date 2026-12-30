@@ -8,6 +8,7 @@ use "core/strings"
 use "std/fs"
 use "std/process"
 use "std/time"
+use "core/mem"
 use kit "../deps/kit"
 
 pub fn hex_encode(raw: []const u8) str in region {
@@ -75,7 +76,7 @@ fn sha256_short_hex_buf(out: []u8, data: []const u8) str {
 }
 
 pub fn sha256_short_hex(data: str) str in region {
-  out := #alloc([]u8, 16)
+  out := #alloc_many(u8, 16)
   return sha256_short_hex_buf(out, data)
 }
 
@@ -123,7 +124,7 @@ fn split_segments_into(buf: []str, path: str) usize {
 fn split_segments_buf(path: str, stack: []str) []str in region {
   n := split_segments_into(stack, path)
   if n <= stack.len { return stack[..n] }
-  out := #alloc([]str, n)
+  out := #alloc_many(str, n)
   _ = split_segments_into(out, path)
   return out
 }
@@ -144,7 +145,7 @@ fn split_segments_alloc(path: str) []str in region {
   stack: [16]str
   n := split_segments_into(stack[..], path)
   if n == 0 { return [] }
-  out := #alloc([]str, n)
+  out := #alloc_many(str, n)
   if n <= stack.len {
     _ = slice.copy(out, stack[..n])
   } else {
@@ -403,7 +404,7 @@ pub fn load_ignore_patterns(context_dir: str, extra: []const str) []str in regio
   for p in extra {
     trimmed := strings.trim(p)
     if trimmed.len > 0 && trimmed[0] != '#' {
-      #push(&list, #clone(trimmed))
+      #push(&list, mem.clone(trimmed))
     }
   }
   return list[..]
@@ -612,7 +613,7 @@ fn walk_context_dir(
       }
       return
     }
-    names := #alloc([]str, entries.len)
+    names := #alloc_many(str, entries.len)
     n_names: usize = 0
     for e in entries {
       if e.name == "." || e.name == ".." { continue }
@@ -659,12 +660,12 @@ fn walk_context_dir(
         if !excluded {
           if sink.mode == WalkModeEntries {
             in out {
-              rel_out := #clone(rel)
+              rel_out := mem.clone(rel)
               #push(sink.entries, .{ rel: rel_out, line: strings.format("{} unreadable\n", rel_out), kind: "unreadable", size: 0 })
             }
           } else if sink.mode == WalkModePaths {
             in out {
-              #push(sink.paths, #clone(rel))
+              #push(sink.paths, mem.clone(rel))
             }
           } else if sink.mode == WalkModeHash || sink.mode == WalkModeStatSig {
             sha256_update_str(sink.hasher, rel)
@@ -680,7 +681,7 @@ fn walk_context_dir(
         if sink.mode == WalkModeDirs {
           if sink.max_dirs > 0 && sink.paths.len > sink.max_dirs { return }
           in out {
-            #push(sink.paths, #clone(full))
+            #push(sink.paths, mem.clone(full))
           }
           if sink.max_dirs > 0 && sink.paths.len > sink.max_dirs { return }
           in out {
@@ -691,12 +692,12 @@ fn walk_context_dir(
         if !excluded {
           if sink.mode == WalkModeEntries {
             in out {
-              rel_out := #clone(rel)
+              rel_out := mem.clone(rel)
               #push(sink.entries, .{ rel: rel_out, line: strings.format("{}/\n", rel_out), kind: "dir", size: 0 })
             }
           } else if sink.mode == WalkModePaths {
             in out {
-              #push(sink.paths, #clone(rel))
+              #push(sink.paths, mem.clone(rel))
             }
           } else if sink.mode == WalkModeHash || sink.mode == WalkModeStatSig {
             sha256_update_str(sink.hasher, rel)
@@ -711,13 +712,13 @@ fn walk_context_dir(
       } else if sink.mode == WalkModePaths {
         // Path-only walk for `ssh://` tar file lists: never open files or compute SHA-256.
         in out {
-          #push(sink.paths, #clone(rel))
+          #push(sink.paths, mem.clone(rel))
         }
       } else if fs.is_symbolic_link(meta) {
         target := fs.read_link(full) catch ""
         if sink.mode == WalkModeEntries {
           in out {
-            rel_out := #clone(rel)
+            rel_out := mem.clone(rel)
             #push(sink.entries, .{ rel: rel_out, line: strings.format("{} -> {}\n", rel_out, target), kind: "symlink", size: meta.size })
           }
         } else {
@@ -741,7 +742,7 @@ fn walk_context_dir(
           if (meta.mode & 0o111) != 0 { x = "x" }
           if sink.mode == WalkModeEntries {
             in out {
-              rel_out := #clone(rel)
+              rel_out := mem.clone(rel)
               #push(sink.entries, .{ rel: rel_out, line: strings.format("{}:{}:{}\n", rel_out, h, x), kind: "file", size: meta.size })
             }
           } else {
@@ -758,7 +759,7 @@ fn walk_context_dir(
         mode_s := fmt.u64_decimal_to(mode_buf[..], meta.mode)
         if sink.mode == WalkModeEntries {
           in out {
-            rel_out := #clone(rel)
+            rel_out := mem.clone(rel)
             #push(sink.entries, .{ rel: rel_out, line: strings.format("{} special {}\n", rel_out, strings.from_bytes(mode_s)), kind: "special", size: meta.size })
           }
         } else {
@@ -853,9 +854,9 @@ fn str_slices_equal(a: []const str, b: []const str) bool {
 
 fn clone_str_list(items: []const str) []str in region {
   if items.len == 0 { return [] }
-  out := #alloc([]str, items.len)
+  out := #alloc_many(str, items.len)
   for i in 0..items.len {
-    out[i] = #clone(items[i])
+    out[i] = mem.clone(items[i])
   }
   return out
 }
@@ -921,15 +922,15 @@ fn ensure_ignore_cache(
     }
 
     // Clone caller inputs into scratch before clearing `cache.mem` in case any slice aliases it.
-    ctx_copy := #clone(context_dir)
-    ex_copy := #clone(exclude_path)
+    ctx_copy := mem.clone(context_dir)
+    ex_copy := mem.clone(exclude_path)
     extra_copy := clone_str_list(extra_ignores)
 
     #clear(&cache.mem)
     in cache.mem {
-      cache.context_dir = #clone(ctx_copy)
-      cache.exclude_path = #clone(ex_copy)
-      cache.cwd = #clone(cur_cwd)
+      cache.context_dir = mem.clone(ctx_copy)
+      cache.exclude_path = mem.clone(ex_copy)
+      cache.cwd = mem.clone(cur_cwd)
       cache.extra_ignores = clone_str_list(extra_copy)
       cache.lines = context_ignore_lines(cache.context_dir, cache.exclude_path, cache.extra_ignores)
       cache.rules = compile_ignore_rules(cache.lines)
@@ -959,7 +960,7 @@ pub fn hash_context_dir_with_ignores_cached(
   digest: [32]u8
   _ = sha256.finish(&st, digest[..])
   _ = st
-  hex := #alloc([]u8, 16)
+  hex := #alloc_many(u8, 16)
   _ = hex_encode_n(hex, digest[..], 8)
   return strings.from_bytes(hex)
 }
@@ -979,7 +980,7 @@ pub fn hash_context_dir_with_ignores(context_dir: str, exclude_path: str, extra_
   digest: [32]u8
   _ = sha256.finish(&st, digest[..])
   _ = st
-  hex := #alloc([]u8, 16)
+  hex := #alloc_many(u8, 16)
   _ = hex_encode_n(hex, digest[..], 8)
   return strings.from_bytes(hex)
 }
@@ -1046,7 +1047,7 @@ pub fn context_watch_dirs_cached(
   if context_dir.len == 0 || !fs.exists(context_dir) { return [] }
   ensure_ignore_cache(cache, context_dir, exclude_path, extra_ignores)
   tmp: [..]str
-  #push(&tmp, #clone(context_dir))
+  #push(&tmp, mem.clone(context_dir))
   if max_dirs == 0 || tmp.len <= max_dirs {
     sink := WalkSink{ mode: WalkModeDirs, paths: &tmp, max_dirs: max_dirs }
     walk_context_dir(.{ path: context_dir }, context_dir, "", cache.rules, cache.has_negations, &sink)

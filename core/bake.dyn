@@ -9,6 +9,7 @@ use "core/strings"
 use "std/fs"
 use "std/sync"
 use "std/time"
+use "core/mem"
 use dcf "../deps/dcf"
 use schemas "../schemas"
 
@@ -121,7 +122,7 @@ pub fn parse_bake_source(source: str, filename: str) LoadBakeResult in region ou
     }
     resolved := dcf.resolve(val, schema, &problem) catch {
       err := dcf.describe(&problem)
-      in out { return .{ ok: false, error: #clone(err) } }
+      in out { return .{ ok: false, error: mem.clone(err) } }
     }
 
     in out {
@@ -145,7 +146,7 @@ pub fn parse_bake_source(source: str, filename: str) LoadBakeResult in region ou
         }
       }
       if tcount == 0 { return .{ ok: false, error: "bake file declares zero targets" } }
-      targets := #alloc([]BakeTargetSpec, tcount)
+      targets := #alloc_many(BakeTargetSpec, tcount)
       tk: usize = 0
       it := tnode.first
       for it != nil {
@@ -153,7 +154,7 @@ pub fn parse_bake_source(source: str, filename: str) LoadBakeResult in region ou
           p_node := dcf.get(it, "push")
           has_p := dcf.kind(p_node) == .Bool
           targets[tk] = .{
-            name: #clone(it.key),
+            name: mem.clone(it.key),
             recipe_path: val_str_owned(dcf.get(it, "recipe"), ""),
             tags: decode_str_list(dcf.get(it, "tags")),
             args: decode_kv_map(dcf.get(it, "args")),
@@ -176,8 +177,8 @@ pub fn parse_bake_source(source: str, filename: str) LoadBakeResult in region ou
 }
 
 fn find_bake_target_idx(name_idx: *const map[str]usize, name: str) isize {
-  idx := name_idx[name] catch { return -1 }
-  return #cast(isize, idx)
+  idx := #get(name_idx, name) catch { return -1 }
+  return #cast(isize, idx.*)
 }
 
 fn mark_bake_needed(bake: *const BakeSpec, name_idx: *const map[str]usize, idx: usize, needed: []bool) bool {
@@ -200,11 +201,11 @@ pub fn plan_bake_waves(bake: *const BakeSpec, selected: []const str) BakePlan in
     #reserve(&name_idx, n)
     for i in 0..n {
       if !(bake.targets[i].name in name_idx) {
-        name_idx[bake.targets[i].name] = i
+        #set(&name_idx, bake.targets[i].name, i)
       }
     }
 
-    needed := #alloc([]bool, n)
+    needed := #alloc_many(bool, n)
     for i in 0..n { needed[i] = false }
 
     if selected.len == 0 {
@@ -230,14 +231,14 @@ pub fn plan_bake_waves(bake: *const BakeSpec, selected: []const str) BakePlan in
         total_edges += bake.targets[i].depends_on.len
       }
     }
-    in_deg := #alloc([]usize, n)
-    head := #alloc([]usize, n)
+    in_deg := #alloc_many(usize, n)
+    head := #alloc_many(usize, n)
     for i in 0..n {
       in_deg[i] = 0
       head[i] = total_edges
     }
-    edge_to := #alloc([]usize, total_edges)
-    edge_next := #alloc([]usize, total_edges)
+    edge_to := #alloc_many(usize, total_edges)
+    edge_next := #alloc_many(usize, total_edges)
     ec: usize = 0
     for i in 0..n {
       if !needed[i] { continue }
@@ -255,8 +256,8 @@ pub fn plan_bake_waves(bake: *const BakeSpec, selected: []const str) BakePlan in
       }
     }
 
-    cur_wave := #alloc([]usize, n)
-    next_wave := #alloc([]usize, n)
+    cur_wave := #alloc_many(usize, n)
+    next_wave := #alloc_many(usize, n)
     wlen: usize = 0
     for i in 0..n {
       if needed[i] && in_deg[i] == 0 {
@@ -269,7 +270,7 @@ pub fn plan_bake_waves(bake: *const BakeSpec, selected: []const str) BakePlan in
         in out { return .{ ok: false, error: "cyclic `depends_on` detected in bake targets" } }
       }
       in out {
-        wave_idxs := #alloc([]usize, wlen)
+        wave_idxs := #alloc_many(usize, wlen)
         _ = slice.copy(wave_idxs, cur_wave[..wlen])
         #push(&waves, .{ target_indices: wave_idxs })
       }
@@ -387,7 +388,7 @@ fn bake_run_target(ctx: *BakeWorkerCtx) {
     } else {
       // Merge args: bake global -> target -> CLI
       total_args := b.args.len + t.args.len + ctx.base_opts.cli_args.len
-      merged_args := #alloc([]KvPair, total_args)
+      merged_args := #alloc_many(KvPair, total_args)
       ak: usize = 0
       for kv in b.args {
         merged_args[ak] = kv
@@ -497,7 +498,7 @@ pub fn run_bake_with_progress(
   if opts.emit_dcf_override.len > 0 && total_targets > 1 {
     return .{ ok: false, error: "cannot use --emit-dcf with multiple bake targets (pass --target NAME to build one target, or set output_dcf per target in bake.dcf)" }
   }
-  all_res := #alloc([]BakeTargetResult, total_targets)
+  all_res := #alloc_many(BakeTargetResult, total_targets)
   res_count: usize = 0
   event_lock := sync.locked<u8>(0)
 
@@ -507,7 +508,7 @@ pub fn run_bake_with_progress(
     wave_err: str = ""
     region wave_mem(label: "draw.bake.wave", limit: 16 * MiB, block: 64 * 1024) {
       wn := w.target_indices.len
-      wave_names := #alloc([]str, wn)
+      wave_names := #alloc_many(str, wn)
       for i in 0..wn {
         wave_names[i] = bake.targets[w.target_indices[i]].name
       }
@@ -526,7 +527,7 @@ pub fn run_bake_with_progress(
       for _ in 0..wn {
         #push(&outs, .{})
       }
-      ctxs := #alloc([]BakeWorkerCtx, wn)
+      ctxs := #alloc_many(BakeWorkerCtx, wn)
       for i in 0..wn {
         tidx := w.target_indices[i]
         ctxs[i] = .{
@@ -560,30 +561,30 @@ pub fn run_bake_with_progress(
         in o.mem {
           r := o.res
           in outer {
-            plats_copy := #alloc([]str, r.platforms.len)
+            plats_copy := #alloc_many(str, r.platforms.len)
             for pi in 0..r.platforms.len {
-              plats_copy[pi] = #clone(r.platforms[pi])
+              plats_copy[pi] = mem.clone(r.platforms[pi])
             }
             copied = .{
               ok: r.ok,
               cached: r.cached,
               pushed: r.pushed,
-              target: #clone(r.target),
-              primary_tag: #clone(r.primary_tag),
-              image_digest: #clone(r.image_digest),
+              target: mem.clone(r.target),
+              primary_tag: mem.clone(r.primary_tag),
+              image_digest: mem.clone(r.image_digest),
               digest_pullable: r.digest_pullable,
-              artifact_id: #clone(r.artifact_id),
-              recipe_hash: #clone(r.recipe_hash),
-              context_hash: #clone(r.context_hash),
+              artifact_id: mem.clone(r.artifact_id),
+              recipe_hash: mem.clone(r.recipe_hash),
+              context_hash: mem.clone(r.context_hash),
               platforms: plats_copy,
-              emitted_dcf_path: #clone(r.emitted_dcf_path),
-              dry_run_dcf_path: #clone(r.dry_run_dcf_path),
-              dry_run_dcf: #clone(r.dry_run_dcf),
-              sbom_path: #clone(r.sbom_path),
-              signature_path: #clone(r.signature_path),
-              provenance_path: #clone(r.provenance_path),
-              error: #clone(r.error),
-              warning: #clone(r.warning),
+              emitted_dcf_path: mem.clone(r.emitted_dcf_path),
+              dry_run_dcf_path: mem.clone(r.dry_run_dcf_path),
+              dry_run_dcf: mem.clone(r.dry_run_dcf),
+              sbom_path: mem.clone(r.sbom_path),
+              signature_path: mem.clone(r.signature_path),
+              provenance_path: mem.clone(r.provenance_path),
+              error: mem.clone(r.error),
+              warning: mem.clone(r.warning),
             }
           }
         }

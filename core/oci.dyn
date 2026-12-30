@@ -14,6 +14,7 @@ use "std/process"
 use "std/sync"
 use "std/terminal"
 use "std/time"
+use "core/mem"
 use kit "../deps/kit"
 
 pub struct BuildOptions {
@@ -145,7 +146,7 @@ pub fn effective_platforms(recipe: *const RecipeSpec, opts: *const BuildOptions)
 pub fn effective_tags(recipe: *const RecipeSpec, opts: *const BuildOptions) []str in region {
   if opts.cli_tags_override.len > 0 { return opts.cli_tags_override }
   if recipe.tags.len > 0 { return recipe.tags }
-  out := #alloc([]str, 1)
+  out := #alloc_many(str, 1)
   out[0] = strings.format("localhost/{}:latest", recipe.name)
   return out
 }
@@ -159,7 +160,7 @@ fn merge_str_slices(a: []const str, b: []const str) []str in region {
     if s.len > 0 { n += 1 }
   }
   if n == 0 { return [] }
-  out := #alloc([]str, n)
+  out := #alloc_many(str, n)
   k: usize = 0
   for s in a {
     if s.len > 0 {
@@ -478,7 +479,7 @@ pub fn containerfile_render_hash(recipe: *const RecipeSpec, ctx_hash: str, opts:
     _ = render_hash_into(hbuf[..], strings.text(&b), recipe, opts)
   }
   in out {
-    res := #alloc([]u8, 16)
+    res := #alloc_many(u8, 16)
     _ = slice.copy(res, hbuf[..])
     return strings.from_bytes(res)
   }
@@ -717,19 +718,19 @@ pub fn resolve_oci_builder(engine_override: str) str in region out {
     region env_mem(label: "draw.oci.builder_env", limit: 16 * 1024) {
       env_val := strings.trim(kit.env_or("DRAW_BUILDER", ""))
       if env_val.len > 0 {
-        in out { pref = #clone(env_val) }
+        in out { pref = mem.clone(env_val) }
       }
     }
   }
   if pref.len > 0 {
     if strings.contains(pref, "/") {
-      if fs.exists(pref) { return #clone(pref) }
+      if fs.exists(pref) { return mem.clone(pref) }
       return ""
     }
     region scratch(label: "draw.oci.find_engine", limit: 64 * 1024, block: 16 * 1024) {
       found := process.find_executable(pref) catch ""
       if found.len == 0 { return "" }
-      in out { return #clone(found) }
+      in out { return mem.clone(found) }
     }
   }
 
@@ -749,7 +750,7 @@ pub fn resolve_oci_builder(engine_override: str) str in region out {
   }
   if hit {
     if n == 0 { return "" }
-    res := #alloc([]u8, n)
+    res := #alloc_many(u8, n)
     _ = slice.copy(res, local[..n])
     return strings.from_bytes(res)
   }
@@ -774,7 +775,7 @@ pub fn resolve_oci_builder(engine_override: str) str in region out {
     }
     if found.len == 0 { return "" }
     in out {
-      return #clone(found)
+      return mem.clone(found)
     }
   }
 }
@@ -905,7 +906,7 @@ fn oci_inspect_field(cli: str, tag: str, format: str) str in region out {
     if !cap.exit.finished || cap.exit.code != 0 { return "" }
     trimmed := strings.trim(cap.output)
     if trimmed.len == 0 { return "" }
-    in out { return #clone(trimmed) }
+    in out { return mem.clone(trimmed) }
   }
 }
 
@@ -959,13 +960,12 @@ pub fn check_oci_cache(cli: str, tag: str, recipe_hash: str, ctx_hash: str, rend
 fn oci_tag_local(cli: str, src_tag: str, dst_tag: str) {
   if cli.len == 0 || src_tag.len == 0 || dst_tag.len == 0 || src_tag == dst_tag { return }
   region scratch(label: "draw.oci.tag", limit: 128 * 1024, block: 16 * 1024) {
-    empty_cap := process.Captured{}
     _ = process.capture(
       cli,
       [cli, "tag", src_tag, dst_tag],
       .{ environment: inherit_env(), group: true },
       .{ timeout: 15 * time.Second, output_limit: 4096, error_limit: 4096 },
-    ) catch empty_cap
+    ) catch {}
   }
 }
 
@@ -1048,7 +1048,8 @@ fn process_progress_chunk(
           if on_progress != nil {
             on_progress(cur_step, cur_s)
           } else {
-            region draw_mem(label: "draw.oci.tty_line", limit: 16 * 1024) {
+            draw_buf: [1024]u8
+            region draw_mem(draw_buf[..], label: "draw.oci.tty_line") {
               console.eprint("{}", format_progress_line(cur_s, cur_step))
             }
             drew_tty.* = true
@@ -1218,7 +1219,8 @@ fn run_build_subprocess_ex(
           if on_progress != nil {
             on_progress(cur_step, cur_s)
           } else {
-            region draw_mem(label: "draw.oci.tty_tick", limit: 16 * 1024) {
+            draw_buf: [1024]u8
+            region draw_mem(draw_buf[..], label: "draw.oci.tty_tick") {
               console.eprint("{}", format_progress_line(cur_s, cur_step))
             }
             drew_tty = true
@@ -1253,9 +1255,9 @@ fn run_build_subprocess_ex(
           if out_text.len > 0 && err_text.len > 0 {
             err_out.* = strings.format("{}\n{}", out_text, err_text)
           } else if err_text.len > 0 {
-            err_out.* = #clone(err_text)
+            err_out.* = mem.clone(err_text)
           } else {
-            err_out.* = #clone(out_text)
+            err_out.* = mem.clone(out_text)
           }
         }
         return false
@@ -1281,7 +1283,7 @@ fn run_build_subprocess_ex(
       err_raw := strings.trim(cap.errors)
       err := err_raw
       if err.len == 0 { err = strings.trim(cap.output) }
-      in out { err_out.* = #clone(err) }
+      in out { err_out.* = mem.clone(err) }
       return false
     }
   }
@@ -1516,9 +1518,9 @@ fn run_build_subprocess_labeled(
         if out_text.len > 0 && err_text.len > 0 {
           err_out.* = strings.format("{}\n{}", out_text, err_text)
         } else if err_text.len > 0 {
-          err_out.* = #clone(err_text)
+          err_out.* = mem.clone(err_text)
         } else {
-          err_out.* = #clone(out_text)
+          err_out.* = mem.clone(out_text)
         }
       }
       return false
@@ -2128,7 +2130,7 @@ fn arch_build_worker(ctx: *ArchBuildWorkerCtx) {
         if ok {
           #push(&out.results, .{ plat_idx: idx, ok: true, error: "" })
         } else {
-          #push(&out.results, .{ plat_idx: idx, ok: false, error: #clone(berr) })
+          #push(&out.results, .{ plat_idx: idx, ok: false, error: mem.clone(berr) })
         }
       }
     }
@@ -2152,13 +2154,12 @@ fn build_podman_multi_arch(
 ) str in region out {
   ig_path := write_podman_ignore_file(recipe, opts)
   if plats.len <= 1 {
-    empty_cap := process.Captured{}
     _ = process.capture(
       cli,
       [cli, "manifest", "rm", primary_tag],
       .{ environment: build_env, group: true },
       .{ timeout: 30 * time.Second, output_limit: 4096, error_limit: 4096 },
-    ) catch empty_cap
+    ) catch {}
     mk_cap := process.capture_text(
       cli,
       [cli, "manifest", "create", primary_tag],
@@ -2176,7 +2177,7 @@ fn build_podman_multi_arch(
         berr: str = ""
         if !run_build_subprocess(cli, bargs, build_env, timeout_s, opts.verbose, opts.quiet, &berr) {
           in out {
-            return strings.format("OCI multi-arch build ({}) failed: {}", p, #clone(berr))
+            return strings.format("OCI multi-arch build ({}) failed: {}", p, mem.clone(berr))
           }
         }
       }
@@ -2184,7 +2185,7 @@ fn build_podman_multi_arch(
     return ""
   }
 
-  iid_files := #alloc([]str, plats.len)
+  iid_files := #alloc_many(str, plats.len)
   for i in 0..plats.len {
     iid_files[i] = private_temp_file(strings.format("{}.arch{}", stem, i), ".iid")
     if iid_files[i].len == 0 {
@@ -2227,14 +2228,14 @@ fn build_podman_multi_arch(
     for _ in 0..n_workers {
       #push(&outs, .{})
     }
-    ctxs := #alloc([]ArchBuildWorkerCtx, n_workers)
+    ctxs := #alloc_many(ArchBuildWorkerCtx, n_workers)
     for w in 0..n_workers {
       ctxs[w] = .{ pool: pool, out: &outs[w] }
     }
     run_scoped_slice(ctxs, 512 * KiB, arch_build_worker)
 
-    ok_flags := #alloc([]bool, plats.len)
-    errs := #alloc([]str, plats.len)
+    ok_flags := #alloc_many(bool, plats.len)
+    errs := #alloc_many(str, plats.len)
     for i in 0..plats.len {
       ok_flags[i] = false
       errs[i] = ""
@@ -2244,7 +2245,7 @@ fn build_podman_multi_arch(
       for r in wo.results {
         if r.plat_idx < plats.len {
           ok_flags[r.plat_idx] = r.ok
-          if !r.ok { errs[r.plat_idx] = #clone(r.error) }
+          if !r.ok { errs[r.plat_idx] = mem.clone(r.error) }
         }
       }
       #clear(&wo.mem)
@@ -2262,13 +2263,12 @@ fn build_podman_multi_arch(
 
   // Assemble the OCI manifest list sequentially in deterministic `plats` order.
   region man_mem(label: "draw.oci.manifest", limit: 256 * 1024, block: 16 * 1024) {
-    empty_cap := process.Captured{}
     _ = process.capture(
       cli,
       [cli, "manifest", "rm", primary_tag],
       .{ environment: build_env, group: true },
       .{ timeout: 30 * time.Second, output_limit: 4096, error_limit: 4096 },
-    ) catch empty_cap
+    ) catch {}
     mk_cap := process.capture_text(
       cli,
       [cli, "manifest", "create", primary_tag],
@@ -2332,7 +2332,7 @@ pub fn build_oci_recipe(recipe: *const RecipeSpec, opts_in: *const BuildOptions)
 
   cf_b := strings.make_builder(512 + recipe.stages.len * 384)
   push_containerfile_body(&cf_b, recipe, ctx_hash)
-  rh_bytes := #alloc([]u8, 16)
+  rh_bytes := #alloc_many(u8, 16)
   render_hash := render_hash_into(rh_bytes, strings.text(&cf_b), recipe, opts)
   strings.push(&cf_b, "LABEL draw.render_hash=\"")
   strings.push(&cf_b, render_hash)
@@ -2537,7 +2537,7 @@ pub fn build_oci_recipe(recipe: *const RecipeSpec, opts_in: *const BuildOptions)
       meta := read_draw_temp_text(opts.buildx_metadata_file, 1 * MiB)
       dig := buildx_metadata_digest(meta)
       if dig.len > 0 {
-        in out { res.image_digest = #clone(dig) }
+        in out { res.image_digest = mem.clone(dig) }
       }
     }
     res.digest_pullable = res.image_digest.len > 0
@@ -2606,7 +2606,7 @@ fn plan_tag_push_waves(tags: []const str) TagPushWaves in region out {
       if repo in seen {
         in out { #push(&w2, ti) }
       } else {
-        seen[repo] = true
+        #set(&seen, repo, true)
         in out { #push(&w1, ti) }
       }
     }
@@ -2734,12 +2734,12 @@ fn tag_push_worker(ctx: *TagPushWorkerCtx) {
       in out.mem {
         if ok {
           if dig.len > 0 {
-            #push(&out.results, .{ tag_idx: ti, ok: true, digest: #clone(dig), error: "" })
+            #push(&out.results, .{ tag_idx: ti, ok: true, digest: mem.clone(dig), error: "" })
           } else {
             #push(&out.results, .{ tag_idx: ti, ok: true, digest: "", error: "" })
           }
         } else {
-          #push(&out.results, .{ tag_idx: ti, ok: false, digest: "", error: #clone(perr) })
+          #push(&out.results, .{ tag_idx: ti, ok: false, digest: "", error: mem.clone(perr) })
         }
       }
     }
@@ -2790,7 +2790,7 @@ fn run_tag_push_wave(
     for _ in 0..n_workers {
       #push(&outs, .{})
     }
-    ctxs := #alloc([]TagPushWorkerCtx, n_workers)
+    ctxs := #alloc_many(TagPushWorkerCtx, n_workers)
     for w in 0..n_workers {
       ctxs[w] = .{ pool: pool, out: &outs[w] }
     }
@@ -2802,20 +2802,20 @@ fn run_tag_push_wave(
       wo := ctxs[w].out
       for r in wo.results {
         if r.ok && r.tag_idx == 0 && r.digest.len > 0 {
-          in out { digest_out.* = #clone(r.digest) }
+          in out { digest_out.* = mem.clone(r.digest) }
         }
         if !r.ok {
           ok_all = false
           if r.tag_idx < best_err_idx {
             best_err_idx = r.tag_idx
-            best_err = #clone(r.error)
+            best_err = mem.clone(r.error)
           }
         }
       }
       #clear(&wo.mem)
     }
     if !ok_all {
-      in out { err_out.* = #clone(best_err) }
+      in out { err_out.* = mem.clone(best_err) }
     }
   }
   return ok_all

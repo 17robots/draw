@@ -18,6 +18,7 @@ use "std/fs"
 use "std/net/http"
 use "std/process"
 use "std/time"
+use "core/mem"
 use kit "../deps/kit"
 
 struct HttpResp {
@@ -247,7 +248,7 @@ fn curl_request_pooled(pool: *http.ClientPool, method: str, url: str, headers: [
   if headers.len <= stack_hdrs.len {
     hdr_slice = stack_hdrs[..headers.len]
   } else {
-    hdr_slice = #alloc([]http.Header, headers.len)
+    hdr_slice = #alloc_many(http.Header, headers.len)
   }
   for i in 0..headers.len {
     hdr_slice[i] = .{ name: headers[i].key, value: headers[i].value }
@@ -286,16 +287,16 @@ fn sigv4_signature_hashed(t: *const AmzTime, region: str, service: str, secret_k
   sec_buf: [4096]u8
   region sec(sec_buf[..], label: "draw.sigv4.derive", zero_on_exit: true) {
     sts := strings.format("AWS4-HMAC-SHA256\n{}\n{}\n{}", t.amz_date, scope, canon_req_sha256)
-    k_date := #alloc([]u8, 32)
+    k_date := #alloc_many(u8, 32)
     k_secret := strings.format("AWS4{}", secret_key)
     _ = hmac.sha256(k_date, k_secret, t.date_stamp)
-    k_region := #alloc([]u8, 32)
+    k_region := #alloc_many(u8, 32)
     _ = hmac.sha256(k_region, k_date, region)
-    k_service := #alloc([]u8, 32)
+    k_service := #alloc_many(u8, 32)
     _ = hmac.sha256(k_service, k_region, service)
-    k_signing := #alloc([]u8, 32)
+    k_signing := #alloc_many(u8, 32)
     _ = hmac.sha256(k_signing, k_service, "aws4_request")
-    sig_raw := #alloc([]u8, 32)
+    sig_raw := #alloc_many(u8, 32)
     _ = hmac.sha256(sig_raw, k_signing, sts)
     in out { return hex_encode(sig_raw) }
   }
@@ -496,7 +497,7 @@ fn scan_serial_log_file(path: str) SerialScanResult in region {
     if n == 0 { break }
     chunk := strings.from_bytes(buf[..carry + n])
     fl := provision_failure_line(chunk)
-    if fl.len > 0 { return .{ has_ok: false, failure_line: #clone(fl) } }
+    if fl.len > 0 { return .{ has_ok: false, failure_line: mem.clone(fl) } }
     if strings.contains(chunk, ProvisionOkMarker) { has_ok = true }
     if carry + n > 256 {
       _ = slice.move(buf[..256], buf[carry + n - 256..carry + n])
@@ -816,15 +817,17 @@ fn poll_until<C>(wait: i64, interval: i64, step: fn(*C) PollStep in region, ctx:
   last_buf: [512]u8
   last_len: usize = 0
   overflow_mem := region(label: "draw.poll.overflow", limit: 1 * MiB)
+  scratch := region(label: "draw.poll.tick", limit: 4 * MiB, block: 64 * 1024)
   last_overflow: str = ""
   cur_interval := interval
   max_interval := 15 * time.Second
   backoff := interval >= 1 * time.Second
   for {
-    region scratch(label: "draw.poll.tick", limit: 4 * MiB, block: 64 * 1024) {
+    #clear(&scratch)
+    in scratch {
       r := step(ctx)
       if r.state != PollWaiting {
-        in out { return .{ state: r.state, detail: #clone(r.detail) } }
+        in out { return .{ state: r.state, detail: mem.clone(r.detail) } }
       }
       if r.detail.len > 0 {
         if r.detail.len <= last_buf.len {
@@ -837,14 +840,14 @@ fn poll_until<C>(wait: i64, interval: i64, step: fn(*C) PollStep in region, ctx:
         } else {
           last_len = 0
           #clear(&overflow_mem)
-          in overflow_mem { last_overflow = #clone(r.detail) }
+          in overflow_mem { last_overflow = mem.clone(r.detail) }
         }
       }
     }
     if time.deadline_expired(&deadline) {
-      if last_overflow.len > 0 { return .{ state: PollTimedOut, detail: #clone(last_overflow) } }
+      if last_overflow.len > 0 { return .{ state: PollTimedOut, detail: mem.clone(last_overflow) } }
       if last_len == 0 { return .{ state: PollTimedOut, detail: "" } }
-      return .{ state: PollTimedOut, detail: #clone(strings.from_bytes(last_buf[..last_len])) }
+      return .{ state: PollTimedOut, detail: mem.clone(strings.from_bytes(last_buf[..last_len])) }
     }
     left := time.deadline_remaining(&deadline)
     pause := cur_interval
@@ -916,7 +919,7 @@ fn aws_delete_ami(api: *const AwsApi, ami_id: str, interval: i64) str in region 
         listed = true
       } else {
         detail := http_failure_detail("DescribeImages", &di)
-        in out { last = #clone(detail) }
+        in out { last = mem.clone(detail) }
       }
     }
     if listed { break }
@@ -931,7 +934,7 @@ fn aws_delete_ami(api: *const AwsApi, ami_id: str, interval: i64) str in region 
       dereg_ok = true
     } else {
       detail := http_failure_detail(strings.format("DeregisterImage {}", ami_id), &dr)
-      in out { #push(&problems, #clone(detail)) }
+      in out { #push(&problems, mem.clone(detail)) }
     }
   }
   if dereg_ok {
@@ -940,7 +943,7 @@ fn aws_delete_ami(api: *const AwsApi, ami_id: str, interval: i64) str in region 
         sr := aws_ec2(api, strings.format("Action=DeleteSnapshot&Version=2016-11-15&SnapshotId={}", url_encode_form(snap)))
         if !sr.ok {
           detail := http_failure_detail(strings.format("DeleteSnapshot {}", snap), &sr)
-          in out { #push(&problems, #clone(detail)) }
+          in out { #push(&problems, mem.clone(detail)) }
         }
       }
     }
@@ -975,7 +978,7 @@ fn aws_console_failure(api: *const AwsApi, inst_id: str) str in region out {
     text := base64.decode_str(enc) catch empty_d
     fl := provision_failure_line(strings.from_bytes(text))
     if fl.len == 0 { return "" }
-    in out { return #clone(fl) }
+    in out { return mem.clone(fl) }
   }
 }
 
@@ -1211,11 +1214,11 @@ fn gcp_serial_failure(w: *GcpInstanceWait) str in region {
   next := json.get<str>(doc, "next") catch ""
   if contents.len == 0 {
     if next.len > 0 && next != w.serial_next {
-      old_tail := #clone(w.serial_tail)
+      old_tail := mem.clone(w.serial_tail)
       #clear(&w.keep)
       in w.keep {
-        w.serial_next = #clone(next)
-        w.serial_tail = #clone(old_tail)
+        w.serial_next = mem.clone(next)
+        w.serial_tail = mem.clone(old_tail)
       }
     }
     return ""
@@ -1226,15 +1229,15 @@ fn gcp_serial_failure(w: *GcpInstanceWait) str in region {
   if seen.len > 128 { tail = seen[seen.len - 128..] }
   cur_next: str = ""
   if next.len > 0 {
-    cur_next = #clone(next)
+    cur_next = mem.clone(next)
   } else {
-    cur_next = #clone(w.serial_next)
+    cur_next = mem.clone(w.serial_next)
   }
-  cur_tail := #clone(tail)
+  cur_tail := mem.clone(tail)
   #clear(&w.keep)
   in w.keep {
-    w.serial_next = #clone(cur_next)
-    w.serial_tail = #clone(cur_tail)
+    w.serial_next = mem.clone(cur_next)
+    w.serial_tail = mem.clone(cur_tail)
   }
   return provision_failure_line(seen)
 }

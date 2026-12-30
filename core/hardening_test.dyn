@@ -31,7 +31,7 @@ fn test_verify_trust_root_digest_and_signed_sbom() {
     kp := ensure_signing_key(key_path) catch empty_kp
     testing.expect(kp.public_b64.len > 0, "signing key generated")
     fs.write_text(pub_path, "c3RhbGUtcHVibGljLWtleS1mcm9tLWFub3RoZXIta2V5IQ==\n") catch {}
-    _ = ensure_signing_key(key_path) catch empty_kp
+    _ = ensure_signing_key(key_path) catch {}
     testing.expect(strings.trim(read_text(pub_path)) == kp.public_b64, "stale .pub regenerated from the private key")
 
     loaded := parse_recipe_source("name = trust-unit\ntags = [\"localhost/trust-unit:v1\"]\nfrom = \"docker.io/library/alpine:3.20\"\n", "trust.dcf")

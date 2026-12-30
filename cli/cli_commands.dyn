@@ -7,6 +7,7 @@ use "std/console"
 use "std/fs"
 use "std/process"
 use "std/time"
+use "core/mem"
 use core "../core"
 use kit "../deps/kit"
 
@@ -735,8 +736,9 @@ fn cmd_bake(args: []const str) i32 in region {
       console.eprintln("{} {} ({})", err_red("bake failed:"), run_res.error, format_duration_ms(total_ms))
       return 1
     }
+    ref_buf: [4096]u8
     for tr in run_res.results {
-      region ref_mem(label: "draw.bake.quiet_ref", limit: 16 * 1024) {
+      region ref_mem(ref_buf[..], label: "draw.bake.quiet_ref") {
         console.println("{}", quiet_build_ref(&tr.result))
       }
     }
@@ -896,7 +898,7 @@ fn cmd_sign(args: []const str) i32 in region out {
     empty_kp := core.SigningKeypair{}
     kp := core.ensure_signing_key(kpath) catch empty_kp
     if kp.pub_path.len > 0 {
-      in out { pub_path = #clone(kp.pub_path) }
+      in out { pub_path = mem.clone(kp.pub_path) }
     }
   }
   prov_path := strings.format(".draw/{}.slsa.intoto.json", r.name)
@@ -1048,9 +1050,9 @@ fn meta_equal(a: *const fs.Metadata, b: *const fs.Metadata) bool {
 
 fn clone_str_slice(items: []const str) []str in region {
   if items.len == 0 { return [] }
-  out := #alloc([]str, items.len)
+  out := #alloc_many(str, items.len)
   for i in 0..items.len {
-    out[i] = #clone(items[i])
+    out[i] = mem.clone(items[i])
   }
   return out
 }
@@ -1073,11 +1075,11 @@ fn extra_files_stat_sig(paths: []const str) str in region {
 fn collect_watch_extra_paths(r: *const core.RecipeSpec) []str in region {
   list: [..]str
   for p in r.import_paths {
-    if p.len > 0 { #push(&list, #clone(p)) }
+    if p.len > 0 { #push(&list, mem.clone(p)) }
   }
   for pr in r.provisioners {
     if pr.kind == "file" && pr.src.len > 0 {
-      #push(&list, #clone(pr.src))
+      #push(&list, mem.clone(pr.src))
     }
   }
   return list[..]
@@ -1232,13 +1234,13 @@ fn cmd_watch(args: []const str) i32 in region {
         need_resync = true
         if loaded.error != last_err {
           console.eprintln("draw watch: waiting for valid recipe '{}': {}", path, loaded.error)
-          prev_r := #clone(last_recipe_hash)
-          prev_c := #clone(last_ctx_hash)
+          prev_r := mem.clone(last_recipe_hash)
+          prev_c := mem.clone(last_ctx_hash)
           #clear(&state_mem)
           in state_mem {
-            last_recipe_hash = #clone(prev_r)
-            last_ctx_hash = #clone(prev_c)
-            last_err = #clone(loaded.error)
+            last_recipe_hash = mem.clone(prev_r)
+            last_ctx_hash = mem.clone(prev_c)
+            last_err = mem.clone(loaded.error)
           }
           last_stat_sig = ""
           last_extra_sig = ""
@@ -1302,12 +1304,12 @@ fn cmd_watch(args: []const str) i32 in region {
 
       #clear(&state_mem)
       in state_mem {
-        last_recipe_hash = #clone(r.recipe_hash)
-        last_ctx_hash = #clone(ctx_h)
-        last_stat_sig = #clone(stat_sig)
-        last_extra_sig = #clone(extra_sig)
-        cached_context = #clone(r.context)
-        cached_emit_path = #clone(emit_path)
+        last_recipe_hash = mem.clone(r.recipe_hash)
+        last_ctx_hash = mem.clone(ctx_h)
+        last_stat_sig = mem.clone(stat_sig)
+        last_extra_sig = mem.clone(extra_sig)
+        cached_context = mem.clone(r.context)
+        cached_emit_path = mem.clone(emit_path)
         cached_ignore = clone_str_slice(r.ignore)
         cached_extra_paths = clone_str_slice(extra_paths)
       }
@@ -1488,9 +1490,10 @@ fn cmd_inspect(args: []const str) i32 in region {
         if e.kind == "file" { total_bytes += e.size }
       }
       console.println("{} ({} file(s), {})", out_cyan("Context Files:"), file_count, format_human_bytes(total_bytes))
+      row_buf: [512]u8
       for e in ctx_entries {
         if e.rel.len == 0 || e.kind == "dir" { continue }
-        region row_mem(label: "draw.inspect.file_row", limit: 16 * 1024) {
+        region row_mem(row_buf[..], label: "draw.inspect.file_row") {
           sz_s := format_human_bytes(e.size)
           if e.kind == "symlink" { sz_s = "symlink" } else if e.kind != "file" { sz_s = e.kind }
           pad_b := strings.make_builder(16)
@@ -1607,7 +1610,7 @@ fn format_history_table(entries: []const HistoryEntry, color: bool) str in regio
   w_status: usize = 6
   w_tag: usize = 3
   w_id: usize = 2
-  short_ids := #alloc([]str, entries.len)
+  short_ids := #alloc_many(str, entries.len)
   for i in 0..entries.len {
     e := &entries[i]
     sid := short_artifact_id(e.id)

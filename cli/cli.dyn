@@ -395,7 +395,7 @@ fn in_str_list(items: []const str, target: str) bool {
 }
 
 fn suggest_unknown_flag(flag: str, bool_flags: []const str, val_flags: []const str) str in region {
-  cands := #alloc([]str, bool_flags.len + val_flags.len + 2)
+  cands := #alloc_many(str, bool_flags.len + val_flags.len + 2)
   n: usize = 0
   for f in bool_flags {
     cands[n] = f

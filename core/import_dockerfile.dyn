@@ -3,6 +3,7 @@
 use "core/parse"
 use json "core/encoding/json"
 use "core/strings"
+use "core/mem"
 
 pub struct ImportDockerfileResult {
   dcf: str,
@@ -71,7 +72,7 @@ fn parse_exec_or_shell_cmd(rest: str) []str in region {
       if out.len > 0 { return out[..] }
     }
   }
-  res := #alloc([]str, 3)
+  res := #alloc_many(str, 3)
   res[0] = "/bin/sh"
   res[1] = "-c"
   res[2] = t
@@ -512,7 +513,7 @@ pub fn import_dockerfile_to_dcf(df_src: str, recipe_name: str, schema_path: str)
         strings.push(&cur, raw_line)
         full := strings.trim(strings.text(&cur))
         if full.len > 0 && full[0] != '#' {
-          #push(&lines, #clone(full))
+          #push(&lines, mem.clone(full))
         }
         strings.clear(&cur)
       }
@@ -520,7 +521,7 @@ pub fn import_dockerfile_to_dcf(df_src: str, recipe_name: str, schema_path: str)
     if strings.text(&cur).len > 0 {
       full := strings.trim(strings.text(&cur))
       if full.len > 0 && full[0] != '#' {
-        #push(&lines, #clone(full))
+        #push(&lines, mem.clone(full))
       }
     }
 
@@ -767,7 +768,7 @@ pub fn import_dockerfile_to_dcf(df_src: str, recipe_name: str, schema_path: str)
     }
     in outer {
       for w in warnings {
-        #push(&out_warnings, #clone(w))
+        #push(&out_warnings, mem.clone(w))
       }
       if schema_path.len > 0 {
         strings.push(&out, "//@schema ")
